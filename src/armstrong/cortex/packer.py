@@ -10,13 +10,17 @@ import torch
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask
 
 EXPERT_KEY_RE = re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.")
-FUSED_EXPERT_KEY_RE = re.compile(r"layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$")
+FUSED_EXPERT_KEY_RE = re.compile(
+    r"layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)(?:\.(?:weight|weight_scale_inv|scale))?$"
+)
 ROUTER_KEY_RE = re.compile(r"layers\.(\d+)\.mlp\.gate\.weight$")
 
 ANCILLARY_FILENAMES = (
     "tokenizer.json",
+    "tokenizer.model",
     "tokenizer_config.json",
     "special_tokens_map.json",
+    "added_tokens.json",
     "vocab.json",
     "merges.txt",
     "chat_template.jinja",
@@ -45,9 +49,22 @@ class CheckpointSurgicalPacker:
         ghost_bank: Dict[str, torch.Tensor] = {}
         params_before = sum(t.numel() for t in state_dict.values())
 
+        active_index_maps: Dict[int, Dict[int, int]] = {
+            l_idx: {orig_e: new_e for new_e, orig_e in enumerate(spec.active_experts)}
+            for l_idx, spec in self.mask.layers.items()
+        }
+
         for key, tensor in state_dict.items():
-            # Preserve NEXTN MTP heads (and any non-cortical auxiliary modules) completely untouched
-            if key.startswith("mtp.") or ".mtp." in key:
+            # Preserve NEXTN MTP heads, ViT vision weights, and shared experts completely untouched
+            if (
+                key.startswith("mtp.")
+                or ".mtp." in key
+                or key.startswith("visual.")
+                or ".visual." in key
+                or key.startswith("vision_")
+                or ".vision_" in key
+                or ".shared_expert" in key
+            ):
                 packed[key] = tensor
                 continue
 
@@ -69,10 +86,10 @@ class CheckpointSurgicalPacker:
                 if l_idx not in self.mask.layers:
                     packed[key] = tensor
                     continue
-                spec = self.mask.layers[l_idx]
-                if e_idx not in spec.active_experts:
+                remap = active_index_maps[l_idx]
+                if e_idx not in remap:
                     continue
-                new_e_idx = spec.active_experts.index(e_idx)
+                new_e_idx = remap[e_idx]
                 new_key = re.sub(
                     rf"layers\.{l_idx}\.mlp\.experts\.{e_idx}\.",
                     f"layers.{l_idx}.mlp.experts.{new_e_idx}.",
@@ -88,7 +105,10 @@ class CheckpointSurgicalPacker:
                     packed[key] = tensor
                     continue
                 spec = self.mask.layers[l_idx]
-                packed[key] = tensor[spec.active_experts].contiguous()
+                if tensor.ndim >= 1 and spec.active_experts and max(spec.active_experts) < tensor.shape[0]:
+                    packed[key] = tensor[spec.active_experts].contiguous()
+                else:
+                    packed[key] = tensor
                 continue
 
             packed[key] = tensor
@@ -129,6 +149,8 @@ class CheckpointSurgicalPacker:
     def pack_directory(self, model_dir: str | Path, out_dir: str | Path) -> Dict[str, int]:
         src = Path(model_dir)
         dst = Path(out_dir)
+        if src.resolve() == dst.resolve():
+            raise ValueError("out_dir must differ from model_dir to avoid overwriting source shards.")
         dst.mkdir(parents=True, exist_ok=True)
 
         from safetensors.torch import load_file, save_file

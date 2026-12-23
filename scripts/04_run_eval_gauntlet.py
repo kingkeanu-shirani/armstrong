@@ -14,6 +14,8 @@ def main() -> None:
     rep = run_subcortical_gauntlet(per_track=args.per_track, seed=args.seed)
     print("[Armstrong] Subcortical Organ Gauntlet Report:")
     print(json.dumps({
+        "seed": args.seed,
+        "per_track": args.per_track,
         "total_items": rep.total_items,
         "tool_augmented_passed": rep.tool_augmented_passed,
         "overall_accuracy": round(rep.overall_accuracy, 4),

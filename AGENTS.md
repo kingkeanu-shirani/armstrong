@@ -12,3 +12,8 @@ Armstrong is a neuromorphic cognitive core built on `Qwen/Qwen3.6-35B-A3B` (`Qwe
    - Modified/added files
    - Exact `pytest` and benchmark metrics
    - Any open blockers or architectural questions for the Carbon High Orchestrator
+5. Mission Control Telemetry: Update `artifacts/progress.json` for live milestone/worker tracking (served locally via `scripts/05_serve_progress.py` on `http://127.0.0.1:8765`).
+
+## Custom Subagents
+- `.agents/agents/cortex-surgeon.md` — CHAP/Brodmann MoE surgery, Cale masking, Ghost-Receptor preservation, and multi-shard safetensors packing.
+- `.agents/agents/subcortical-verifier.md` — Disjoint eval gauntlet (`seed=2027`), live decoder, MCP cerebellum organ audits, and Carbon Sync verification.

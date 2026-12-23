@@ -43,10 +43,24 @@ def create_armstrong_mcp_server(memory_jsonl: str | Path = "artifacts/hipporag_m
         return str(registry.call("hipporag_query", query=query))
 
     @mcp.tool()
-    def hipporag_store(subject: str, relation: str, obj: str, surprise: float = 1.0) -> str:
-        """Persists a verified factual triple into HippoRAG JSONL storage."""
+    def hipporag_store(
+        subject: str,
+        relation: str,
+        obj: str,
+        surprise: float = 1.0,
+        passage: Optional[str] = None,
+        passage_id: Optional[str] = None,
+    ) -> str:
+        """Persists a verified factual triple (and optional HippoRAG 2 passage context) into JSONL storage."""
         added = hippo.ingest_triple(
-            KnowledgeTriple(subject=subject, relation=relation, obj=obj, surprise=surprise)
+            KnowledgeTriple(
+                subject=subject,
+                relation=relation,
+                obj=obj,
+                surprise=surprise,
+                passage=passage,
+                passage_id=passage_id,
+            )
         )
         total = hippo.save_jsonl(mem_path)
         return f"stored={added} | total_triples={total}"
