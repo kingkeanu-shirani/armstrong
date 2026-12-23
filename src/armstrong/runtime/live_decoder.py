@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import inspect
 import re
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
@@ -13,7 +13,9 @@ from armstrong.cortex.cale_mask_runtime import CaleMoEMaskRuntime
 from armstrong.cortex.substrate import CorticalSubstrate
 from armstrong.memory.titans_adapter import TitansSurpriseMemory
 from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator
+from armstrong.runtime.tree_search import InformationGainTreeVerifier
 from armstrong.subcortical.acc_ghost_monitor import AccGhostMonitor, AlarmKind
+from armstrong.subcortical.basal_router import ActionMode, BasalGangliaRouter
 from armstrong.subcortical.mtp_free_energy import ComputeRegime, MtpFreeEnergyMonitor
 from armstrong.subcortical.thalamus_gate import ThalamusSensoryGate
 
@@ -198,6 +200,8 @@ class LiveDecodeResult:
     observations_injected: List[str]
     step_regimes: List[ComputeRegime]
     titans_writes: int
+    tree_searches_triggered: int = 0
+    compiled_skills: List[str] = field(default_factory=list)
 
 
 class ArmstrongLiveDecoder:
@@ -241,9 +245,24 @@ class ArmstrongLiveDecoder:
         max_interrupts: Optional[int] = None,
         use_cache: bool = True,
         ghost_router_weights: Optional[Dict[int, torch.Tensor]] = None,
+        basal: Optional[BasalGangliaRouter] = None,
+        enable_tree_search: bool = False,
+        tree_branch_budget: int = 4,
+        tree_lookahead_tokens: int = 6,
+        tree_verifier: Optional[InformationGainTreeVerifier] = None,
+        branch_verifier_extractor: Optional[Callable[..., Any]] = None,
+        auto_compile_skills: bool = False,
+        skill_compiler: Optional[Any] = None,
+        min_verified_steps_to_compile: int = 4,
     ) -> None:
         if interrupt_cooldown_steps < 0:
             raise ValueError("interrupt_cooldown_steps must be non-negative.")
+        if tree_branch_budget < 1:
+            raise ValueError("tree_branch_budget must be >= 1.")
+        if tree_lookahead_tokens < 1:
+            raise ValueError("tree_lookahead_tokens must be >= 1.")
+        if min_verified_steps_to_compile < 1:
+            raise ValueError("min_verified_steps_to_compile must be >= 1.")
         self.substrate = substrate
         self.cale_runtime = cale_runtime
         self.acc = acc
@@ -256,6 +275,27 @@ class ArmstrongLiveDecoder:
         self.interrupt_cooldown_steps = interrupt_cooldown_steps
         self.max_interrupts = max_interrupts
         self.use_cache = bool(use_cache)
+        self.basal = basal if basal is not None else BasalGangliaRouter()
+        self.enable_tree_search = bool(enable_tree_search)
+        self.tree_branch_budget = int(tree_branch_budget)
+        self.tree_lookahead_tokens = int(tree_lookahead_tokens)
+        self.branch_verifier_extractor = branch_verifier_extractor
+        self.auto_compile_skills = bool(auto_compile_skills)
+        self.skill_compiler = skill_compiler
+        self.min_verified_steps_to_compile = int(min_verified_steps_to_compile)
+        self.tree_verifier: InformationGainTreeVerifier = (
+            tree_verifier
+            if tree_verifier is not None
+            else InformationGainTreeVerifier(
+                registry=registry,
+                acc=acc,
+                mtp=mtp,
+                branch_budget=self.tree_branch_budget,
+                lookahead_tokens=self.tree_lookahead_tokens,
+                branch_text_decoder=self._decode_context_text,
+                branch_verifier_extractor=branch_verifier_extractor,
+            )
+        )
 
         resolved_ghosts = ghost_router_weights
         if not resolved_ghosts:
@@ -288,8 +328,28 @@ class ArmstrongLiveDecoder:
         max_interrupts: Optional[int] = None,
         use_cache: bool = True,
         ghost_router_weights: Optional[Dict[int, torch.Tensor]] = None,
+        basal: Optional[BasalGangliaRouter] = None,
+        enable_tree_search: bool = False,
+        tree_branch_budget: int = 4,
+        tree_lookahead_tokens: int = 6,
+        tree_verifier: Optional[InformationGainTreeVerifier] = None,
+        branch_verifier_extractor: Optional[Callable[..., Any]] = None,
+        auto_compile_skills: Optional[bool] = None,
+        skill_compiler: Optional[Any] = None,
+        min_verified_steps_to_compile: Optional[int] = None,
     ) -> "ArmstrongLiveDecoder":
         """Constructs a live decoder directly from an initialized `ArmstrongBrainOrchestrator`."""
+        resolved_auto_compile = (
+            getattr(orchestrator, "auto_compile_skills", False)
+            if auto_compile_skills is None
+            else bool(auto_compile_skills)
+        )
+        resolved_min_steps = (
+            int(getattr(getattr(orchestrator, "cfg", None), "cerebellum", None).min_verified_steps_to_compile)
+            if min_verified_steps_to_compile is None
+            and getattr(getattr(orchestrator, "cfg", None), "cerebellum", None) is not None
+            else (4 if min_verified_steps_to_compile is None else int(min_verified_steps_to_compile))
+        )
         return cls(
             substrate=orchestrator.substrate,
             cale_runtime=orchestrator.mask_runtime,
@@ -304,6 +364,15 @@ class ArmstrongLiveDecoder:
             max_interrupts=max_interrupts,
             use_cache=use_cache,
             ghost_router_weights=ghost_router_weights,
+            basal=basal if basal is not None else orchestrator.basal,
+            enable_tree_search=enable_tree_search,
+            tree_branch_budget=tree_branch_budget,
+            tree_lookahead_tokens=tree_lookahead_tokens,
+            tree_verifier=tree_verifier,
+            branch_verifier_extractor=branch_verifier_extractor,
+            auto_compile_skills=resolved_auto_compile,
+            skill_compiler=skill_compiler if skill_compiler is not None else orchestrator.compiler,
+            min_verified_steps_to_compile=resolved_min_steps,
         )
 
     def _resolve_ghost_router_weights(self) -> Dict[int, torch.Tensor]:
@@ -525,7 +594,7 @@ class ArmstrongLiveDecoder:
             except TypeError:
                 return str(self.tokenizer.decode(context_ids))
         # Best-effort printable ASCII reconstruction when using byte fallback
-        tail_bytes = bytes(t for t in context_ids[-256:] if 32 <= t <= 126)
+        tail_bytes = bytes(t for t in context_ids[-256:] if t in (9, 10) or 32 <= t <= 126)
         return tail_bytes.decode("ascii", errors="ignore")
 
     def _default_tool_arg_extractor(
@@ -796,6 +865,49 @@ class ArmstrongLiveDecoder:
             pkv = getattr(outputs, "cache", None)
         return pkv
 
+    def _tree_rollout_step(
+        self,
+        step_input_ids: torch.Tensor,
+        branch_past_key_values: Optional[Any],
+        *,
+        use_cache: bool,
+    ) -> Tuple[torch.Tensor, Optional[Any], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        outputs = self._forward_model(
+            step_input_ids,
+            past_key_values=branch_past_key_values if use_cache else None,
+            use_cache=True if use_cache else False,
+        )
+        step_logits, step_mtp, step_hidden = self._extract_outputs(outputs)
+        step_pkv = self._extract_past_key_values(outputs) if use_cache else None
+        return step_logits, step_pkv, step_mtp, step_hidden
+
+    @staticmethod
+    def _is_clean_tool_output(raw_output: str) -> bool:
+        upper = raw_output.strip().upper()
+        if not upper:
+            return False
+        if upper.startswith(("TOOL_ERROR", "SANDBOX_ERROR", "SANDBOX_TIMEOUT", "ERROR:", "UNSAT")):
+            return False
+        if "TOOL_ERROR" in upper or "SANDBOX_ERROR" in upper or "SANDBOX_TIMEOUT" in upper:
+            return False
+        return True
+
+    @staticmethod
+    def _make_verified_step(
+        tool_name: str,
+        tool_kwargs: Dict[str, Any],
+        raw_output: str,
+    ) -> Dict[str, Any]:
+        python_expr: Optional[str] = None
+        if tool_name == "sympy_calc" and "expression" in tool_kwargs:
+            python_expr = str(tool_kwargs["expression"])
+        return {
+            "tool_name": tool_name,
+            "kwargs": dict(tool_kwargs),
+            "output": str(raw_output),
+            "python_expr": python_expr,
+        }
+
     def _maybe_write_titans(
         self,
         query_hidden: Optional[torch.Tensor],
@@ -870,6 +982,10 @@ class ArmstrongLiveDecoder:
         observations_injected: List[str] = []
         step_regimes: List[ComputeRegime] = []
         titans_writes = 0
+        tree_searches_triggered = 0
+        compiled_skills: List[str] = []
+        verified_steps: List[Dict[str, Any]] = []
+        last_compiled_trace_len = 0
 
         self.prefill_skip_invocations = 0
         self.last_prefill_skip_layers = None
@@ -884,7 +1000,31 @@ class ArmstrongLiveDecoder:
                 observations_injected=observations_injected,
                 step_regimes=step_regimes,
                 titans_writes=titans_writes,
+                tree_searches_triggered=tree_searches_triggered,
+                compiled_skills=compiled_skills,
             )
+
+        def _maybe_auto_compile() -> None:
+            nonlocal last_compiled_trace_len
+            if (
+                not self.auto_compile_skills
+                or self.skill_compiler is None
+                or len(verified_steps) < self.min_verified_steps_to_compile
+                or len(verified_steps) <= last_compiled_trace_len
+            ):
+                return
+            compile_fn = getattr(self.skill_compiler, "compile_from_verified_trace", None)
+            if compile_fn is None:
+                return
+            last_compiled_trace_len = len(verified_steps)
+            receipt = compile_fn(
+                list(verified_steps),
+                min_steps=self.min_verified_steps_to_compile,
+            )
+            if getattr(receipt, "accepted", False):
+                t_name = str(getattr(receipt, "tool_name", ""))
+                if t_name and t_name not in compiled_skills:
+                    compiled_skills.append(t_name)
 
         prev_mtp_logits: Optional[torch.Tensor] = None
         cooldown_remaining = 0
@@ -942,6 +1082,17 @@ class ArmstrongLiveDecoder:
                 fe = self.mtp.measure(logits, prev_mtp_logits)
                 step_regimes.append(fe.regime)
 
+                compiled_tools = [
+                    name
+                    for name, spec in self.registry.get_specs().items()
+                    if spec.origin == "cerebellum_compiled"
+                ]
+                action = self.basal.decide(
+                    alarm=alarm,
+                    fe=fe,
+                    available_cerebellar_tools=compiled_tools,
+                )
+
                 should_interrupt = (
                     alarm.kind in (AlarmKind.EXECUTE_CALC, AlarmKind.RETRIEVE_FACT, AlarmKind.DUAL_GROUNDING)
                     and cooldown_remaining == 0
@@ -956,13 +1107,21 @@ class ArmstrongLiveDecoder:
 
                     step_obs: List[str] = []
                     for tool_name, tool_kwargs in tool_calls:
+                        call_succeeded = True
                         try:
                             raw_output = str(self.registry.call(tool_name, **tool_kwargs))
                         except Exception as exc:
+                            call_succeeded = False
                             raw_output = f"TOOL_ERROR ({tool_name}): {exc}"
+                        if call_succeeded and self._is_clean_tool_output(raw_output):
+                            verified_steps.append(
+                                self._make_verified_step(tool_name, tool_kwargs, raw_output)
+                            )
                         filtered_obs = self.thalamus.filter_tool_observation(tool_name, raw_output)
                         observations_injected.append(filtered_obs)
                         step_obs.append(filtered_obs)
+
+                    _maybe_auto_compile()
 
                     prefill_logits: Optional[torch.Tensor] = None
                     post_obs_hidden: Optional[torch.Tensor] = None
@@ -1023,6 +1182,111 @@ class ArmstrongLiveDecoder:
                     # Halt greedy token emission for this interrupt step and resume on updated context
                     continue
 
+                should_tree_search = (
+                    self.enable_tree_search
+                    and cooldown_remaining == 0
+                    and (
+                        action.mode == ActionMode.TREE_SEARCH_VERIFY
+                        or fe.regime == ComputeRegime.SYSTEM2_DELIBERATE
+                    )
+                )
+
+                if should_tree_search:
+                    remaining_budget = max_new_tokens - emitted_greedy_tokens
+                    eff_lookahead = min(self.tree_verifier.lookahead_tokens, remaining_budget)
+                    rollout_use_cache = bool(cache_active)
+
+                    def _bound_rollout_step(step_ids: torch.Tensor, branch_pkv: Optional[Any]):
+                        return self._tree_rollout_step(
+                            step_ids,
+                            branch_pkv,
+                            use_cache=rollout_use_cache,
+                        )
+
+                    tree_result = self.tree_verifier.search(
+                        model_step_fn=_bound_rollout_step,
+                        root_context_ids=ctx,
+                        initial_logits=logits,
+                        initial_past_key_values=past_key_values if rollout_use_cache else None,
+                        initial_mtp_logits=mtp_logits,
+                        initial_hidden_state=hidden,
+                        initial_free_energy=fe.variational_surprise,
+                        branch_budget=self.tree_verifier.branch_budget,
+                        lookahead_tokens=eff_lookahead,
+                        eos_token_id=eos_token_id,
+                        use_cache=rollout_use_cache,
+                    )
+                    winning = tree_result.winning_branch
+                    tree_searches_triggered += 1
+
+                    commit_ids = list(winning.token_ids)
+                    hit_eos = False
+                    if eos_token_id is not None and eos_token_id in commit_ids:
+                        eos_pos = commit_ids.index(eos_token_id)
+                        commit_ids = commit_ids[: eos_pos + 1]
+                        hit_eos = True
+                    truncated = (len(commit_ids) > remaining_budget) or (len(commit_ids) != len(winning.token_ids))
+                    if len(commit_ids) > remaining_budget:
+                        commit_ids = commit_ids[:remaining_budget]
+                        hit_eos = eos_token_id is not None and bool(commit_ids) and commit_ids[-1] == eos_token_id
+
+                    if commit_ids:
+                        commit_tensor = torch.tensor([commit_ids], dtype=torch.long, device=device)
+                        ctx = torch.cat([ctx, commit_tensor], dim=1)
+                        generated_ids.extend(commit_ids)
+                        emitted_greedy_tokens += len(commit_ids)
+
+                    if winning.verified_tool_calls:
+                        for call_record in winning.verified_tool_calls:
+                            out_val = str(call_record.get("output", ""))
+                            if self._is_clean_tool_output(out_val):
+                                verified_steps.append(
+                                    {
+                                        "tool_name": str(call_record["tool_name"]),
+                                        "kwargs": dict(call_record.get("kwargs", {})),
+                                        "output": out_val,
+                                        "python_expr": call_record.get("python_expr"),
+                                    }
+                                )
+                        _maybe_auto_compile()
+
+                    if winning.terminal_hidden_state is not None and winning.verifier_bonus > 0.0:
+                        if self._maybe_write_titans(hidden, winning.terminal_hidden_state, fe.variational_surprise):
+                            titans_writes += 1
+
+                    if cache_active:
+                        if (
+                            not truncated
+                            and winning.terminal_past_key_values is not None
+                            and winning.terminal_logits is not None
+                        ):
+                            past_key_values = winning.terminal_past_key_values
+                            self.last_past_key_values = past_key_values
+                            cached_resume_outputs = (
+                                winning.terminal_logits,
+                                winning.terminal_mtp_logits,
+                                winning.terminal_hidden_state,
+                            )
+                            next_input_ids = None
+                        else:
+                            # Branch was truncated or lacked terminal logits/cache; re-prefill cleanly next step.
+                            cache_active = False
+                            past_key_values = None
+                            prefill_done = False
+                            next_input_ids = None
+                            cached_resume_outputs = None
+
+                    prev_mtp_logits = (
+                        winning.terminal_mtp_logits
+                        if winning.terminal_mtp_logits is not None
+                        else mtp_logits
+                    )
+                    cooldown_remaining = cooldown_steps
+
+                    if hit_eos:
+                        break
+                    continue
+
                 if cooldown_remaining > 0:
                     cooldown_remaining -= 1
 
@@ -1040,10 +1304,14 @@ class ArmstrongLiveDecoder:
             self._in_passive_prefill = False
             self.detach_hooks()
 
+        _maybe_auto_compile()
+
         return LiveDecodeResult(
             generated_ids=generated_ids,
             interrupts_triggered=interrupts_triggered,
             observations_injected=observations_injected,
             step_regimes=step_regimes,
             titans_writes=titans_writes,
+            tree_searches_triggered=tree_searches_triggered,
+            compiled_skills=compiled_skills,
         )

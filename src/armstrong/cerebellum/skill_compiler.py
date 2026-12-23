@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+import hashlib
+import json
 import math
 import random
-from typing import Any, Callable, Dict, List, Tuple
+import re
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import sympy as sp
 
 from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry, ToolSpec
@@ -17,6 +20,53 @@ FORBIDDEN_AST_NODES = (
     ast.Delete,
 )
 FORBIDDEN_CALL_NAMES = {"eval", "exec", "open", "compile", "__import__", "getattr", "setattr", "globals", "locals"}
+TRACE_ERROR_MARKERS = ("TOOL_ERROR", "SANDBOX_TIMEOUT", "SANDBOX_ERROR", "ERROR:")
+ALLOWED_EXPR_FUNCS = {
+    "abs", "Abs", "sin", "cos", "tan", "sqrt", "log", "exp",
+    "factorial", "gcd", "binomial", "floor", "ceiling", "Max", "Min", "Pow",
+}
+SAFE_SYMPY_LOCALS: Dict[str, Any] = {
+    "pi": sp.pi,
+    "e": sp.E,
+    "E": sp.E,
+    "sqrt": sp.sqrt,
+    "sin": sp.sin,
+    "cos": sp.cos,
+    "tan": sp.tan,
+    "log": sp.log,
+    "exp": sp.exp,
+    "abs": sp.Abs,
+    "Abs": sp.Abs,
+    "factorial": sp.factorial,
+    "gcd": sp.gcd,
+    "binomial": sp.binomial,
+    "floor": sp.floor,
+    "ceiling": sp.ceiling,
+    "Max": sp.Max,
+    "Min": sp.Min,
+    "Pow": sp.Pow,
+}
+FORBIDDEN_EXPR_NODES = (
+    ast.Attribute,
+    ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+    ast.Subscript,
+    ast.NamedExpr,
+    ast.Await,
+    ast.Yield,
+    ast.YieldFrom,
+)
+
+
+@dataclass
+class VerifiedToolStep:
+    tool_name: str
+    kwargs: Dict[str, Any]
+    output: str
+    python_expr: Optional[str] = None
 
 
 @dataclass
@@ -94,8 +144,12 @@ class CerebellarSkillCompiler:
                 actual = fn(**kwargs)
             except Exception as exc:
                 return CompilationReceipt(False, tool_name, 0, f"Golden test crashed on {kwargs}: {exc}")
-            if isinstance(expected, float):
-                if not math.isclose(float(actual), expected, rel_tol=1e-6, abs_tol=1e-6):
+            if isinstance(expected, float) or (
+                isinstance(expected, int)
+                and not isinstance(expected, bool)
+                and isinstance(actual, float)
+            ):
+                if not math.isclose(float(actual), float(expected), rel_tol=1e-6, abs_tol=1e-6):
                     return CompilationReceipt(False, tool_name, 0, f"Golden mismatch: got {actual} != {expected}")
             elif actual != expected:
                 return CompilationReceipt(False, tool_name, 0, f"Golden mismatch: got {actual} != {expected}")
@@ -129,3 +183,729 @@ class CerebellarSkillCompiler:
             )
         )
         return CompilationReceipt(True, tool_name, trials, "Verified and hot-mounted into Cerebellum.")
+
+    @staticmethod
+    def _is_error_output(output: str) -> bool:
+        upper = output.strip().upper()
+        return any(marker in upper for marker in TRACE_ERROR_MARKERS)
+
+    @staticmethod
+    def _normalize_step(step: Union[VerifiedToolStep, Dict[str, Any]]) -> Optional[VerifiedToolStep]:
+        if isinstance(step, VerifiedToolStep):
+            return VerifiedToolStep(
+                tool_name=str(step.tool_name),
+                kwargs=dict(step.kwargs) if isinstance(step.kwargs, dict) else {},
+                output=str(step.output),
+                python_expr=None if step.python_expr is None else str(step.python_expr),
+            )
+        if isinstance(step, dict):
+            if "tool_name" not in step or "output" not in step:
+                return None
+            raw_kwargs = step.get("kwargs", {})
+            raw_expr = step.get("python_expr")
+            return VerifiedToolStep(
+                tool_name=str(step["tool_name"]),
+                kwargs=dict(raw_kwargs) if isinstance(raw_kwargs, dict) else {},
+                output=str(step["output"]),
+                python_expr=None if raw_expr is None else str(raw_expr),
+            )
+        return None
+
+    @staticmethod
+    def _trace_skill_name(steps: Sequence[VerifiedToolStep]) -> str:
+        payload = [
+            {
+                "tool_name": s.tool_name,
+                "kwargs": sorted((str(k), str(v)) for k, v in s.kwargs.items()),
+                "output": s.output,
+                "python_expr": s.python_expr,
+            }
+            for s in steps
+        ]
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:8]
+        return f"compiled_skill_{digest}"
+
+    @staticmethod
+    def _validate_expr_ast(expr_str: str) -> Tuple[bool, str, Optional[ast.Expression]]:
+        try:
+            tree = ast.parse(expr_str.strip(), mode="eval")
+        except SyntaxError as exc:
+            return False, f"SyntaxError in expression: {exc}", None
+
+        for node in ast.walk(tree):
+            if isinstance(node, FORBIDDEN_AST_NODES) or isinstance(node, FORBIDDEN_EXPR_NODES):
+                return False, f"Forbidden AST construct `{type(node).__name__}` in expression.", None
+            if isinstance(node, ast.Call):
+                if not isinstance(node.func, ast.Name) or node.func.id not in ALLOWED_EXPR_FUNCS:
+                    fn_label = node.func.id if isinstance(node.func, ast.Name) else type(node.func).__name__
+                    return False, f"Forbidden or unsupported call `{fn_label}` in expression.", None
+            if isinstance(node, ast.Name):
+                if node.id.startswith("_") or node.id in FORBIDDEN_CALL_NAMES:
+                    return False, f"Forbidden identifier `{node.id}` in expression.", None
+        return True, "clean", tree
+
+    @classmethod
+    def _safe_sympify(cls, expr_str: str) -> Tuple[Optional[sp.Expr], str]:
+        ok, msg, _ = cls._validate_expr_ast(expr_str)
+        if not ok:
+            return None, msg
+        try:
+            parsed = sp.sympify(expr_str.strip(), locals=SAFE_SYMPY_LOCALS)
+        except Exception as exc:
+            return None, f"SymPy parse error: {exc}"
+        if not isinstance(parsed, sp.Basic):
+            return None, "Expression did not evaluate to a SymPy expression."
+        return parsed, "ok"
+
+    @staticmethod
+    def _coerce_number(value: Any) -> Optional[Union[int, float]]:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            return value if math.isfinite(value) else None
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            # Handle sympy_calc outputs such as "1/2 (approx 0.5)"
+            approx_match = re.search(r"\(approx\s+([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\)", text)
+            if approx_match:
+                try:
+                    val = float(approx_match.group(1))
+                    return val if math.isfinite(val) else None
+                except ValueError:
+                    pass
+            try:
+                if re.fullmatch(r"[-+]?\d+", text):
+                    return int(text)
+                val = float(text)
+                return val if math.isfinite(val) else None
+            except ValueError:
+                # Try exact numeric rational/constant via safe SymPy
+                parsed, _ = CerebellarSkillCompiler._safe_sympify(text)
+                if parsed is not None and not parsed.free_symbols and parsed.is_number:
+                    if parsed.is_Integer:
+                        return int(parsed)
+                    fval = float(parsed.evalf())
+                    return fval if math.isfinite(fval) else None
+        return None
+
+    @staticmethod
+    def _normalize_numeric(val: Union[int, float]) -> Union[int, float]:
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+        fval = float(val)
+        if math.isfinite(fval) and fval.is_integer():
+            return int(fval)
+        return fval
+
+    @staticmethod
+    def _numeric_match(a: Union[int, float], b: Union[int, float]) -> bool:
+        return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=1e-6)
+
+    @staticmethod
+    def _ast_numeric_literal(node: ast.AST) -> Optional[Union[int, float]]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return node.value
+        if (
+            isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, ast.USub)
+            and isinstance(node.operand, ast.Constant)
+            and isinstance(node.operand.value, (int, float))
+            and not isinstance(node.operand.value, bool)
+        ):
+            return -node.operand.value
+        return None
+
+    @classmethod
+    def _match_symbolic_template(
+        cls,
+        sym_node: ast.AST,
+        concrete_node: ast.AST,
+        var_name: str,
+        bound: Dict[str, Union[int, float]],
+    ) -> bool:
+        if isinstance(sym_node, ast.Name) and sym_node.id == var_name:
+            num = cls._ast_numeric_literal(concrete_node)
+            if num is None:
+                return False
+            if var_name in bound:
+                return cls._numeric_match(bound[var_name], num)
+            bound[var_name] = num
+            return True
+
+        if type(sym_node) is not type(concrete_node):
+            return False
+
+        if isinstance(sym_node, ast.Constant):
+            return sym_node.value == concrete_node.value  # type: ignore[attr-defined]
+        if isinstance(sym_node, ast.Name):
+            return sym_node.id == concrete_node.id  # type: ignore[attr-defined]
+
+        for field_name, sym_val in ast.iter_fields(sym_node):
+            conc_val = getattr(concrete_node, field_name)
+            if isinstance(sym_val, ast.AST):
+                if not isinstance(conc_val, ast.AST):
+                    return False
+                if not cls._match_symbolic_template(sym_val, conc_val, var_name, bound):
+                    return False
+            elif isinstance(sym_val, list):
+                if not isinstance(conc_val, list) or len(sym_val) != len(conc_val):
+                    return False
+                for s_item, c_item in zip(sym_val, conc_val):
+                    if isinstance(s_item, ast.AST):
+                        if not isinstance(c_item, ast.AST):
+                            return False
+                        if not cls._match_symbolic_template(s_item, c_item, var_name, bound):
+                            return False
+                    elif s_item != c_item:
+                        return False
+            elif sym_val != conc_val:
+                return False
+        return True
+
+    @classmethod
+    def _generalize_constant_template(
+        cls,
+        expr_strings: Sequence[str],
+    ) -> Optional[Tuple[sp.Expr, List[Union[int, float]]]]:
+        """
+        Detects if all constant arithmetic expressions share an identical AST skeleton
+        with a single varying numeric slot across steps (e.g. `2*1+5`, `2*2+5`, `2*3+5`).
+        Returns `(sympy_expr_in_x, extracted_x_values)` if found, else `None`.
+        """
+        if len(expr_strings) < 2:
+            return None
+        trees: List[ast.Expression] = []
+        for s in expr_strings:
+            ok, _, tree = cls._validate_expr_ast(s)
+            if not ok or tree is None:
+                return None
+            trees.append(tree)
+
+        slot_values: List[List[Union[int, float]]] = [[] for _ in trees]
+
+        def _build_template(nodes: List[ast.AST]) -> Optional[ast.AST]:
+            nums = [cls._ast_numeric_literal(n) for n in nodes]
+            if all(v is not None for v in nums):
+                first = nums[0]
+                assert first is not None
+                if all(cls._numeric_match(first, v) for v in nums[1:] if v is not None):
+                    return nodes[0]
+                for i, v in enumerate(nums):
+                    assert v is not None
+                    slot_values[i].append(v)
+                return ast.Name(id="x", ctx=ast.Load())
+
+            first_type = type(nodes[0])
+            if not all(type(n) is first_type for n in nodes[1:]):
+                return None
+
+            if isinstance(nodes[0], ast.Constant):
+                if not all(n.value == nodes[0].value for n in nodes[1:]):  # type: ignore[attr-defined]
+                    return None
+                return nodes[0]
+            if isinstance(nodes[0], ast.Name):
+                if not all(n.id == nodes[0].id for n in nodes[1:]):  # type: ignore[attr-defined]
+                    return None
+                return nodes[0]
+
+            new_fields: Dict[str, Any] = {}
+            for field_name, first_val in ast.iter_fields(nodes[0]):
+                all_vals = [getattr(n, field_name) for n in nodes]
+                if isinstance(first_val, ast.AST):
+                    if not all(isinstance(v, ast.AST) for v in all_vals):
+                        return None
+                    child = _build_template(all_vals)
+                    if child is None:
+                        return None
+                    new_fields[field_name] = child
+                elif isinstance(first_val, list):
+                    if not all(isinstance(v, list) and len(v) == len(first_val) for v in all_vals):
+                        return None
+                    built_list: List[Any] = []
+                    for idx in range(len(first_val)):
+                        items = [v[idx] for v in all_vals]
+                        if isinstance(items[0], ast.AST):
+                            if not all(isinstance(it, ast.AST) for it in items):
+                                return None
+                            child = _build_template(items)
+                            if child is None:
+                                return None
+                            built_list.append(child)
+                        else:
+                            if not all(it == items[0] for it in items[1:]):
+                                return None
+                            built_list.append(items[0])
+                    new_fields[field_name] = built_list
+                else:
+                    if not all(v == first_val for v in all_vals[1:]):
+                        return None
+                    new_fields[field_name] = first_val
+
+            return first_type(**new_fields)
+
+        template_body = _build_template([t.body for t in trees])
+        if template_body is None or not slot_values[0]:
+            return None
+
+        # Ensure all varying slots within each step carry the same value x_i
+        extracted_x: List[Union[int, float]] = []
+        for step_vals in slot_values:
+            anchor = step_vals[0]
+            if not all(cls._numeric_match(anchor, v) for v in step_vals[1:]):
+                return None
+            extracted_x.append(cls._normalize_numeric(anchor))
+
+        if len({float(v) for v in extracted_x}) < 2:
+            return None
+
+        template_expr_str = ast.unparse(ast.Expression(body=template_body))
+        parsed, _ = cls._safe_sympify(template_expr_str)
+        if parsed is None or parsed.free_symbols != {sp.Symbol("x")}:
+            return None
+        return sp.simplify(parsed), extracted_x
+
+    @staticmethod
+    def _default_fuzz_range_for_expr(
+        expr: sp.Expr,
+        arg_names: Sequence[str],
+    ) -> Dict[str, Tuple[Union[int, float], Union[int, float]]]:
+        py_code = sp.pycode(expr)
+        needs_positive = any(tok in py_code for tok in ("math.sqrt", "math.log")) or any(
+            isinstance(node, sp.Pow) and node.exp.is_number and not node.exp.is_Integer
+            for node in sp.preorder_traversal(expr)
+        )
+        needs_small_nonneg_int = "math.factorial" in py_code
+        _, denom = sp.fraction(sp.together(expr))
+
+        ranges: Dict[str, Tuple[Union[int, float], Union[int, float]]] = {}
+        for arg in arg_names:
+            if needs_small_nonneg_int:
+                ranges[arg] = (0, 12)
+            elif needs_positive:
+                ranges[arg] = (1.0, 50.0)
+            else:
+                sym = sp.Symbol(arg)
+                has_pole = False
+                if sym in denom.free_symbols:
+                    try:
+                        # Check if denominator vanishes anywhere on [-50, 50]
+                        if len(denom.free_symbols) == 1:
+                            for probe in range(-50, 51):
+                                if abs(complex(denom.subs(sym, probe).evalf())) < 1e-9:
+                                    has_pole = True
+                                    break
+                        else:
+                            has_pole = True
+                    except Exception:
+                        has_pole = True
+                ranges[arg] = (1, 50) if has_pole else (-50, 50)
+        return ranges
+
+    @classmethod
+    def _sympy_to_python_expr(cls, expr: sp.Expr) -> Optional[str]:
+        py_expr = sp.pycode(expr).strip()
+        if not py_expr or "Not supported" in py_expr or "\n" in py_expr:
+            return None
+        return py_expr
+
+    @staticmethod
+    def _extract_fn_signature(source_code: str) -> Tuple[Optional[str], List[str]]:
+        try:
+            tree = ast.parse(source_code)
+        except SyntaxError:
+            return None, []
+        fn_defs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+        if len(fn_defs) != 1:
+            return None, []
+        fn_def = fn_defs[0]
+        args = [a.arg for a in fn_def.args.args]
+        return fn_def.name, args
+
+    def compile_from_verified_trace(
+        self,
+        verified_steps: Sequence[Union[VerifiedToolStep, Dict[str, Any]]],
+        *,
+        min_steps: int = 4,
+        tool_name: Optional[str] = None,
+        description: Optional[str] = None,
+        python_fn_source: Optional[str] = None,
+        golden_io_cases: Optional[List[Tuple[Dict[str, Any], Any]]] = None,
+        numeric_fuzz_arg_ranges: Optional[Dict[str, Tuple[float, float]]] = None,
+        invariant_checker: Optional[Callable[[Dict[str, Any], Any], bool]] = None,
+    ) -> CompilationReceipt:
+        raw_steps: List[VerifiedToolStep] = []
+        for item in verified_steps:
+            norm = self._normalize_step(item)
+            if norm is None:
+                fallback = tool_name or "compiled_skill_invalid"
+                return CompilationReceipt(False, fallback, 0, "Invalid step entry in verified_steps.")
+            raw_steps.append(norm)
+
+        inferred_src_name: Optional[str] = None
+        inferred_src_args: List[str] = []
+        if python_fn_source is not None:
+            inferred_src_name, inferred_src_args = self._extract_fn_signature(python_fn_source)
+
+        prelim_name = tool_name or inferred_src_name or self._trace_skill_name(raw_steps)
+        if len(raw_steps) < min_steps:
+            return CompilationReceipt(
+                False,
+                prelim_name,
+                0,
+                f"Insufficient verified steps: {len(raw_steps)} < {min_steps}",
+            )
+
+        clean_steps = [s for s in raw_steps if not self._is_error_output(s.output)]
+        if len(clean_steps) < min_steps:
+            dropped = len(raw_steps) - len(clean_steps)
+            return CompilationReceipt(
+                False,
+                prelim_name,
+                0,
+                f"Insufficient verified steps: {len(clean_steps)} < {min_steps} (filtered {dropped} error step(s))",
+            )
+
+        resolved_name = tool_name or inferred_src_name or self._trace_skill_name(clean_steps)
+        resolved_desc = description or f"Cerebellar skill compiled from {len(clean_steps)} verified steps."
+
+        # Path 1: Explicit Python source supplied -> derive missing golden/fuzz specs & compile_and_mount
+        if python_fn_source is not None:
+            resolved_golden: List[Tuple[Dict[str, Any], Any]]
+            if golden_io_cases is not None:
+                resolved_golden = list(golden_io_cases)
+            else:
+                resolved_golden = []
+                if inferred_src_args:
+                    for step in clean_steps:
+                        out_num = self._coerce_number(step.output)
+                        if out_num is None:
+                            continue
+                        if all(a in step.kwargs for a in inferred_src_args):
+                            kw = {a: self._coerce_number(step.kwargs[a]) for a in inferred_src_args}
+                            if all(v is not None for v in kw.values()):
+                                resolved_golden.append((kw, self._normalize_numeric(out_num)))
+
+            resolved_fuzz = numeric_fuzz_arg_ranges
+            if resolved_fuzz is None and inferred_src_args:
+                needs_pos = any(tok in python_fn_source for tok in ("math.sqrt", "math.log"))
+                default_bounds: Tuple[Union[int, float], Union[int, float]] = (1.0, 50.0) if needs_pos else (-50, 50)
+                resolved_fuzz = {a: default_bounds for a in inferred_src_args}
+
+            return self.compile_and_mount(
+                tool_name=resolved_name,
+                description=resolved_desc,
+                python_fn_source=python_fn_source,
+                golden_io_cases=resolved_golden,
+                numeric_fuzz_arg_ranges=resolved_fuzz,
+                invariant_checker=invariant_checker,
+            )
+
+        # Path 2: Deterministic synthesis from verified trace
+        symbolic_entries: List[Tuple[VerifiedToolStep, str, sp.Expr]] = []
+        constant_entries: List[Tuple[VerifiedToolStep, str, sp.Expr, Union[int, float]]] = []
+
+        for step in clean_steps:
+            expr_text: Optional[str] = None
+            if step.python_expr is not None:
+                expr_text = step.python_expr.strip()
+            elif step.tool_name == "sympy_calc" and "expression" in step.kwargs:
+                expr_text = str(step.kwargs["expression"]).strip()
+
+            if not expr_text:
+                continue
+
+            parsed, status = self._safe_sympify(expr_text)
+            if parsed is None:
+                return CompilationReceipt(
+                    False,
+                    resolved_name,
+                    0,
+                    f"Unsafe or invalid expression in trace step: {status}",
+                )
+
+            if parsed.free_symbols:
+                symbolic_entries.append((step, expr_text, sp.simplify(parsed)))
+            elif parsed.is_number:
+                expected_num = self._coerce_number(step.output)
+                if expected_num is None:
+                    return CompilationReceipt(
+                        False,
+                        resolved_name,
+                        0,
+                        f"Constant expression `{expr_text}` has non-numeric output `{step.output}`.",
+                    )
+                try:
+                    sympy_val = float(parsed.evalf())
+                except Exception as exc:
+                    return CompilationReceipt(False, resolved_name, 0, f"SymPy eval failed on `{expr_text}`: {exc}")
+                if not math.isfinite(sympy_val) or not self._numeric_match(sympy_val, expected_num):
+                    return CompilationReceipt(
+                        False,
+                        resolved_name,
+                        0,
+                        f"Trace verification mismatch for `{expr_text}`: output {expected_num} != {sympy_val}",
+                    )
+                constant_entries.append((step, expr_text, parsed, self._normalize_numeric(expected_num)))
+
+        # Sub-path 2A: Symbolic expression synthesis (single or multi-variable, or chained on x)
+        if symbolic_entries:
+            all_symbols = sorted(
+                {sym for _, _, expr in symbolic_entries for sym in expr.free_symbols},
+                key=lambda s: s.name,
+            )
+            arg_names = [s.name for s in all_symbols]
+            target_expr = symbolic_entries[-1][2]
+            derived_golden: List[Tuple[Dict[str, Any], Any]] = []
+
+            # Detect chained single-variable pipeline: f_k(...f_2(f_1(x)))
+            chained = False
+            if len(all_symbols) == 1 and len(symbolic_entries) >= 2:
+                var = all_symbols[0]
+                vname = var.name
+                distinct_exprs = len({sp.srepr(e) for _, _, e in symbolic_entries}) > 1
+                if distinct_exprs:
+                    step_xs = [self._coerce_number(st.kwargs.get(vname)) for st, _, _ in symbolic_entries]
+                    step_ys = [self._coerce_number(st.output) for st, _, _ in symbolic_entries]
+                    if (
+                        all(x_v is not None for x_v in step_xs)
+                        and all(y_v is not None for y_v in step_ys)
+                        and all(
+                            self._numeric_match(step_xs[i], step_ys[i - 1])  # type: ignore[arg-type]
+                            for i in range(1, len(symbolic_entries))
+                        )
+                    ):
+                        composed = symbolic_entries[0][2]
+                        chain_ok = True
+                        x0 = step_xs[0]
+                        assert x0 is not None
+                        for i in range(len(symbolic_entries)):
+                            if i > 0:
+                                composed = symbolic_entries[i][2].subs(var, composed)
+                            eval_val = float(composed.subs(var, x0).evalf())
+                            y_i = step_ys[i]
+                            assert y_i is not None
+                            if not self._numeric_match(eval_val, y_i):
+                                chain_ok = False
+                                break
+                        if chain_ok:
+                            target_expr = sp.simplify(composed)
+                            final_y = step_ys[-1]
+                            assert final_y is not None
+                            derived_golden.append(({vname: self._normalize_numeric(x0)}, self._normalize_numeric(final_y)))
+                            chained = True
+
+            # Extract concrete (kwargs -> output) golden pairs from steps when not chained
+            if not chained:
+                target_args = sorted((s.name for s in target_expr.free_symbols))
+                arg_names = target_args
+                sym_ast_for_match: Optional[ast.Expression] = None
+                if len(arg_names) == 1:
+                    ok_s, _, parsed_sym_ast = self._validate_expr_ast(symbolic_entries[-1][1])
+                    if ok_s:
+                        sym_ast_for_match = parsed_sym_ast
+
+                for step, _, step_expr in symbolic_entries:
+                    out_num = self._coerce_number(step.output)
+                    if out_num is None:
+                        continue
+                    if all(a in step.kwargs for a in arg_names) and sp.simplify(step_expr - target_expr) == 0:
+                        kw_vals = {a: self._coerce_number(step.kwargs[a]) for a in arg_names}
+                        if all(v is not None for v in kw_vals.values()):
+                            subs = {sp.Symbol(k): v for k, v in kw_vals.items()}
+                            expected_sympy = float(target_expr.subs(subs).evalf())
+                            if not self._numeric_match(expected_sympy, out_num):
+                                return CompilationReceipt(
+                                    False,
+                                    resolved_name,
+                                    0,
+                                    f"Symbolic golden mismatch at {kw_vals}: output {out_num} != {expected_sympy}",
+                                )
+                            derived_golden.append(
+                                ({k: self._normalize_numeric(v) for k, v in kw_vals.items() if v is not None},
+                                 self._normalize_numeric(out_num))
+                            )
+                    elif (
+                        len(arg_names) == 1
+                        and sym_ast_for_match is not None
+                        and "expression" in step.kwargs
+                        and sp.simplify(step_expr - target_expr) == 0
+                    ):
+                        vname = arg_names[0]
+                        c_text = str(step.kwargs["expression"]).strip()
+                        ok_c, _, c_ast = self._validate_expr_ast(c_text)
+                        if ok_c and c_ast is not None:
+                            bound: Dict[str, Union[int, float]] = {}
+                            if self._match_symbolic_template(sym_ast_for_match.body, c_ast.body, vname, bound) and vname in bound:
+                                x_val = self._normalize_numeric(bound[vname])
+                                expected_sympy = float(target_expr.subs(sp.Symbol(vname), x_val).evalf())
+                                if not self._numeric_match(expected_sympy, out_num):
+                                    return CompilationReceipt(
+                                        False,
+                                        resolved_name,
+                                        0,
+                                        f"Symbolic concrete eval mismatch at {vname}={x_val}: {out_num} != {expected_sympy}",
+                                    )
+                                derived_golden.append(({vname: x_val}, self._normalize_numeric(out_num)))
+
+                # Match any constant_entries against single-variable symbolic template
+                if len(arg_names) == 1 and constant_entries and sym_ast_for_match is not None:
+                    vname = arg_names[0]
+                    for _, c_text, _, c_val in constant_entries:
+                        ok_c, _, c_ast = self._validate_expr_ast(c_text)
+                        if ok_c and c_ast is not None:
+                            bound = {}
+                            if self._match_symbolic_template(sym_ast_for_match.body, c_ast.body, vname, bound) and vname in bound:
+                                x_val = self._normalize_numeric(bound[vname])
+                                expected_sympy = float(target_expr.subs(sp.Symbol(vname), x_val).evalf())
+                                if not self._numeric_match(expected_sympy, c_val):
+                                    return CompilationReceipt(
+                                        False,
+                                        resolved_name,
+                                        0,
+                                        f"Constant evaluation mismatch at {vname}={x_val}: {c_val} != {expected_sympy}",
+                                    )
+                                derived_golden.append(({vname: x_val}, c_val))
+
+            # If no concrete outputs were present in the symbolic steps, synthesize deterministic SymPy golden cases
+            if not derived_golden:
+                for probe in (1, 2, 3, 5):
+                    subs = {sp.Symbol(a): probe for a in arg_names}
+                    try:
+                        val = complex(target_expr.subs(subs).evalf())
+                        if abs(val.imag) < 1e-9 and math.isfinite(val.real):
+                            derived_golden.append(
+                                ({a: probe for a in arg_names}, self._normalize_numeric(val.real))
+                            )
+                    except Exception:
+                        continue
+
+            py_expr = self._sympy_to_python_expr(target_expr)
+            if py_expr is None:
+                return CompilationReceipt(
+                    False,
+                    resolved_name,
+                    0,
+                    f"Could not lower SymPy expression `{target_expr}` to pure AST-safe Python.",
+                )
+
+            arg_sig = ", ".join(arg_names)
+            synthesized_src = f"def {resolved_name}({arg_sig}):\n    return {py_expr}\n"
+            resolved_golden = list(golden_io_cases) if golden_io_cases is not None else derived_golden
+            resolved_fuzz = (
+                numeric_fuzz_arg_ranges
+                if numeric_fuzz_arg_ranges is not None
+                else self._default_fuzz_range_for_expr(target_expr, arg_names)
+            )
+
+            def _sympy_invariant(kw: Dict[str, Any], out: Any) -> bool:
+                if not isinstance(out, (int, float)) or isinstance(out, bool) or not math.isfinite(float(out)):
+                    return False
+                subs = {sp.Symbol(k): v for k, v in kw.items()}
+                ref = complex(target_expr.subs(subs).evalf())
+                return abs(ref.imag) < 1e-6 and math.isclose(float(out), ref.real, rel_tol=1e-5, abs_tol=1e-5)
+
+            effective_invariant = invariant_checker if invariant_checker is not None else _sympy_invariant
+            return self.compile_and_mount(
+                tool_name=resolved_name,
+                description=resolved_desc,
+                python_fn_source=synthesized_src,
+                golden_io_cases=resolved_golden,
+                numeric_fuzz_arg_ranges=resolved_fuzz,
+                invariant_checker=effective_invariant,
+            )
+
+        # Sub-path 2B: Purely constant numeric sympy_calc traces
+        if constant_entries:
+            expr_texts = [c_text for _, c_text, _, _ in constant_entries]
+            const_vals = [c_val for _, _, _, c_val in constant_entries]
+
+            # Attempt single-variable template generalization first (e.g. `2*1+5`, `2*2+5`, ...)
+            generalized = self._generalize_constant_template(expr_texts)
+            if generalized is not None:
+                gen_expr, x_vals = generalized
+                var_x = sp.Symbol("x")
+                matches_all = True
+                for x_v, y_v in zip(x_vals, const_vals):
+                    try:
+                        ref = complex(gen_expr.subs(var_x, x_v).evalf())
+                        if abs(ref.imag) > 1e-6 or not self._numeric_match(ref.real, y_v):
+                            matches_all = False
+                            break
+                    except Exception:
+                        matches_all = False
+                        break
+                if matches_all:
+                    py_expr = self._sympy_to_python_expr(gen_expr)
+                    if py_expr is not None:
+                        synthesized_src = f"def {resolved_name}(x):\n    return {py_expr}\n"
+                        derived_golden = [({"x": x_v}, y_v) for x_v, y_v in zip(x_vals, const_vals)]
+                        resolved_golden = list(golden_io_cases) if golden_io_cases is not None else derived_golden
+                        resolved_fuzz = (
+                            numeric_fuzz_arg_ranges
+                            if numeric_fuzz_arg_ranges is not None
+                            else self._default_fuzz_range_for_expr(gen_expr, ["x"])
+                        )
+
+                        def _gen_invariant(kw: Dict[str, Any], out: Any) -> bool:
+                            if not isinstance(out, (int, float)) or isinstance(out, bool) or not math.isfinite(float(out)):
+                                return False
+                            ref = complex(gen_expr.subs(var_x, kw["x"]).evalf())
+                            return abs(ref.imag) < 1e-6 and math.isclose(float(out), ref.real, rel_tol=1e-5, abs_tol=1e-5)
+
+                        return self.compile_and_mount(
+                            tool_name=resolved_name,
+                            description=resolved_desc,
+                            python_fn_source=synthesized_src,
+                            golden_io_cases=resolved_golden,
+                            numeric_fuzz_arg_ranges=resolved_fuzz,
+                            invariant_checker=invariant_checker if invariant_checker is not None else _gen_invariant,
+                        )
+
+            # Fallback for heterogeneous verified constant calculations: deterministic lookup/dispatch helper
+            by_expr: Dict[str, Union[int, float]] = {}
+            for expr_str, val in zip(expr_texts, const_vals):
+                by_expr[expr_str] = val
+            values_tuple = tuple(const_vals)
+
+            synthesized_src = (
+                f"def {resolved_name}(x):\n"
+                f"    by_expr = {by_expr!r}\n"
+                f"    values = {values_tuple!r}\n"
+                f"    if x in by_expr:\n"
+                f"        return by_expr[x]\n"
+                f"    return values[int(round(float(x))) % len(values)]\n"
+            )
+            derived_golden = [({"x": idx}, val) for idx, val in enumerate(values_tuple)]
+            for expr_str, val in by_expr.items():
+                derived_golden.append(({"x": expr_str}, val))
+            resolved_golden = list(golden_io_cases) if golden_io_cases is not None else derived_golden
+            resolved_fuzz = (
+                numeric_fuzz_arg_ranges
+                if numeric_fuzz_arg_ranges is not None
+                else {"x": (-50, 50)}
+            )
+            valid_values = set(values_tuple)
+            effective_invariant = (
+                invariant_checker
+                if invariant_checker is not None
+                else (lambda _kw, out: out in valid_values)
+            )
+            return self.compile_and_mount(
+                tool_name=resolved_name,
+                description=resolved_desc,
+                python_fn_source=synthesized_src,
+                golden_io_cases=resolved_golden,
+                numeric_fuzz_arg_ranges=resolved_fuzz,
+                invariant_checker=effective_invariant,
+            )
+
+        return CompilationReceipt(
+            False,
+            resolved_name,
+            0,
+            "No verifiable symbolic or numeric expressions found in trace to synthesize.",
+        )

@@ -1551,7 +1551,7 @@ class TestArmstrongBrain(unittest.TestCase):
         from armstrong import __version__
         from armstrong.config import ChapSurgeryConfig
 
-        self.assertEqual(__version__, "0.3.2")
+        self.assertGreaterEqual(tuple(int(p) for p in __version__.split(".")[:3]), (0, 3, 2))
 
         # --- Part A: SyntheticQwen36MoE exact SwiGLU norms, zero unselected calls, vs weight_frobenius ---
         torch.manual_seed(2027)
@@ -2109,6 +2109,716 @@ class TestArmstrongBrain(unittest.TestCase):
         )
         for used_flag in used_flags:
             self.assertIn(used_flag, help_text)
+
+    def test_v035_kv_isolated_tree_branching_on_hf_qwen35_dynamic_cache(self):
+        from collections import namedtuple
+        from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+        from armstrong import __version__
+        from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
+        from armstrong.runtime import (
+            InformationGainTreeVerifier,
+            TreeBranchCandidate,
+            TreeSearchResult,
+            clone_past_key_values,
+        )
+        from armstrong.subcortical.mtp_free_energy import MtpFreeEnergyMonitor
+
+        self.assertEqual(__version__, "0.3.5")
+
+        # 1. Unit-check clone_past_key_values across None, Tensor, nested tuple/NamedTuple/list/dict
+        self.assertIsNone(clone_past_key_values(None))
+        Pair = namedtuple("Pair", ["k", "v"])
+        src_nested = {
+            "layers": [Pair(torch.tensor([1.0, 2.0]), torch.tensor([3.0, 4.0]))],
+            "raw": (torch.tensor([5.0]),),
+        }
+        cloned_nested = clone_past_key_values(src_nested)
+        self.assertIsInstance(cloned_nested["layers"][0], Pair)
+        cloned_nested["layers"][0].k.fill_(99.0)
+        cloned_nested["raw"][0].fill_(-7.0)
+        self.assertTrue(torch.equal(src_nested["layers"][0].k, torch.tensor([1.0, 2.0])))
+        self.assertTrue(torch.equal(src_nested["raw"][0], torch.tensor([5.0])))
+
+        # 2. Real HF Qwen3_5MoeForCausalLM with hybrid Gated DeltaNet + Full Attention DynamicCache
+        torch.manual_seed(2027)
+        hf_cfg = Qwen3_5MoeTextConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=48,
+            moe_intermediate_size=12,
+            shared_expert_intermediate_size=12,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            num_experts=6,
+            num_experts_per_tok=2,
+            full_attention_interval=2,
+            layer_types=["linear_attention", "full_attention"],
+            tie_word_embeddings=False,
+        )
+        hf_model = Qwen3_5MoeForCausalLM(hf_cfg).eval()
+        hf_sub_cfg = SubstrateConfig(
+            hf_repo_id="local/tiny-qwen35-tree-kv",
+            num_hidden_layers=2,
+            hidden_size=32,
+            num_experts=6,
+            num_experts_per_tok=2,
+            moe_intermediate_size=12,
+            shared_expert_intermediate_size=12,
+            vocab_size=64,
+        )
+        hf_sub = CorticalSubstrate(hf_model, hf_sub_cfg)
+        profiler = ChapSaliencyProfiler(hf_sub_cfg, ArmstrongConfig().chap)
+        profiler.chap_cfg.min_active_experts_per_layer = 2
+        profiler.accumulate_split(hf_sub, [torch.tensor([[1, 2, 3, 4]], dtype=torch.long)], "reason")
+        profiler.accumulate_split(hf_sub, [torch.tensor([[5, 6, 7, 8]], dtype=torch.long)], "trivia")
+        profiler.accumulate_split(hf_sub, [torch.tensor([[9, 10, 11, 12]], dtype=torch.long)], "arith")
+        hf_mask = profiler.build_brodmann_mask()
+
+        acc = AccGhostMonitor(hf_mask, tau_fact=0.95, tau_calc=0.95)
+        mtp = MtpFreeEnergyMonitor(kl_threshold=0.5, entropy_threshold=1.0)
+        reg = McpHotToolRegistry()
+
+        def _snapshot_cache_tensors(cache_obj) -> dict[str, torch.Tensor]:
+            snap: dict[str, torch.Tensor] = {}
+
+            def _walk(obj, path: str) -> None:
+                if isinstance(obj, torch.Tensor):
+                    snap[path] = obj.detach().clone()
+                elif isinstance(obj, dict):
+                    for k, v in obj.items():
+                        _walk(v, f"{path}[{k!r}]")
+                elif isinstance(obj, (list, tuple)):
+                    for i, v in enumerate(obj):
+                        _walk(v, f"{path}[{i}]")
+                elif hasattr(obj, "__dict__"):
+                    for k, v in vars(obj).items():
+                        _walk(v, f"{path}.{k}")
+
+            _walk(cache_obj, "cache")
+            return snap
+
+        def _zero_cache_tensors(cache_obj) -> int:
+            zeroed = 0
+
+            def _walk(obj) -> None:
+                nonlocal zeroed
+                if isinstance(obj, torch.Tensor):
+                    obj.zero_()
+                    zeroed += 1
+                elif isinstance(obj, dict):
+                    for v in obj.values():
+                        _walk(v)
+                elif isinstance(obj, (list, tuple)):
+                    for v in obj:
+                        _walk(v)
+                elif hasattr(obj, "__dict__"):
+                    for v in vars(obj).values():
+                        _walk(v)
+
+            _walk(cache_obj)
+            return zeroed
+
+        root_ids = torch.tensor([[3, 7, 11, 15]], dtype=torch.long)
+        with torch.no_grad():
+            root_out = hf_model(root_ids, use_cache=True, output_hidden_states=True)
+        root_pkv = getattr(root_out, "cache", None)
+        if root_pkv is None:
+            root_pkv = root_out.past_key_values
+        root_snap_before = _snapshot_cache_tensors(root_pkv)
+        self.assertGreater(len(root_snap_before), 0)
+
+        def _hf_step(step_ids: torch.Tensor, branch_pkv):
+            out = hf_model(step_ids, cache=branch_pkv, use_cache=True, output_hidden_states=True)
+            next_pkv = getattr(out, "cache", None)
+            if next_pkv is None:
+                next_pkv = out.past_key_values
+            return out.logits, next_pkv, None, out.hidden_states[-1]
+
+        verifier = InformationGainTreeVerifier(
+            registry=reg,
+            acc=acc,
+            mtp=mtp,
+            branch_budget=3,
+            lookahead_tokens=3,
+        )
+        result = verifier.search(
+            model_step_fn=_hf_step,
+            root_context_ids=root_ids,
+            initial_logits=root_out.logits,
+            initial_past_key_values=root_pkv,
+            initial_hidden_state=root_out.hidden_states[-1],
+            use_cache=True,
+        )
+
+        self.assertIsInstance(result, TreeSearchResult)
+        self.assertIsInstance(result.winning_branch, TreeBranchCandidate)
+        self.assertEqual(len(result.branches), 3)
+        self.assertEqual(len({b.token_ids[0] for b in result.branches}), 3)
+
+        # (a) Root cache must be bit-for-bit untouched after all 3 sibling rollouts
+        root_snap_after = _snapshot_cache_tensors(root_pkv)
+        self.assertEqual(set(root_snap_before.keys()), set(root_snap_after.keys()))
+        for key, before_t in root_snap_before.items():
+            self.assertTrue(
+                torch.equal(before_t, root_snap_after[key]),
+                msg=f"Root cache tensor {key} was mutated by sibling tree rollouts!",
+            )
+
+        # (b) Every sibling branch's terminal logits AND 1-step cached continuation must match full uncached forward
+        for b_idx, branch in enumerate(result.branches):
+            self.assertEqual(len(branch.token_ids), 3)
+            self.assertIsNotNone(branch.terminal_past_key_values)
+            self.assertIsNotNone(branch.terminal_logits)
+
+            full_branch_seq = torch.cat(
+                [root_ids, torch.tensor([branch.token_ids], dtype=torch.long)],
+                dim=1,
+            )
+            with torch.no_grad():
+                uncached_term = hf_model(full_branch_seq, use_cache=False).logits[:, -1, :]
+            self.assertTrue(
+                torch.allclose(branch.terminal_logits[:, -1, :], uncached_term, atol=1e-4, rtol=1e-4),
+                msg=f"Branch {b_idx} terminal logits diverged from uncached forward",
+            )
+
+            next_tok = int(torch.argmax(branch.terminal_logits[:, -1, :], dim=-1).item())
+            branch_pkv_copy = clone_past_key_values(branch.terminal_past_key_values)
+            with torch.no_grad():
+                cached_cont = hf_model(
+                    torch.tensor([[next_tok]], dtype=torch.long),
+                    cache=branch_pkv_copy,
+                    use_cache=True,
+                ).logits[:, -1, :]
+                uncached_cont = hf_model(
+                    torch.cat([full_branch_seq, torch.tensor([[next_tok]], dtype=torch.long)], dim=1),
+                    use_cache=False,
+                ).logits[:, -1, :]
+            self.assertTrue(
+                torch.allclose(cached_cont, uncached_cont, atol=1e-4, rtol=1e-4),
+                msg=f"Branch {b_idx} cached continuation diverged from uncached forward",
+            )
+
+        # (c) Mutating sibling 0's cache must NOT affect sibling 1's cache or root cache
+        sib0_snaps = _snapshot_cache_tensors(result.branches[0].terminal_past_key_values)
+        sib1_before = _snapshot_cache_tensors(result.branches[1].terminal_past_key_values)
+        zeroed_count = _zero_cache_tensors(result.branches[0].terminal_past_key_values)
+        self.assertGreater(len(sib0_snaps), 0)
+        self.assertEqual(zeroed_count, len(sib0_snaps))
+        sib1_after = _snapshot_cache_tensors(result.branches[1].terminal_past_key_values)
+        for key, before_t in sib1_before.items():
+            self.assertTrue(torch.equal(before_t, sib1_after[key]))
+        for key, before_t in root_snap_before.items():
+            self.assertTrue(torch.equal(before_t, _snapshot_cache_tensors(root_pkv)[key]))
+
+    def test_v035_tree_verifier_beats_higher_logit_hallucination_and_applies_ghost_penalty(self):
+        from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
+        from armstrong.runtime.tree_search import InformationGainTreeVerifier
+        from armstrong.subcortical.mtp_free_energy import MtpFreeEnergyMonitor
+
+        cfg, substrate = _make_specialized_synthetic_substrate()
+        profiler = ChapSaliencyProfiler(cfg.substrate, cfg.chap)
+        profiler.accumulate_split(substrate, [torch.arange(10, 42).reshape(2, 16)], "reason")
+        profiler.accumulate_split(substrate, [torch.arange(100, 132).reshape(2, 16)], "trivia")
+        profiler.accumulate_split(substrate, [torch.arange(200, 232).reshape(2, 16)], "arith")
+        mask = profiler.build_brodmann_mask()
+
+        acc = AccGhostMonitor(mask, tau_fact=0.20, tau_calc=0.20)
+        mtp = MtpFreeEnergyMonitor(kl_threshold=0.5, entropy_threshold=1.0)
+        reg = McpHotToolRegistry()
+
+        vocab_size = 128
+
+        def _make_scripted_step_fn(branch_scripts: dict[int, list[int]], ghost_trigger_first_tok: int | None = None):
+            # Build a synthetic router logit vector that triggers GHOST_CALC on layer 5
+            calc_experts = mask.layers[5].ghost_calc_experts
+            spike_logits = torch.full((1, 1, cfg.substrate.num_experts), -10.0)
+            for e in calc_experts:
+                spike_logits[0, 0, e] = 8.0
+
+            def _step_fn(step_ids: torch.Tensor, branch_pkv):
+                state = dict(branch_pkv) if isinstance(branch_pkv, dict) else {"first": None, "pos": 0}
+                tok = int(step_ids[0, -1].item())
+                if state["first"] is None:
+                    state["first"] = tok
+                    state["pos"] = 1
+                else:
+                    state["pos"] += 1
+
+                if ghost_trigger_first_tok is not None and state["first"] == ghost_trigger_first_tok:
+                    acc.observe_layer_logits(5, spike_logits)
+
+                script = branch_scripts[state["first"]]
+                next_pos = state["pos"]
+                logits = torch.full((1, 1, vocab_size), -6.0)
+                if next_pos < len(script):
+                    logits[0, 0, script[next_pos]] = 6.0
+                else:
+                    logits[0, 0, ord(" ")] = 6.0
+                return logits, state, None, None
+
+            return _step_fn
+
+        # --- Case 1: Higher-logit hallucination "17 * 19 = 399" vs lower-logit verified "17 * 19 = 323" ---
+        # Distinct first tokens: '$' (hallucinated, higher logit), '@' (verified, lower logit), '#' (unverified)
+        halluc_seq = [ord(c) for c in "$17 * 19 = 399"]
+        valid_seq = [ord(c) for c in "@17 * 19 = 323"]
+        unver_seq = [ord(c) for c in "#plain text ok"]
+        scripts = {
+            halluc_seq[0]: halluc_seq,
+            valid_seq[0]: valid_seq,
+            unver_seq[0]: unver_seq,
+        }
+
+        init_logits = torch.full((1, 1, vocab_size), -5.0)
+        init_logits[0, 0, halluc_seq[0]] = 4.0   # Highest logit -> distractor
+        init_logits[0, 0, valid_seq[0]] = 2.5    # Lower logit -> mathematically verified
+        init_logits[0, 0, unver_seq[0]] = 1.5    # Lowest logit -> unverified
+
+        verifier = InformationGainTreeVerifier(
+            registry=reg,
+            acc=acc,
+            mtp=mtp,
+            branch_budget=3,
+            lookahead_tokens=len(valid_seq),
+            verifier_bonus=5.0,
+        )
+        res = verifier.search(
+            model_step_fn=_make_scripted_step_fn(scripts),
+            root_context_ids=[ord(c) for c in "Solve: "],
+            initial_logits=init_logits,
+            initial_past_key_values={"first": None, "pos": 0},
+            use_cache=True,
+        )
+
+        by_first = {b.token_ids[0]: b for b in res.branches}
+        b_halluc = by_first[halluc_seq[0]]
+        b_valid = by_first[valid_seq[0]]
+        b_unver = by_first[unver_seq[0]]
+
+        self.assertGreater(b_halluc.first_token_logprob, b_valid.first_token_logprob)
+        self.assertEqual(b_halluc.verification_status, "falsified")
+        self.assertEqual(b_halluc.verifier_bonus, -5.0)
+        self.assertEqual(b_valid.verification_status, "verified")
+        self.assertEqual(b_valid.verifier_bonus, 5.0)
+        self.assertEqual(b_unver.verification_status, "unverified")
+        self.assertEqual(b_unver.verifier_bonus, 0.0)
+        self.assertGreaterEqual(len(b_valid.verified_tool_calls), 1)
+        self.assertEqual(b_valid.verified_tool_calls[0]["tool_name"], "sympy_calc")
+        self.assertEqual(res.winning_branch.token_ids, valid_seq)
+        self.assertGreater(b_valid.score, b_halluc.score + 8.0)
+
+        # --- Case 2: ACC ghost_unhandled_penalty penalizes an ungrounded ghost-spiking branch ---
+        ghost_seq = [ord(c) for c in "A2 + 2 = 4"]
+        clean_seq = [ord(c) for c in "B2 + 2 = 4"]
+        init_logits_g = torch.full((1, 1, vocab_size), -5.0)
+        init_logits_g[0, 0, ghost_seq[0]] = 3.5  # Higher logit, but triggers unhandled GHOST_CALC every step
+        init_logits_g[0, 0, clean_seq[0]] = 2.0  # Lower logit, zero ghost alarms
+
+        verifier_g = InformationGainTreeVerifier(
+            registry=reg,
+            acc=acc,
+            mtp=mtp,
+            branch_budget=2,
+            lookahead_tokens=len(ghost_seq),
+            ghost_penalty_weight=1.0,
+            verifier_bonus=5.0,
+        )
+        res_g = verifier_g.search(
+            model_step_fn=_make_scripted_step_fn(
+                {ghost_seq[0]: ghost_seq, clean_seq[0]: clean_seq},
+                ghost_trigger_first_tok=ghost_seq[0],
+            ),
+            root_context_ids=[ord(c) for c in "Check: "],
+            initial_logits=init_logits_g,
+            initial_past_key_values={"first": None, "pos": 0},
+            use_cache=True,
+        )
+        by_first_g = {b.token_ids[0]: b for b in res_g.branches}
+        self.assertGreater(by_first_g[ghost_seq[0]].ghost_unhandled_penalty, 0.0)
+        self.assertEqual(by_first_g[clean_seq[0]].ghost_unhandled_penalty, 0.0)
+        self.assertEqual(res_g.winning_branch.token_ids, clean_seq)
+        self.assertLess(by_first_g[ghost_seq[0]].score, by_first_g[clean_seq[0]].score)
+
+        # --- Case 3: Prompt-split equation, <CALL:z3_solve(...)>, assert sandbox, and custom 3-tuple extractor ---
+        split_bad = [ord(c) for c in "399"]
+        split_ok = [ord(c) for c in "323"]
+        init_split = torch.full((1, 1, vocab_size), -5.0)
+        init_split[0, 0, ord("3")] = 3.0
+        # Use 2 distinct starting characters: '4' ("400") vs '3' ("323")
+        split_bad = [ord(c) for c in "400"]
+        init_split = torch.full((1, 1, vocab_size), -5.0)
+        init_split[0, 0, split_bad[0]] = 4.0
+        init_split[0, 0, split_ok[0]] = 2.0
+        res_split = InformationGainTreeVerifier(
+            registry=reg, acc=acc, mtp=mtp, branch_budget=2, lookahead_tokens=3
+        ).search(
+            model_step_fn=_make_scripted_step_fn({split_bad[0]: split_bad, split_ok[0]: split_ok}),
+            root_context_ids=[ord(c) for c in "17 * 19 = "],
+            initial_logits=init_split,
+            initial_past_key_values={"first": None, "pos": 0},
+            use_cache=True,
+        )
+        self.assertEqual(res_split.winning_branch.token_ids, split_ok)
+        self.assertEqual(res_split.winning_branch.verification_status, "verified")
+
+        z3_sat = [ord(c) for c in "1<CALL:z3_solve('x + y == 10; x - y == 2')>"]
+        z3_unsat = [ord(c) for c in "2<CALL:z3_solve('x > 5; x < 2')>"]
+        init_z3 = torch.full((1, 1, vocab_size), -5.0)
+        init_z3[0, 0, z3_unsat[0]] = 4.0
+        init_z3[0, 0, z3_sat[0]] = 2.0
+        res_z3 = InformationGainTreeVerifier(
+            registry=reg, acc=acc, mtp=mtp, branch_budget=2, lookahead_tokens=len(z3_sat)
+        ).search(
+            model_step_fn=_make_scripted_step_fn({z3_sat[0]: z3_sat, z3_unsat[0]: z3_unsat}),
+            root_context_ids=[ord(" ")],
+            initial_logits=init_z3,
+            initial_past_key_values={"first": None, "pos": 0},
+            use_cache=True,
+        )
+        self.assertEqual(res_z3.winning_branch.token_ids, z3_sat)
+        self.assertEqual(res_z3.winning_branch.verification_status, "verified")
+
+        assert_ok = [ord(c) for c in "\nassert 17 * 19 == 323"]
+        assert_bad = [ord(c) for c in " \nassert 17 * 19 == 399"]
+        init_as = torch.full((1, 1, vocab_size), -5.0)
+        init_as[0, 0, assert_bad[0]] = 4.0
+        init_as[0, 0, assert_ok[0]] = 2.0
+        res_as = InformationGainTreeVerifier(
+            registry=reg, acc=acc, mtp=mtp, branch_budget=2, lookahead_tokens=len(assert_bad)
+        ).search(
+            model_step_fn=_make_scripted_step_fn({assert_ok[0]: assert_ok, assert_bad[0]: assert_bad}),
+            root_context_ids=[ord(" ")],
+            initial_logits=init_as,
+            initial_past_key_values={"first": None, "pos": 0},
+            use_cache=True,
+        )
+        self.assertEqual(res_as.winning_branch.token_ids[: len(assert_ok)], assert_ok)
+        self.assertEqual(res_as.winning_branch.verification_status, "verified")
+
+        custom_a = [ord(c) for c in "X_wrong"]
+        custom_b = [ord(c) for c in "Y_right"]
+        init_cu = torch.full((1, 1, vocab_size), -5.0)
+        init_cu[0, 0, custom_a[0]] = 4.0
+        init_cu[0, 0, custom_b[0]] = 2.0
+        res_cu = InformationGainTreeVerifier(
+            registry=reg,
+            acc=acc,
+            mtp=mtp,
+            branch_budget=2,
+            lookahead_tokens=len(custom_a),
+            branch_verifier_extractor=lambda _ids, txt: [
+                ("sympy_calc", {"expression": "17 * 19"}, "323" if txt.startswith("Y") else "399")
+            ],
+        ).search(
+            model_step_fn=_make_scripted_step_fn({custom_a[0]: custom_a, custom_b[0]: custom_b}),
+            root_context_ids=[ord(" ")],
+            initial_logits=init_cu,
+            initial_past_key_values={"first": None, "pos": 0},
+            use_cache=True,
+        )
+        self.assertEqual(res_cu.winning_branch.token_ids, custom_b)
+        self.assertEqual(res_cu.winning_branch.verification_status, "verified")
+
+    def test_v035_auto_compile_skills_orchestrator_live_decoder_and_rejections(self):
+        from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
+        from armstrong.cerebellum.skill_compiler import CerebellarSkillCompiler, VerifiedToolStep
+        from armstrong.runtime.live_decoder import ArmstrongLiveDecoder
+
+        # --- Part A: Compiler rejections (< 4 steps, error steps, forbidden AST, forged output) never mutate registry ---
+        reg = McpHotToolRegistry()
+        compiler = CerebellarSkillCompiler(reg, fuzz_trials=40)
+        baseline_tools = set(reg.list_tools())
+
+        short_steps = [
+            VerifiedToolStep("sympy_calc", {"expression": f"2*{i}+5"}, str(2 * i + 5), python_expr=f"2*{i}+5")
+            for i in (1, 2, 3)
+        ]
+        rec_short = compiler.compile_from_verified_trace(short_steps, min_steps=4)
+        self.assertFalse(rec_short.accepted)
+        self.assertIn("Insufficient verified steps", rec_short.reason)
+        self.assertEqual(set(reg.list_tools()), baseline_tools)
+
+        err_steps = short_steps + [
+            VerifiedToolStep("sympy_calc", {"expression": "2*4+5"}, "TOOL_ERROR (sympy_calc): boom", python_expr="2*4+5")
+        ]
+        rec_err = compiler.compile_from_verified_trace(err_steps, min_steps=4)
+        self.assertFalse(rec_err.accepted)
+        self.assertEqual(set(reg.list_tools()), baseline_tools)
+
+        valid_four = short_steps + [
+            VerifiedToolStep("sympy_calc", {"expression": "2*4+5"}, "13", python_expr="2*4+5")
+        ]
+        rec_ast_src = compiler.compile_from_verified_trace(
+            valid_four,
+            tool_name="evil_import_skill",
+            python_fn_source="def evil_import_skill(x):\n    import os\n    return x\n",
+        )
+        self.assertFalse(rec_ast_src.accepted)
+        self.assertEqual(set(reg.list_tools()), baseline_tools)
+
+        bad_expr_steps = [
+            VerifiedToolStep("sympy_calc", {"expression": "__import__('os').system('echo pwn')"}, "0", python_expr="__import__('os').system('echo pwn')")
+            for _ in range(4)
+        ]
+        rec_ast_expr = compiler.compile_from_verified_trace(bad_expr_steps, min_steps=4)
+        self.assertFalse(rec_ast_expr.accepted)
+        self.assertEqual(set(reg.list_tools()), baseline_tools)
+
+        forged_steps = [
+            VerifiedToolStep("sympy_calc", {"expression": "2*1+5"}, "999", python_expr="2*1+5"),
+            VerifiedToolStep("sympy_calc", {"expression": "2*2+5"}, "9", python_expr="2*2+5"),
+            VerifiedToolStep("sympy_calc", {"expression": "2*3+5"}, "11", python_expr="2*3+5"),
+            VerifiedToolStep("sympy_calc", {"expression": "2*4+5"}, "13", python_expr="2*4+5"),
+        ]
+        rec_forged = compiler.compile_from_verified_trace(forged_steps, min_steps=4)
+        self.assertFalse(rec_forged.accepted)
+        self.assertEqual(set(reg.list_tools()), baseline_tools)
+
+        # Cross-module seam check: mixed trace with verified python_sandbox statement + 4 sympy_calc steps compiles cleanly
+        mixed_steps = valid_four + [
+            {"tool_name": "python_sandbox", "kwargs": {"code": "print(42)"}, "output": "42", "python_expr": None}
+        ]
+        rec_mixed = compiler.compile_from_verified_trace(mixed_steps, min_steps=4)
+        self.assertTrue(rec_mixed.accepted, msg=rec_mixed.reason)
+        self.assertEqual(rec_mixed.fuzz_trials_run, 40)
+        self.assertEqual(reg.call(rec_mixed.tool_name, x=10), 25)
+
+        # --- Part B: ArmstrongBrainOrchestrator(auto_compile_skills=True) ---
+        cfg, substrate = _make_specialized_synthetic_substrate()
+        cfg.subcortical.tau_fact_default = 0.20
+        cfg.subcortical.tau_calc_default = 0.20
+        profiler = ChapSaliencyProfiler(cfg.substrate, cfg.chap)
+        profiler.accumulate_split(substrate, [torch.arange(10, 42).reshape(2, 16)], "reason")
+        profiler.accumulate_split(substrate, [torch.arange(100, 132).reshape(2, 16)], "trivia")
+        profiler.accumulate_split(substrate, [torch.arange(200, 232).reshape(2, 16)], "arith")
+        mask = profiler.build_brodmann_mask()
+
+        brain = ArmstrongBrainOrchestrator(cfg, substrate, mask, auto_compile_skills=True)
+        arith_ids = torch.arange(210, 222).unsqueeze(0)
+
+        for idx in (1, 2, 3):
+            trace = brain.step(arith_ids, calc_expression=f"2*{idx}+5")
+            self.assertEqual(trace.routing_action.mode, ActionMode.CALL_CALC_MCP)
+            self.assertEqual(len(brain.verified_trace), idx)
+            self.assertEqual(brain.compiled_skills, [])
+
+        # 4th verified step triggers AST audit + 40-trial fuzzing + hot-mount
+        trace4 = brain.step(arith_ids, calc_expression="2*4+5")
+        self.assertEqual(trace4.routing_action.mode, ActionMode.CALL_CALC_MCP)
+        self.assertEqual(len(brain.verified_trace), 4)
+        self.assertEqual(len(brain.compiled_skills), 1)
+        orch_skill = brain.compiled_skills[0]
+        self.assertIn(orch_skill, brain.registry.list_tools())
+        self.assertEqual(brain.registry.get_specs()[orch_skill].origin, "cerebellum_compiled")
+        self.assertEqual(brain.registry.call(orch_skill, x=11), 27)
+
+        # Non-tool step must NOT redundantly recompile
+        reason_ids = torch.arange(12, 22).unsqueeze(0)
+        _ = brain.step(reason_ids)
+        self.assertEqual(len(brain.compiled_skills), 1)
+
+        # --- Part C: ArmstrongLiveDecoder(auto_compile_skills=True) via from_orchestrator ---
+        cfg2, substrate2 = _make_specialized_synthetic_substrate()
+        cfg2.subcortical.tau_fact_default = 0.20
+        cfg2.subcortical.tau_calc_default = 0.20
+        cfg2.subcortical.prefill_skip_layer_range = (6, 9)
+        prof2 = ChapSaliencyProfiler(cfg2.substrate, cfg2.chap)
+        prof2.accumulate_split(substrate2, [torch.arange(10, 42).reshape(2, 16)], "reason")
+        prof2.accumulate_split(substrate2, [torch.arange(100, 132).reshape(2, 16)], "trivia")
+        prof2.accumulate_split(substrate2, [torch.arange(200, 232).reshape(2, 16)], "arith")
+        mask2 = prof2.build_brodmann_mask()
+
+        brain2 = ArmstrongBrainOrchestrator(cfg2, substrate2, mask2, auto_compile_skills=True)
+        # Force every emitted token to stay in the arith token range so EXECUTE_CALC fires repeatedly
+        with torch.no_grad():
+            substrate2.model.lm_head.weight.zero_()
+            substrate2.model.lm_head.weight[220].fill_(1.0)
+            substrate2.model.norm.weight.fill_(1.0)
+
+        call_seq = [
+            ("sympy_calc", {"expression": "3*1+2"}),
+            ("sympy_calc", {"expression": "3*2+2"}),
+            ("sympy_calc", {"expression": "3*3+2"}),
+            ("sympy_calc", {"expression": "3*4+2"}),
+        ]
+        call_idx = {"n": 0}
+
+        def _seq_extractor(_ctx_ids, alarm_kind):
+            if alarm_kind == AlarmKind.EXECUTE_CALC and call_idx["n"] < len(call_seq):
+                spec = call_seq[call_idx["n"]]
+                call_idx["n"] += 1
+                return spec
+            return []
+
+        decoder = ArmstrongLiveDecoder.from_orchestrator(
+            brain2,
+            interrupt_cooldown_steps=0,
+            max_interrupts=4,
+            enable_tree_search=False,
+        )
+        self.assertTrue(decoder.auto_compile_skills)
+        self.assertIs(decoder.skill_compiler, brain2.compiler)
+        self.assertEqual(decoder.min_verified_steps_to_compile, cfg2.cerebellum.min_verified_steps_to_compile)
+
+        # Spy on compile_from_verified_trace to confirm 40 fuzz trials actually ran
+        orig_compile = brain2.compiler.compile_from_verified_trace
+        receipts = []
+
+        def _spy_compile(*args, **kwargs):
+            r = orig_compile(*args, **kwargs)
+            receipts.append(r)
+            return r
+
+        brain2.compiler.compile_from_verified_trace = _spy_compile  # type: ignore[method-assign]
+        try:
+            dec_res = decoder.decode(
+                torch.tensor([[220, 221]], dtype=torch.long),
+                max_new_tokens=5,
+                tool_arg_extractor=_seq_extractor,
+            )
+        finally:
+            brain2.compiler.compile_from_verified_trace = orig_compile  # type: ignore[method-assign]
+
+        self.assertEqual(len(substrate2._hook_handles), 0)
+        self.assertEqual(len(dec_res.interrupts_triggered), 4)
+        self.assertEqual(len(dec_res.compiled_skills), 1)
+        self.assertGreaterEqual(len(receipts), 1)
+        self.assertTrue(receipts[-1].accepted)
+        self.assertEqual(receipts[-1].fuzz_trials_run, 40)
+
+        dec_skill = dec_res.compiled_skills[0]
+        self.assertIn(dec_skill, brain2.registry.list_tools())
+        self.assertEqual(brain2.registry.get_specs()[dec_skill].origin, "cerebellum_compiled")
+        self.assertEqual(brain2.registry.call(dec_skill, x=7), 23)
+
+    def test_v035_live_decoder_from_orchestrator_tree_search_parity_and_zero_hook_leaks(self):
+        from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+        from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
+        from armstrong.memory.titans_adapter import TitansSurpriseMemory
+        from armstrong.runtime.live_decoder import ArmstrongLiveDecoder
+        from armstrong.subcortical.basal_router import BasalGangliaRouter
+        from armstrong.subcortical.mtp_free_energy import MtpFreeEnergyMonitor
+
+        # --- Part A: from_orchestrator wiring + tree_searches_triggered >= 1 + zero hook leaks ---
+        cfg, substrate = _make_specialized_synthetic_substrate()
+        cfg.subcortical.tau_fact_default = 0.90
+        cfg.subcortical.tau_calc_default = 0.90
+        cfg.subcortical.entropy_spike_threshold = 0.10  # Force SYSTEM2_DELIBERATE on uniform/high-entropy logits
+        cfg.subcortical.kl_ignition_threshold = 0.10
+        cfg.cerebellum.min_verified_steps_to_compile = 5
+
+        profiler = ChapSaliencyProfiler(cfg.substrate, cfg.chap)
+        profiler.accumulate_split(substrate, [torch.arange(10, 42).reshape(2, 16)], "reason")
+        profiler.accumulate_split(substrate, [torch.arange(100, 132).reshape(2, 16)], "trivia")
+        profiler.accumulate_split(substrate, [torch.arange(200, 232).reshape(2, 16)], "arith")
+        mask = profiler.build_brodmann_mask()
+
+        brain = ArmstrongBrainOrchestrator(cfg, substrate, mask, auto_compile_skills=True)
+        decoder = ArmstrongLiveDecoder.from_orchestrator(
+            brain,
+            enable_tree_search=True,
+            tree_branch_budget=3,
+            tree_lookahead_tokens=2,
+            interrupt_cooldown_steps=1,
+        )
+
+        self.assertIs(decoder.basal, brain.basal)
+        self.assertIs(decoder.skill_compiler, brain.compiler)
+        self.assertTrue(decoder.auto_compile_skills)
+        self.assertEqual(decoder.min_verified_steps_to_compile, 5)
+        self.assertTrue(decoder.enable_tree_search)
+
+        res = decoder.decode(
+            torch.tensor([[12, 13, 14, 15]], dtype=torch.long),
+            max_new_tokens=6,
+        )
+        self.assertGreaterEqual(res.tree_searches_triggered, 1)
+        self.assertEqual(len(res.generated_ids), 6)
+        self.assertEqual(len(substrate._hook_handles), 0)
+        self.assertEqual(len(decoder._packed_hook_handles), 0)
+        self.assertEqual(len(decoder._probe_hook_handles), 0)
+
+        # --- Part B: Exact token-for-token parity between use_cache=True and use_cache=False on real HF Qwen3_5Moe ---
+        torch.manual_seed(2027)
+        hf_cfg = Qwen3_5MoeTextConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=48,
+            moe_intermediate_size=12,
+            shared_expert_intermediate_size=12,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            num_experts=6,
+            num_experts_per_tok=2,
+            full_attention_interval=2,
+            layer_types=["linear_attention", "full_attention"],
+            tie_word_embeddings=False,
+        )
+        hf_model = Qwen3_5MoeForCausalLM(hf_cfg).eval()
+        hf_sub_cfg = SubstrateConfig(
+            hf_repo_id="local/tiny-qwen35-live-tree",
+            num_hidden_layers=2,
+            hidden_size=32,
+            num_experts=6,
+            num_experts_per_tok=2,
+            moe_intermediate_size=12,
+            shared_expert_intermediate_size=12,
+            vocab_size=64,
+        )
+        hf_sub = CorticalSubstrate(hf_model, hf_sub_cfg)
+        hf_prof = ChapSaliencyProfiler(hf_sub_cfg, ArmstrongConfig().chap)
+        hf_prof.chap_cfg.min_active_experts_per_layer = 2
+        hf_prof.accumulate_split(hf_sub, [torch.tensor([[1, 2, 3, 4]], dtype=torch.long)], "reason")
+        hf_prof.accumulate_split(hf_sub, [torch.tensor([[5, 6, 7, 8]], dtype=torch.long)], "trivia")
+        hf_prof.accumulate_split(hf_sub, [torch.tensor([[9, 10, 11, 12]], dtype=torch.long)], "arith")
+        hf_mask = hf_prof.build_brodmann_mask()
+
+        def _build_hf_decoder(use_cache_flag: bool) -> ArmstrongLiveDecoder:
+            acc = AccGhostMonitor(hf_mask, tau_fact=0.95, tau_calc=0.95)
+            cale = CaleMoEMaskRuntime(hf_mask, acc_monitor=acc)
+            return ArmstrongLiveDecoder(
+                substrate=hf_sub,
+                cale_runtime=cale,
+                acc=acc,
+                mtp=MtpFreeEnergyMonitor(kl_threshold=0.10, entropy_threshold=0.10),
+                thalamus=ThalamusSensoryGate(max_chars=200, enable_prefill_skip=False),
+                titans=TitansSurpriseMemory(hidden_size=32, rank=4, surprise_threshold=0.5),
+                registry=McpHotToolRegistry(),
+                basal=BasalGangliaRouter(),
+                use_cache=use_cache_flag,
+                enable_tree_search=True,
+                tree_branch_budget=3,
+                tree_lookahead_tokens=2,
+                interrupt_cooldown_steps=1,
+            )
+
+        prompt = torch.tensor([[2, 4, 6, 8]], dtype=torch.long)
+        dec_cached = _build_hf_decoder(use_cache_flag=True)
+        dec_uncached = _build_hf_decoder(use_cache_flag=False)
+
+        res_cached = dec_cached.decode(prompt, max_new_tokens=6)
+        res_uncached = dec_uncached.decode(prompt, max_new_tokens=6)
+
+        self.assertGreaterEqual(res_cached.tree_searches_triggered, 1)
+        self.assertEqual(res_cached.tree_searches_triggered, res_uncached.tree_searches_triggered)
+        self.assertEqual(res_cached.generated_ids, res_uncached.generated_ids)
+        self.assertEqual(len(hf_sub._hook_handles), 0)
+        self.assertEqual(len(dec_cached._packed_hook_handles), 0)
+        self.assertEqual(len(dec_uncached._packed_hook_handles), 0)
 
 
 if __name__ == "__main__":

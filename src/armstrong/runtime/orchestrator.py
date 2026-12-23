@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import torch
 
 from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
-from armstrong.cerebellum.skill_compiler import CerebellarSkillCompiler
+from armstrong.cerebellum.skill_compiler import (
+    CerebellarSkillCompiler,
+    CompilationReceipt,
+    VerifiedToolStep,
+)
 from armstrong.config import ArmstrongConfig
 from armstrong.cortex.cale_mask_runtime import CaleMoEMaskRuntime
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask
@@ -39,10 +43,12 @@ class ArmstrongBrainOrchestrator:
         cfg: ArmstrongConfig,
         substrate: CorticalSubstrate,
         laminar_mask: BrodmannLaminarMask,
+        auto_compile_skills: bool = False,
     ) -> None:
         self.cfg = cfg
         self.substrate = substrate
         self.laminar_mask = laminar_mask
+        self.auto_compile_skills = bool(auto_compile_skills)
 
         self.acc = AccGhostMonitor(
             laminar_mask=laminar_mask,
@@ -76,10 +82,45 @@ class ArmstrongBrainOrchestrator:
             registry=self.registry,
             fuzz_trials=cfg.cerebellum.fuzz_examples,
         )
+        self.verified_trace: List[VerifiedToolStep] = []
+        self.compiled_skills: List[str] = []
+        self._last_compiled_trace_len: int = 0
         self._prev_mtp_logits: Optional[torch.Tensor] = None
 
         # Wire non-destructive Cale mask + ACC Ghost Receptor hooks onto the substrate
         self.substrate.attach_router_hooks(interceptor=self.mask_runtime.make_router_interceptor())
+
+    def compile_trace_skill(
+        self,
+        verified_steps: Optional[Sequence[Union[VerifiedToolStep, Dict[str, Any]]]] = None,
+        *,
+        min_steps: Optional[int] = None,
+        tool_name: Optional[str] = None,
+        description: Optional[str] = None,
+        python_fn_source: Optional[str] = None,
+        golden_io_cases: Optional[List[Tuple[Dict[str, Any], Any]]] = None,
+        numeric_fuzz_arg_ranges: Optional[Dict[str, Tuple[float, float]]] = None,
+        invariant_checker: Optional[Callable[[Dict[str, Any], Any], bool]] = None,
+    ) -> CompilationReceipt:
+        steps = self.verified_trace if verified_steps is None else verified_steps
+        resolved_min_steps = (
+            self.cfg.cerebellum.min_verified_steps_to_compile if min_steps is None else min_steps
+        )
+        receipt = self.compiler.compile_from_verified_trace(
+            steps,
+            min_steps=resolved_min_steps,
+            tool_name=tool_name,
+            description=description,
+            python_fn_source=python_fn_source,
+            golden_io_cases=golden_io_cases,
+            numeric_fuzz_arg_ranges=numeric_fuzz_arg_ranges,
+            invariant_checker=invariant_checker,
+        )
+        if verified_steps is None:
+            self._last_compiled_trace_len = len(self.verified_trace)
+        if receipt.accepted and receipt.tool_name not in self.compiled_skills:
+            self.compiled_skills.append(receipt.tool_name)
+        return receipt
 
     @torch.no_grad()
     def step(
@@ -112,10 +153,40 @@ class ArmstrongBrainOrchestrator:
         if action.mode in (ActionMode.CALL_MEMORY_MCP, ActionMode.DUAL_TOOL_CHAIN) and query_text:
             raw_mem = str(self.registry.call("hipporag_query", query=query_text))
             observations.append(self.thalamus.filter_tool_observation("hipporag_query", raw_mem))
+            if not CerebellarSkillCompiler._is_error_output(raw_mem):
+                self.verified_trace.append(
+                    VerifiedToolStep(
+                        tool_name="hipporag_query",
+                        kwargs={"query": query_text},
+                        output=raw_mem,
+                    )
+                )
 
         if action.mode in (ActionMode.CALL_CALC_MCP, ActionMode.DUAL_TOOL_CHAIN) and calc_expression:
             raw_calc = str(self.registry.call("sympy_calc", expression=calc_expression))
             observations.append(self.thalamus.filter_tool_observation("sympy_calc", raw_calc))
+            if not CerebellarSkillCompiler._is_error_output(raw_calc):
+                self.verified_trace.append(
+                    VerifiedToolStep(
+                        tool_name="sympy_calc",
+                        kwargs={"expression": calc_expression},
+                        output=raw_calc,
+                        python_expr=calc_expression,
+                    )
+                )
+
+        if (
+            self.auto_compile_skills
+            and len(self.verified_trace) >= self.cfg.cerebellum.min_verified_steps_to_compile
+            and len(self.verified_trace) > self._last_compiled_trace_len
+        ):
+            receipt = self.compiler.compile_from_verified_trace(
+                self.verified_trace,
+                min_steps=self.cfg.cerebellum.min_verified_steps_to_compile,
+            )
+            self._last_compiled_trace_len = len(self.verified_trace)
+            if receipt.accepted and receipt.tool_name not in self.compiled_skills:
+                self.compiled_skills.append(receipt.tool_name)
 
         titans_wrote = False
         if isinstance(hidden, torch.Tensor):
