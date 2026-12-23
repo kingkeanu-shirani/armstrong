@@ -878,6 +878,671 @@ class TestArmstrongBrain(unittest.TestCase):
                 server.server_close()
                 thread.join(timeout=2.0)
 
+    def test_v030_3d_fused_norms_fp8_scales_mtp_exclusion_and_vision_pinning(self):
+        import torch.nn as nn
+
+        # 1. 3D fused [E, H, I] and [E, I, H] down_proj norm scoring
+        class _FusedExperts3D(nn.Module):
+            def __init__(self, weight: torch.Tensor, scale: torch.Tensor | None = None, scale_attr: str = "down_proj_scale_inv"):
+                super().__init__()
+                self.down_proj = nn.Parameter(weight)
+                if scale is not None:
+                    self.register_buffer(scale_attr, scale)
+
+        class _MockMoeBlock(nn.Module):
+            def __init__(self, experts: nn.Module):
+                super().__init__()
+                self.experts = experts
+
+        # [E=4, H=8, I=16] with exact 1x, 2x, 3x, 4x Frobenius norms
+        base_ehi = torch.ones(4, 8, 16, dtype=torch.float32)
+        for e_idx, mult in enumerate((1.0, 2.0, 3.0, 4.0)):
+            base_ehi[e_idx] *= mult
+        norms_ehi = ChapSaliencyProfiler._estimate_expert_weight_norms(
+            _MockMoeBlock(_FusedExperts3D(base_ehi)), num_experts=4
+        )
+        expected_ratios = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float64) / 2.5
+        self.assertTrue(torch.allclose(norms_ehi, expected_ratios, atol=1e-6))
+        self.assertAlmostEqual(float(norms_ehi.mean().item()), 1.0, places=6)
+
+        # [E=4, I=16, H=8] transposed layout + per-expert weight_scale_inv
+        base_eih = torch.ones(4, 16, 8, dtype=torch.float32)
+        per_expert_scale = torch.tensor([1.0, 3.0, 5.0, 7.0], dtype=torch.float32)
+        norms_eih = ChapSaliencyProfiler._estimate_expert_weight_norms(
+            _MockMoeBlock(_FusedExperts3D(base_eih, scale=per_expert_scale, scale_attr="weight_scale_inv")),
+            num_experts=4,
+        )
+        expected_scaled = torch.tensor([1.0, 3.0, 5.0, 7.0], dtype=torch.float64) / 4.0
+        self.assertTrue(torch.allclose(norms_eih, expected_scaled, atol=1e-6))
+
+        # Blockwise FP8 down_proj_scale_inv [E, B1, B2]
+        fp8_w = torch.ones(4, 8, 16, dtype=torch.float8_e4m3fn)
+        block_scale = torch.ones(4, 2, 4, dtype=torch.float32)
+        for e_idx, mult in enumerate((0.5, 1.0, 2.0, 4.5)):
+            block_scale[e_idx] *= mult
+        norms_fp8 = ChapSaliencyProfiler._estimate_expert_weight_norms(
+            _MockMoeBlock(_FusedExperts3D(fp8_w, scale=block_scale, scale_attr="down_proj_scale_inv")),
+            num_experts=4,
+        )
+        expected_fp8 = torch.tensor([0.5, 1.0, 2.0, 4.5], dtype=torch.float64) / 2.0
+        self.assertTrue(torch.allclose(norms_fp8, expected_fp8, atol=1e-5))
+
+        # 2. discover_moe_blocks() strictly excludes mtp. / nextn / vision modules
+        class _DummyMoeLayer(nn.Module):
+            def __init__(self, hidden: int = 16, num_experts: int = 4):
+                super().__init__()
+                self.mlp = nn.Module()
+                self.mlp.gate = nn.Linear(hidden, num_experts, bias=False)
+
+        class _DummyMtpLayer(_DummyMoeLayer):
+            pass
+
+        class _DummyMultimodalModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = nn.Module()
+                self.model.language_model = nn.Module()
+                # 3 main layers + 1 trailing MTP layer inside same list + separate mtp & visual towers
+                self.model.language_model.layers = nn.ModuleList([
+                    _DummyMoeLayer(),
+                    _DummyMoeLayer(),
+                    _DummyMoeLayer(),
+                    _DummyMtpLayer(),
+                ])
+                self.mtp = nn.Module()
+                self.mtp.layers = nn.ModuleList([_DummyMoeLayer()])
+                self.visual = nn.Module()
+                self.visual.blocks = nn.ModuleList([nn.Linear(16, 16)])
+                self.hf_device_map = {
+                    "visual": 0,
+                    "visual.blocks.0": 0,
+                    "model.language_model.layers.0": 0,
+                }
+
+        dummy_model = _DummyMultimodalModel()
+        sub_cfg = SubstrateConfig(num_hidden_layers=3, hidden_size=16, num_experts=4, num_experts_per_tok=2)
+        sub = CorticalSubstrate(dummy_model, sub_cfg)
+        blocks = sub.discover_moe_blocks()
+        self.assertEqual([idx for idx, _, _ in blocks], [0, 1, 2])
+        for _, mlp, gate in blocks:
+            self.assertNotIsInstance(mlp, _DummyMtpLayer)
+            self.assertIsNot(gate, dummy_model.mtp.layers[0].mlp.gate)
+
+        # 3. Vision CPU pinning helper updates vision submodules & hf_device_map
+        pinned = CorticalSubstrate._pin_vision_modules_to_cpu(dummy_model)
+        self.assertIn("visual", pinned)
+        self.assertEqual(dummy_model.hf_device_map["visual"], "cpu")
+        self.assertEqual(dummy_model.hf_device_map["visual.blocks.0"], "cpu")
+        self.assertEqual(dummy_model.hf_device_map["model.language_model.layers.0"], 0)
+        for p in dummy_model.visual.parameters():
+            self.assertEqual(p.device.type, "cpu")
+
+        # 4. Verify cortex_surgery.md documents upstream transformers #47467 gradient checkpointing invariant
+        repo_root = Path(__file__).resolve().parents[1]
+        rules_text = (repo_root / ".agents" / "rules" / "cortex_surgery.md").read_text(encoding="utf-8")
+        self.assertIn("#47467", rules_text)
+        self.assertIn("Qwen3_5MoeExperts", rules_text)
+        self.assertIn("gradient_checkpointing_enable", rules_text)
+
+    def test_v030_from_pruned_checkpoint_heterogeneous_brodmann_roundtrip(self):
+        import json
+        import tempfile
+        from safetensors.torch import save_file
+        from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+
+        # --- Part A: Heterogeneous Brodmann multi-shard SyntheticQwen36MoE round-trip ---
+        cfg, substrate = _make_specialized_synthetic_substrate()
+        profiler = ChapSaliencyProfiler(cfg.substrate, cfg.chap)
+        profiler.accumulate_split(substrate, [torch.arange(10, 42).reshape(2, 16)], "reason")
+        profiler.accumulate_split(substrate, [torch.arange(100, 132).reshape(2, 16)], "trivia")
+        profiler.accumulate_split(substrate, [torch.arange(200, 232).reshape(2, 16)], "arith")
+        laminar_mask = profiler.build_brodmann_mask()
+        self.assertGreater(len(laminar_mask.layers[0].active_experts), len(laminar_mask.layers[5].active_experts))
+
+        packer = CheckpointSurgicalPacker(laminar_mask)
+        full_sd = substrate.model.state_dict()
+        keys = sorted(full_sd.keys())
+        mid = len(keys) // 2
+
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src_synth"
+            out_dir = Path(td) / "packed_synth"
+            src_dir.mkdir()
+            s1, s2 = "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"
+            save_file({k: full_sd[k] for k in keys[:mid]}, str(src_dir / s1))
+            save_file({k: full_sd[k] for k in keys[mid:]}, str(src_dir / s2))
+            wmap = {k: (s1 if i < mid else s2) for i, k in enumerate(keys)}
+            (src_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {"total_size": 0}, "weight_map": wmap}),
+                encoding="utf-8",
+            )
+            (src_dir / "config.json").write_text(
+                json.dumps({
+                    "model_type": "synthetic_qwen36_moe",
+                    "architectures": ["SyntheticQwen36MoE"],
+                    "num_hidden_layers": cfg.substrate.num_hidden_layers,
+                    "hidden_size": cfg.substrate.hidden_size,
+                    "num_experts": cfg.substrate.num_experts,
+                    "num_experts_per_tok": cfg.substrate.num_experts_per_tok,
+                    "moe_intermediate_size": cfg.substrate.moe_intermediate_size,
+                    "shared_expert_intermediate_size": cfg.substrate.shared_expert_intermediate_size,
+                    "vocab_size": cfg.substrate.vocab_size,
+                }),
+                encoding="utf-8",
+            )
+
+            packer.pack_directory(src_dir, out_dir)
+            loaded_sub = CorticalSubstrate.from_pruned_checkpoint(
+                out_dir, device_map="cpu", dtype=torch.float32
+            )
+
+            self.assertIsNotNone(loaded_sub.laminar_mask)
+            self.assertEqual(len(loaded_sub.ghost_router_weights), cfg.substrate.num_hidden_layers)
+            for l_idx, spec in laminar_mask.layers.items():
+                k_l = len(spec.active_experts)
+                mlp = loaded_sub.model.layers[l_idx]["mlp"]
+                self.assertEqual(mlp.gate.out_features, k_l)
+                self.assertEqual(len(mlp.experts), k_l)
+                self.assertTrue(
+                    torch.equal(loaded_sub.ghost_router_weights[l_idx], full_sd[f"layers.{l_idx}.mlp.gate.weight"])
+                )
+
+            with torch.no_grad():
+                out = loaded_sub.model(torch.tensor([[12, 13, 14, 15]], dtype=torch.long))
+            self.assertEqual(tuple(out["logits"].shape), (1, 4, cfg.substrate.vocab_size))
+            self.assertTrue(torch.isfinite(out["logits"]).all())
+
+        # --- Part B: Real transformers Qwen3_5MoeForCausalLM (3D fused Qwen3_5MoeExperts) round-trip ---
+        torch.manual_seed(2027)
+        hf_cfg = Qwen3_5MoeTextConfig(
+            vocab_size=128,
+            hidden_size=32,
+            intermediate_size=64,
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            num_experts=8,
+            num_experts_per_tok=2,
+            full_attention_interval=4,
+            layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            tie_word_embeddings=False,
+        )
+        hf_model = Qwen3_5MoeForCausalLM(hf_cfg).eval()
+        hf_sub_cfg = SubstrateConfig(
+            hf_repo_id="local/tiny-qwen35-moe",
+            num_hidden_layers=4,
+            hidden_size=32,
+            num_experts=8,
+            num_experts_per_tok=2,
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            vocab_size=128,
+        )
+        from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
+
+        # Heterogeneous counts: sensory L0=6, associative L1=4, L2=3, prefrontal L3=5
+        het_active = {0: [0, 1, 2, 3, 4, 5], 1: [0, 2, 4, 6], 2: [1, 3, 5], 3: [0, 1, 2, 6, 7]}
+        hf_mask = BrodmannLaminarMask(model_id="local/tiny-qwen35-moe", num_layers=4, num_experts_per_layer=8)
+        for l_idx, act in het_active.items():
+            rem = [e for e in range(8) if e not in act]
+            mid_rem = max(1, len(rem) // 2)
+            hf_mask.layers[l_idx] = LayerMaskSpec(
+                layer_idx=l_idx,
+                active_experts=act,
+                super_experts=act[:1],
+                ghost_fact_experts=rem[:mid_rem],
+                ghost_calc_experts=rem[mid_rem:],
+                ghost_dormant_experts=[],
+                chap_scores=[1.0 if e in act else -1.0 for e in range(8)],
+            )
+
+        hf_packer = CheckpointSurgicalPacker(hf_mask)
+        hf_sd = {k: v.detach().cpu().contiguous() for k, v in hf_model.state_dict().items()}
+
+        with tempfile.TemporaryDirectory() as td:
+            src_hf = Path(td) / "src_hf"
+            out_hf = Path(td) / "packed_hf"
+            src_hf.mkdir()
+            hf_cfg.save_pretrained(src_hf)
+            save_file(hf_sd, str(src_hf / "model.safetensors"))
+
+            hf_packer.pack_directory(src_hf, out_hf)
+            loaded_hf_sub = CorticalSubstrate.from_pruned_checkpoint(
+                out_hf, device_map="cpu", dtype=torch.float32
+            )
+
+            self.assertIsNotNone(loaded_hf_sub.laminar_mask)
+            self.assertEqual(len(loaded_hf_sub.ghost_router_weights), 4)
+            for l_idx, act in het_active.items():
+                k_l = len(act)
+                mlp = loaded_hf_sub.model.model.layers[l_idx].mlp
+                self.assertEqual(tuple(mlp.gate.weight.shape), (k_l, 32))
+                self.assertEqual(mlp.gate.num_experts, k_l)
+                self.assertEqual(tuple(mlp.experts.gate_up_proj.shape), (k_l, 32, 32))
+                self.assertEqual(tuple(mlp.experts.down_proj.shape), (k_l, 32, 16))
+                self.assertEqual(mlp.experts.num_experts, k_l)
+                self.assertTrue(
+                    torch.equal(
+                        loaded_hf_sub.ghost_router_weights[l_idx],
+                        hf_sd[f"model.layers.{l_idx}.mlp.gate.weight"],
+                    )
+                )
+
+            with torch.no_grad():
+                hf_out = loaded_hf_sub.model(torch.tensor([[1, 2, 3, 4]], dtype=torch.long), use_cache=True)
+            self.assertEqual(tuple(hf_out.logits.shape), (1, 4, 128))
+            self.assertTrue(torch.isfinite(hf_out.logits).all())
+
+            # Verify GhostAurocCalibrator also evaluates packed Qwen3_5MoeTopKRouter cleanly
+            from armstrong.subcortical.roc_calibration import GhostAurocCalibrator
+
+            cal = GhostAurocCalibrator(loaded_hf_sub.laminar_mask, seed=2027)
+            rep = cal.evaluate(
+                loaded_hf_sub,
+                {
+                    "reason": [torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.long)],
+                    "trivia": [torch.tensor([[9, 10, 11, 12], [13, 14, 15, 16]], dtype=torch.long)],
+                    "arith": [torch.tensor([[17, 18, 19, 20], [21, 22, 23, 24]], dtype=torch.long)],
+                },
+            )
+            self.assertEqual(rep.mode, "packed_ghost_receptors")
+            self.assertTrue(0.0 <= rep.overall_fact.auroc <= 1.0)
+            self.assertTrue(0.0 <= rep.overall_calc.auroc <= 1.0)
+
+    def test_v030_live_decoder_kv_cache_hf_prefill_skip_and_packed_ghost_interrupt(self):
+        import json
+        import tempfile
+        from safetensors.torch import save_file
+        from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+
+        from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
+        from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
+        from armstrong.runtime.live_decoder import ArmstrongLiveDecoder
+        from armstrong.subcortical.mtp_free_energy import MtpFreeEnergyMonitor
+
+        # --- Part A: Real HF Qwen3_5MoeForCausalLM with use_cache=True + hf_moe_hook prefill-skip ---
+        torch.manual_seed(2027)
+        hf_cfg = Qwen3_5MoeTextConfig(
+            vocab_size=256,
+            hidden_size=32,
+            intermediate_size=64,
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            num_experts=8,
+            num_experts_per_tok=2,
+            full_attention_interval=4,
+            layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            tie_word_embeddings=False,
+        )
+        hf_model = Qwen3_5MoeForCausalLM(hf_cfg).eval()
+        hf_sub_cfg = SubstrateConfig(
+            hf_repo_id="local/tiny-qwen35-moe-cache",
+            num_hidden_layers=4,
+            hidden_size=32,
+            num_experts=8,
+            num_experts_per_tok=2,
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            vocab_size=256,
+        )
+
+        # Craft mask & router weights so token 40 triggers EXECUTE_CALC on layer 1 (experts 6,7)
+        # while prompt tokens [10, 11, 12] route to active experts [0..3]
+        hf_mask = BrodmannLaminarMask(model_id=hf_sub_cfg.hf_repo_id, num_layers=4, num_experts_per_layer=8)
+        for l_idx in range(4):
+            hf_mask.layers[l_idx] = LayerMaskSpec(
+                layer_idx=l_idx,
+                active_experts=[0, 1, 2, 3],
+                super_experts=[0],
+                ghost_fact_experts=[4, 5],
+                ghost_calc_experts=[6, 7],
+                ghost_dormant_experts=[],
+                chap_scores=[1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0],
+            )
+
+        with torch.no_grad():
+            for l_idx in range(4):
+                g_w = hf_model.model.layers[l_idx].mlp.gate.weight
+                g_w.zero_()
+                # Make active experts win for positive dim0..15, GHOST_CALC win for dim16..31
+                g_w[0:4, 0:16] = 3.0
+                g_w[6:8, 16:32] = 4.0
+            hf_model.model.embed_tokens.weight.zero_()
+            hf_model.model.embed_tokens.weight[10:20, 0:16] = 2.0
+            hf_model.model.embed_tokens.weight[40, 16:32] = 3.0
+
+            # Force step 0 on prompt [10, 11, 12] to emit token 40 (mid-generation calc trigger)
+            probe_h = hf_model(torch.tensor([[10, 11, 12]], dtype=torch.long), output_hidden_states=True).hidden_states[-1]
+            hf_model.lm_head.weight.zero_()
+            hf_model.lm_head.weight[40] = probe_h[0, -1]
+            hf_model.lm_head.weight[15] = -probe_h[0, -1] * 0.1
+
+        hf_sub = CorticalSubstrate(hf_model, hf_sub_cfg)
+        acc = AccGhostMonitor(hf_mask, tau_fact=0.35, tau_calc=0.35)
+        cale = CaleMoEMaskRuntime(hf_mask, acc_monitor=acc)
+        mtp = MtpFreeEnergyMonitor()
+        thalamus = ThalamusSensoryGate(skip_layer_range=(2, 4))
+        titans = TitansSurpriseMemory(hidden_size=32, rank=8, surprise_threshold=0.30)
+        registry = McpHotToolRegistry()
+
+        decoder = ArmstrongLiveDecoder(
+            substrate=hf_sub,
+            cale_runtime=cale,
+            acc=acc,
+            mtp=mtp,
+            thalamus=thalamus,
+            titans=titans,
+            registry=registry,
+            interrupt_cooldown_steps=4,
+            use_cache=True,
+        )
+
+        # Spy on model.forward input_ids shapes + routed vs shared expert calls in skipped layer 3
+        import functools
+
+        orig_forward = hf_model.forward
+        seen_shapes: list[tuple[int, int]] = []
+        skip_routed_calls = {"count": 0}
+        skip_shared_calls = {"count": 0}
+
+        @functools.wraps(orig_forward)
+        def _spy_forward(input_ids, *args, **kwargs):
+            seen_shapes.append(tuple(input_ids.shape))
+            return orig_forward(input_ids, *args, **kwargs)
+
+        def _routed_hook(_m, _i, _o):
+            if decoder._in_passive_prefill:
+                skip_routed_calls["count"] += 1
+
+        def _shared_hook(_m, _i, _o):
+            if decoder._in_passive_prefill:
+                skip_shared_calls["count"] += 1
+
+        h_r = hf_model.model.layers[3].mlp.experts.register_forward_hook(_routed_hook)
+        h_s = hf_model.model.layers[3].mlp.shared_expert.register_forward_hook(_shared_hook)
+        hf_model.forward = _spy_forward  # type: ignore[method-assign]
+        try:
+            res = decoder.decode(
+                torch.tensor([[10, 11, 12]], dtype=torch.long),
+                max_new_tokens=4,
+                tool_arg_extractor=lambda _ctx, kind: {"expression": "17 * 19"}
+                if kind == AlarmKind.EXECUTE_CALC
+                else None,
+            )
+        finally:
+            hf_model.forward = orig_forward  # type: ignore[method-assign]
+            h_r.remove()
+            h_s.remove()
+
+        # Prompt prefilled once as [1, 3], decode steps fed [1, 1], interrupt fed obs_tensor [1, L_obs]
+        self.assertEqual(seen_shapes[0], (1, 3))
+        self.assertEqual(seen_shapes[1], (1, 1))
+        self.assertGreaterEqual(decoder.cached_decode_steps, 2)
+        self.assertIsNotNone(decoder.last_past_key_values)
+        self.assertIn(AlarmKind.EXECUTE_CALC, res.interrupts_triggered)
+        self.assertTrue(any("323" in obs for obs in res.observations_injected))
+        self.assertEqual(decoder.prefill_skip_mode, "hf_moe_hook")
+        self.assertGreaterEqual(decoder.prefill_skip_invocations, 1)
+        self.assertEqual(decoder.last_prefill_skip_layers, {2, 3})
+        self.assertEqual(skip_routed_calls["count"], 0)
+        self.assertGreaterEqual(skip_shared_calls["count"], 1)
+        # Verify observation prefill fed only obs_tensor (not full concatenated prompt+obs)
+        obs_len = len(decoder.encode_observation(res.observations_injected[0]))
+        self.assertIn((1, obs_len), seen_shapes)
+        # Verify zero leaked hooks & clean mlp.forward restoration
+        self.assertEqual(len(hf_sub._hook_handles), 0)
+        self.assertEqual(len(decoder._packed_hook_handles), 0)
+        self.assertNotIn("forward", hf_model.model.layers[2].mlp.__dict__)
+        self.assertNotIn("forward", hf_model.model.layers[3].mlp.__dict__)
+
+        # --- Part B: Physically packed heterogeneous checkpoint with cale_runtime=None ---
+        cfg, synth_sub = _make_specialized_synthetic_substrate()
+        profiler = ChapSaliencyProfiler(cfg.substrate, cfg.chap)
+        profiler.accumulate_split(synth_sub, [torch.arange(10, 42).reshape(2, 16)], "reason")
+        profiler.accumulate_split(synth_sub, [torch.arange(100, 132).reshape(2, 16)], "trivia")
+        profiler.accumulate_split(synth_sub, [torch.arange(200, 232).reshape(2, 16)], "arith")
+        synth_mask = profiler.build_brodmann_mask()
+
+        # Force step 0 on reason prompt to emit arith token 215 (triggers GHOST_CALC mid-generation)
+        reason_prompt = torch.tensor([[12, 13, 14, 15]], dtype=torch.long)
+        with torch.no_grad():
+            probe_out = synth_sub.model(reason_prompt)
+            synth_sub.model.lm_head.weight.zero_()
+            synth_sub.model.lm_head.weight[215] = probe_out["hidden_states"][0, -1].clone()
+
+        packer = CheckpointSurgicalPacker(synth_mask)
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src_packed_dec"
+            out_dir = Path(td) / "dst_packed_dec"
+            src_dir.mkdir()
+            save_file(synth_sub.model.state_dict(), str(src_dir / "model.safetensors"))
+            (src_dir / "config.json").write_text(
+                json.dumps({
+                    "model_type": "synthetic_qwen36_moe",
+                    "architectures": ["SyntheticQwen36MoE"],
+                    "num_hidden_layers": cfg.substrate.num_hidden_layers,
+                    "hidden_size": cfg.substrate.hidden_size,
+                    "num_experts": cfg.substrate.num_experts,
+                    "num_experts_per_tok": cfg.substrate.num_experts_per_tok,
+                    "moe_intermediate_size": cfg.substrate.moe_intermediate_size,
+                    "shared_expert_intermediate_size": cfg.substrate.shared_expert_intermediate_size,
+                    "vocab_size": cfg.substrate.vocab_size,
+                }),
+                encoding="utf-8",
+            )
+            packer.pack_directory(src_dir, out_dir)
+
+            packed_sub = CorticalSubstrate.from_pruned_checkpoint(
+                out_dir, device_map="cpu", dtype=torch.float32
+            )
+            assert packed_sub.laminar_mask is not None
+            packed_acc = AccGhostMonitor(packed_sub.laminar_mask, tau_fact=0.20, tau_calc=0.20)
+            packed_titans = TitansSurpriseMemory(hidden_size=64, rank=8, surprise_threshold=0.35)
+            packed_decoder = ArmstrongLiveDecoder(
+                substrate=packed_sub,
+                cale_runtime=None,
+                acc=packed_acc,
+                mtp=MtpFreeEnergyMonitor(),
+                thalamus=ThalamusSensoryGate(skip_layer_range=(6, 9)),
+                titans=packed_titans,
+                registry=McpHotToolRegistry(),
+                interrupt_cooldown_steps=4,
+            )
+
+            packed_res = packed_decoder.decode(
+                reason_prompt,
+                max_new_tokens=4,
+                tool_arg_extractor=lambda _ctx, kind: {"expression": "99 * 101"}
+                if kind == AlarmKind.EXECUTE_CALC
+                else None,
+            )
+
+            self.assertEqual(packed_decoder.packed_ghost_layers, set(range(cfg.substrate.num_hidden_layers)))
+            self.assertEqual(packed_res.generated_ids[0], 215)
+            self.assertIn(AlarmKind.EXECUTE_CALC, packed_res.interrupts_triggered)
+            self.assertTrue(any("<obs tool='sympy_calc'>" in obs and "9999" in obs for obs in packed_res.observations_injected))
+            self.assertGreaterEqual(packed_res.titans_writes, 1)
+            self.assertEqual(len(packed_sub._hook_handles), 0)
+            self.assertEqual(len(packed_decoder._packed_hook_handles), 0)
+            for l_idx in range(cfg.substrate.num_hidden_layers):
+                gate = packed_sub.model.layers[l_idx]["mlp"].gate
+                self.assertEqual(len(gate._forward_pre_hooks), 0)
+                self.assertEqual(len(gate._forward_hooks), 0)
+
+    def test_v030_ghost_auroc_calibrator_thresholds_and_seed_hygiene(self):
+        import json
+        import tempfile
+        from armstrong.subcortical.roc_calibration import (
+            GhostAurocCalibrator,
+            apply_calibrated_thresholds,
+            load_calibrated_thresholds,
+        )
+
+        cfg, substrate = _make_specialized_synthetic_substrate()
+        profiler = ChapSaliencyProfiler(cfg.substrate, cfg.chap)
+        profiler.accumulate_split(substrate, [torch.arange(10, 42).reshape(2, 16)], "reason")
+        profiler.accumulate_split(substrate, [torch.arange(100, 132).reshape(2, 16)], "trivia")
+        profiler.accumulate_split(substrate, [torch.arange(200, 232).reshape(2, 16)], "arith")
+        mask = profiler.build_brodmann_mask()
+
+        # Disjoint seed hygiene: seed=1969 must raise ValueError
+        with self.assertRaises(ValueError):
+            GhostAurocCalibrator(mask, seed=1969)
+
+        # Held-out seed=2027 batches disjoint from calibration token ranges
+        gen = torch.Generator().manual_seed(2027)
+        split_batches = {
+            "reason": [torch.randint(42, 100, (16, 10), generator=gen, dtype=torch.long)],
+            "trivia": [torch.randint(132, 200, (16, 10), generator=gen, dtype=torch.long)],
+            "arith": [torch.randint(232, 290, (16, 10), generator=gen, dtype=torch.long)],
+        }
+
+        calibrator = GhostAurocCalibrator(mask, seed=2027, target_tpr=0.85, max_fpr=0.10)
+        report = calibrator.evaluate(substrate, split_batches)
+
+        self.assertGreaterEqual(report.overall_fact.auroc, 0.90)
+        self.assertGreaterEqual(report.overall_calc.auroc, 0.90)
+        self.assertLessEqual(report.overall_fact.fpr_at_85_tpr, 0.10)
+        self.assertLessEqual(report.overall_calc.fpr_at_85_tpr, 0.10)
+        for l_idx in range(cfg.substrate.num_hidden_layers):
+            self.assertLessEqual(report.per_layer_fact[l_idx].optimal_fpr, 0.10 + 1e-9)
+            self.assertLessEqual(report.per_layer_calc[l_idx].optimal_fpr, 0.10 + 1e-9)
+
+        with tempfile.TemporaryDirectory() as td:
+            rep_path = Path(td) / "ghost_auroc_report.json"
+            thr_path = Path(td) / "calibrated_ghost_thresholds.json"
+            report.save(report_path=rep_path, thresholds_path=thr_path)
+
+            rep_json = json.loads(rep_path.read_text(encoding="utf-8"))
+            thr_json = load_calibrated_thresholds(thr_path)
+
+            self.assertEqual(rep_json["seed"], 2027)
+            self.assertGreaterEqual(rep_json["overall"]["fact"]["auroc"], 0.90)
+            self.assertGreaterEqual(rep_json["overall"]["calc"]["auroc"], 0.90)
+            self.assertIn("associative_middle", rep_json["macro_blocks"])
+            self.assertEqual(len(thr_json["tau_fact"]), cfg.substrate.num_hidden_layers)
+            self.assertEqual(len(thr_json["tau_calc"]), cfg.substrate.num_hidden_layers)
+
+            acc = AccGhostMonitor(mask, tau_fact=0.99, tau_calc=0.99)
+            apply_calibrated_thresholds(acc, thr_path)
+            for l_idx in range(cfg.substrate.num_hidden_layers):
+                self.assertAlmostEqual(acc.tau_fact[l_idx], float(thr_json["tau_fact"][str(l_idx)]), places=6)
+                self.assertAlmostEqual(acc.tau_calc[l_idx], float(thr_json["tau_calc"][str(l_idx)]), places=6)
+
+    def test_v030_hf_push_dry_run_manifest_and_cloud_h100_launcher(self):
+        import json
+        import subprocess
+        import sys
+        import tempfile
+        from safetensors.torch import save_file
+
+        repo_root = Path(__file__).resolve().parents[1]
+        push_script = repo_root / "scripts" / "07_push_hf_checkpoint.py"
+        launch_script = repo_root / "scripts" / "cloud_h100_launch.sh"
+
+        # 1. Verify zero references to removed HF Hub v1 upload_large_folder
+        push_source = push_script.read_text(encoding="utf-8")
+        self.assertNotIn("upload_large_folder", push_source)
+        self.assertIn("upload_folder", push_source)
+
+        # 2. Pack a multi-shard checkpoint and run scripts/07_push_hf_checkpoint.py --dry-run
+        cfg, substrate = _make_specialized_synthetic_substrate()
+        profiler = ChapSaliencyProfiler(cfg.substrate, cfg.chap)
+        profiler.accumulate_split(substrate, [torch.arange(10, 42).reshape(2, 16)], "reason")
+        profiler.accumulate_split(substrate, [torch.arange(100, 132).reshape(2, 16)], "trivia")
+        profiler.accumulate_split(substrate, [torch.arange(200, 232).reshape(2, 16)], "arith")
+        mask = profiler.build_brodmann_mask()
+        packer = CheckpointSurgicalPacker(mask)
+
+        full_sd = substrate.model.state_dict()
+        keys = sorted(full_sd.keys())
+        mid = len(keys) // 2
+
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src_push"
+            out_dir = Path(td) / "packed_push"
+            src_dir.mkdir()
+            s1, s2 = "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"
+            save_file({k: full_sd[k] for k in keys[:mid]}, str(src_dir / s1))
+            save_file({k: full_sd[k] for k in keys[mid:]}, str(src_dir / s2))
+            (src_dir / "model.safetensors.index.json").write_text(
+                json.dumps({
+                    "metadata": {"total_size": 0},
+                    "weight_map": {k: (s1 if i < mid else s2) for i, k in enumerate(keys)},
+                }),
+                encoding="utf-8",
+            )
+            (src_dir / "config.json").write_text(
+                json.dumps({"text_config": {"num_experts": 32, "num_experts_per_tok": 4}}),
+                encoding="utf-8",
+            )
+            packer.pack_directory(src_dir, out_dir)
+
+            # Valid dry-run must succeed with exit 0 and valid JSON manifest
+            ok_proc = subprocess.run(
+                [sys.executable, str(push_script), "--checkpoint-dir", str(out_dir), "--dry-run"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stderr)
+            payload = json.loads(ok_proc.stdout)
+            self.assertTrue(payload["dry_run"])
+            self.assertTrue(payload["manifest"]["valid"])
+            self.assertEqual(payload["manifest"]["shard_count"], 2)
+            self.assertEqual(payload["manifest"]["ghost_receptor_count"], cfg.substrate.num_hidden_layers)
+
+            # Missing ghost_receptors.safetensors must fail loudly
+            ghost_file = out_dir / "ghost_receptors.safetensors"
+            ghost_backup = ghost_file.read_bytes()
+            ghost_file.unlink()
+            bad_ghost_proc = subprocess.run(
+                [sys.executable, str(push_script), "--checkpoint-dir", str(out_dir), "--dry-run"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_ghost_proc.returncode, 0)
+            self.assertIn("ghost_receptors.safetensors", bad_ghost_proc.stderr + bad_ghost_proc.stdout)
+            ghost_file.write_bytes(ghost_backup)
+
+            # Missing referenced model shard must fail loudly
+            (out_dir / s2).unlink()
+            bad_shard_proc = subprocess.run(
+                [sys.executable, str(push_script), "--checkpoint-dir", str(out_dir), "--dry-run"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_shard_proc.returncode, 0)
+            self.assertIn(s2, bad_shard_proc.stderr + bad_shard_proc.stdout)
+
+        # 3. Verify cloud_h100_launch.sh syntax & required stage references
+        bash_proc = subprocess.run(["bash", "-n", str(launch_script)], capture_output=True, text=True, check=False)
+        self.assertEqual(bash_proc.returncode, 0, msg=bash_proc.stderr)
+        launch_text = launch_script.read_text(encoding="utf-8")
+        self.assertIn("armstrong-18b-a3b-uniform128", launch_text)
+        self.assertIn("armstrong-18b-a3b-brodmann", launch_text)
+        self.assertIn("06_measure_ghost_auroc.py", launch_text)
+        self.assertIn("07_push_hf_checkpoint.py", launch_text)
+
 
 if __name__ == "__main__":
     unittest.main()

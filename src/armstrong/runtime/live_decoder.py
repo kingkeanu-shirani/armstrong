@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import inspect
 import re
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 import torch
+import torch.nn as nn
 
 from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
 from armstrong.cortex.cale_mask_runtime import CaleMoEMaskRuntime
@@ -27,6 +29,150 @@ ToolArgExtractor = Callable[[List[int], AlarmKind], ToolExtractorOutput]
 
 _MATH_EXPR_RE = re.compile(r"[-+*/%()0-9.\s**]+")
 _PYTHON_FENCE_RE = re.compile(r"```(?:python|py)\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def _discover_moe_blocks(substrate: CorticalSubstrate) -> List[Tuple[int, nn.Module, nn.Module]]:
+    """
+    Discovers `(layer_idx, mlp_block, router_gate)` across `SyntheticQwen36MoE`,
+    mock Hugging Face MoE models (`nn.Linear` gates), and real Hugging Face
+    `Qwen3_5MoeForConditionalGeneration` / `Qwen3_5MoeForCausalLM` (`Qwen3_5MoeTopKRouter`).
+    """
+    blocks = substrate.discover_moe_blocks()
+    if blocks:
+        return list(blocks)
+
+    model = substrate.model
+    layers = None
+    if hasattr(model, "layers"):
+        layers = getattr(model, "layers")
+    elif hasattr(model, "model") and hasattr(model.model, "layers"):
+        layers = model.model.layers
+    elif hasattr(model, "language_model") and hasattr(model.language_model, "layers"):
+        layers = model.language_model.layers
+    elif (
+        hasattr(model, "model")
+        and hasattr(model.model, "language_model")
+        and hasattr(model.model.language_model, "layers")
+    ):
+        layers = model.model.language_model.layers
+
+    if layers is None:
+        return []
+
+    discovered: List[Tuple[int, nn.Module, nn.Module]] = []
+    for idx, layer in enumerate(layers):
+        mlp = layer["mlp"] if isinstance(layer, nn.ModuleDict) else getattr(layer, "mlp", None)
+        if mlp is None:
+            continue
+        gate = getattr(mlp, "gate", None)
+        if gate is not None:
+            discovered.append((idx, mlp, gate))
+    return discovered
+
+
+def _get_gate_num_experts(gate: nn.Module) -> Optional[int]:
+    out_features = getattr(gate, "out_features", None)
+    if isinstance(out_features, int):
+        return out_features
+    num_experts = getattr(gate, "num_experts", None)
+    if isinstance(num_experts, int):
+        return num_experts
+    weight = getattr(gate, "weight", None)
+    if isinstance(weight, torch.Tensor) and weight.ndim >= 1:
+        return int(weight.shape[0])
+    return None
+
+
+def _infer_mlp_returns_tuple(mlp: nn.Module) -> Optional[bool]:
+    forward_fn = getattr(mlp, "forward", None)
+    if forward_fn is None:
+        return None
+    try:
+        ret = inspect.signature(forward_fn).return_annotation
+    except (TypeError, ValueError):
+        return None
+    if ret is inspect.Signature.empty:
+        return None
+    if ret is tuple or getattr(ret, "__origin__", None) is tuple:
+        return True
+    if ret is torch.Tensor:
+        return False
+    ret_str = str(ret).lower()
+    if "tuple[" in ret_str or ret_str.startswith("tuple") or "typing.tuple" in ret_str:
+        return True
+    if "tensor" in ret_str:
+        return False
+    return None
+
+
+@contextmanager
+def passive_moe_prefill_skip(
+    substrate: CorticalSubstrate,
+    skip_layers: Optional[Set[int]],
+    returns_tuple_map: Optional[Dict[int, bool]] = None,
+) -> Iterator[Set[int]]:
+    """
+    Context manager for passive `<obs>` late-layer MoE prefill-skip on Hugging Face
+    `Qwen3_5MoeSparseMoeBlock` (and compatible MoE blocks) whose top-level `forward(...)`
+    does not accept a native `skip_routed_moe_layers` kwarg.
+
+    Temporarily overrides `mlp.forward` on each target layer in `skip_layers` (leaving
+    the attention / Gated DeltaNet mixer sublayer untouched so KV/DeltaNet `past_key_values`
+    advances normally) to bypass routed `experts` dispatch and evaluate ONLY:
+        `torch.sigmoid(mlp.shared_expert_gate(x)) * mlp.shared_expert(x)`
+    while preserving shape, dtype, and tensor vs `(hidden_states, router_logits)` return contract.
+    Always restores every patched module's original `forward` in `finally`.
+    """
+    if not skip_layers:
+        yield set()
+        return
+
+    saved: List[Tuple[nn.Module, bool, Any]] = []
+    patched_layers: Set[int] = set()
+
+    try:
+        for layer_idx, mlp, _gate in _discover_moe_blocks(substrate):
+            if layer_idx not in skip_layers:
+                continue
+            if not (hasattr(mlp, "shared_expert") and hasattr(mlp, "shared_expert_gate")):
+                continue
+
+            if returns_tuple_map is not None and layer_idx in returns_tuple_map:
+                returns_tuple = bool(returns_tuple_map[layer_idx])
+            else:
+                inferred = _infer_mlp_returns_tuple(mlp)
+                returns_tuple = bool(inferred) if inferred is not None else False
+
+            had_instance_forward = "forward" in mlp.__dict__
+            prev_instance_forward = mlp.__dict__.get("forward")
+            saved.append((mlp, had_instance_forward, prev_instance_forward))
+
+            def _make_shared_only_forward(target_mlp: nn.Module, as_tuple: bool):
+                def _shared_only_forward(hidden_states: torch.Tensor, *args: Any, **kwargs: Any):
+                    orig_shape = hidden_states.shape
+                    orig_dtype = hidden_states.dtype
+                    flat = hidden_states.reshape(-1, orig_shape[-1])
+                    shared_gate = torch.sigmoid(target_mlp.shared_expert_gate(flat))
+                    shared_out = target_mlp.shared_expert(flat)
+                    combined = (shared_gate * shared_out).to(dtype=orig_dtype).reshape(orig_shape)
+                    if as_tuple:
+                        gate_out = target_mlp.gate(flat)
+                        router_logits = gate_out[0] if isinstance(gate_out, tuple) else gate_out
+                        return combined, router_logits
+                    return combined
+
+                return _shared_only_forward
+
+            mlp.forward = _make_shared_only_forward(mlp, returns_tuple)  # type: ignore[method-assign]
+            patched_layers.add(layer_idx)
+
+        yield patched_layers
+    finally:
+        for mlp, had_instance_forward, prev_instance_forward in saved:
+            if had_instance_forward:
+                mlp.__dict__["forward"] = prev_instance_forward
+            else:
+                mlp.__dict__.pop("forward", None)
 
 
 @dataclass
@@ -83,7 +229,7 @@ class ArmstrongLiveDecoder:
     def __init__(
         self,
         substrate: CorticalSubstrate,
-        cale_runtime: CaleMoEMaskRuntime,
+        cale_runtime: Optional[CaleMoEMaskRuntime],
         acc: AccGhostMonitor,
         mtp: MtpFreeEnergyMonitor,
         thalamus: ThalamusSensoryGate,
@@ -93,6 +239,8 @@ class ArmstrongLiveDecoder:
         tool_arg_extractor: Optional[ToolArgExtractor] = None,
         interrupt_cooldown_steps: int = 4,
         max_interrupts: Optional[int] = None,
+        use_cache: bool = True,
+        ghost_router_weights: Optional[Dict[int, torch.Tensor]] = None,
     ) -> None:
         if interrupt_cooldown_steps < 0:
             raise ValueError("interrupt_cooldown_steps must be non-negative.")
@@ -107,10 +255,28 @@ class ArmstrongLiveDecoder:
         self.tool_arg_extractor = tool_arg_extractor
         self.interrupt_cooldown_steps = interrupt_cooldown_steps
         self.max_interrupts = max_interrupts
+        self.use_cache = bool(use_cache)
+
+        resolved_ghosts = ghost_router_weights
+        if not resolved_ghosts:
+            sub_ghosts = getattr(substrate, "ghost_router_weights", None)
+            if isinstance(sub_ghosts, dict) and sub_ghosts:
+                resolved_ghosts = sub_ghosts
+        self.ghost_router_weights: Dict[int, torch.Tensor] = (
+            {int(k): v for k, v in resolved_ghosts.items()} if resolved_ghosts else {}
+        )
 
         self._in_passive_prefill: bool = False
+        self._packed_hook_handles: List[torch.utils.hooks.RemovableHandle] = []
+        self._probe_hook_handles: List[torch.utils.hooks.RemovableHandle] = []
+        self._mlp_returns_tuple: Dict[int, bool] = {}
+
         self.prefill_skip_invocations: int = 0
         self.last_prefill_skip_layers: Optional[Set[int]] = None
+        self.prefill_skip_mode: Optional[str] = None
+        self.cached_decode_steps: int = 0
+        self.last_past_key_values: Optional[Any] = None
+        self.packed_ghost_layers: Set[int] = set()
 
     @classmethod
     def from_orchestrator(
@@ -120,6 +286,8 @@ class ArmstrongLiveDecoder:
         tool_arg_extractor: Optional[ToolArgExtractor] = None,
         interrupt_cooldown_steps: int = 4,
         max_interrupts: Optional[int] = None,
+        use_cache: bool = True,
+        ghost_router_weights: Optional[Dict[int, torch.Tensor]] = None,
     ) -> "ArmstrongLiveDecoder":
         """Constructs a live decoder directly from an initialized `ArmstrongBrainOrchestrator`."""
         return cls(
@@ -134,9 +302,39 @@ class ArmstrongLiveDecoder:
             tool_arg_extractor=tool_arg_extractor,
             interrupt_cooldown_steps=interrupt_cooldown_steps,
             max_interrupts=max_interrupts,
+            use_cache=use_cache,
+            ghost_router_weights=ghost_router_weights,
         )
 
-    def _make_router_interceptor(self) -> Callable[[int, torch.Tensor], torch.Tensor]:
+    def _resolve_ghost_router_weights(self) -> Dict[int, torch.Tensor]:
+        if self.ghost_router_weights:
+            return self.ghost_router_weights
+        sub_ghosts = getattr(self.substrate, "ghost_router_weights", None)
+        if isinstance(sub_ghosts, dict) and sub_ghosts:
+            self.ghost_router_weights = {int(k): v for k, v in sub_ghosts.items()}
+            return self.ghost_router_weights
+        return {}
+
+    def _make_router_interceptor(
+        self,
+        packed_layers: Optional[Set[int]] = None,
+    ) -> Callable[[int, torch.Tensor], torch.Tensor]:
+        skip_set = packed_layers or set()
+        if self.cale_runtime is None:
+            full_e = self.acc.mask.num_experts_per_layer
+
+            def _acc_only_intercept(layer_idx: int, router_logits: torch.Tensor) -> torch.Tensor:
+                if (
+                    not self._in_passive_prefill
+                    and layer_idx not in skip_set
+                    and isinstance(router_logits, torch.Tensor)
+                    and router_logits.shape[-1] == full_e
+                ):
+                    self.acc.observe_layer_logits(layer_idx, router_logits)
+                return router_logits
+
+            return _acc_only_intercept
+
         if hasattr(self.cale_runtime, "make_router_interceptor"):
             cale_fn = self.cale_runtime.make_router_interceptor()
         elif hasattr(self.cale_runtime, "mask_router_logits"):
@@ -147,6 +345,11 @@ class ArmstrongLiveDecoder:
             )
 
         def _intercept(layer_idx: int, router_logits: torch.Tensor) -> torch.Tensor:
+            if layer_idx in skip_set:
+                # Physically packed layer is monitored by its pre-hook against full ghost_router_weights
+                # and already has excised experts removed from its router.
+                return router_logits
+
             cale_acc = getattr(self.cale_runtime, "acc_monitor", None)
             if self._in_passive_prefill:
                 # Apply Cale masking without mutating ACC nociceptor state during observation prefill.
@@ -166,12 +369,103 @@ class ArmstrongLiveDecoder:
         return _intercept
 
     def attach_hooks(self) -> None:
-        """Attaches combined ACC Ghost-Receptor + Cale MoE masking hooks to the substrate."""
-        self.substrate.attach_router_hooks(interceptor=self._make_router_interceptor())
+        """
+        Attaches ACC Ghost-Receptor + Cale MoE masking hooks (for unpruned runtime-masked
+        substrates) and/or lightweight forward-pre-hooks calling
+        `AccGhostMonitor.observe_packed_hidden_state` (for physically packed checkpoints).
+        """
+        self.detach_hooks()
+
+        ghost_weights = self._resolve_ghost_router_weights()
+        full_e = self.acc.mask.num_experts_per_layer
+        blocks = _discover_moe_blocks(self.substrate)
+
+        packed_layers: Set[int] = set()
+        unpacked_layers: Set[int] = set()
+
+        for layer_idx, mlp, gate in blocks:
+            gate_e = _get_gate_num_experts(gate)
+            is_pruned_gate = gate_e is not None and gate_e < full_e
+            use_packed = layer_idx in ghost_weights and (is_pruned_gate or self.cale_runtime is None)
+            if use_packed:
+                packed_layers.add(layer_idx)
+            elif not is_pruned_gate:
+                unpacked_layers.add(layer_idx)
+
+            # Record or one-shot probe whether `mlp.forward` returns a tuple so HF prefill-skip
+            # preserves the exact return contract even on unannotated mock MoE blocks.
+            if layer_idx not in self._mlp_returns_tuple:
+                inferred = _infer_mlp_returns_tuple(mlp)
+                if inferred is not None:
+                    self._mlp_returns_tuple[layer_idx] = inferred
+                else:
+                    def _make_probe(l_idx: int):
+                        holder: List[torch.utils.hooks.RemovableHandle] = []
+
+                        def _probe(_mod: nn.Module, _inp: Tuple[Any, ...], out: Any) -> None:
+                            self._mlp_returns_tuple[l_idx] = isinstance(out, tuple)
+                            if holder:
+                                holder[0].remove()
+                                try:
+                                    self._probe_hook_handles.remove(holder[0])
+                                except ValueError:
+                                    pass
+
+                        return _probe, holder
+
+                    probe_fn, holder = _make_probe(layer_idx)
+                    probe_handle = mlp.register_forward_hook(probe_fn)
+                    holder.append(probe_handle)
+                    self._probe_hook_handles.append(probe_handle)
+
+        self.packed_ghost_layers = set(packed_layers)
+
+        if unpacked_layers or (not packed_layers and self.cale_runtime is not None):
+            self.substrate.attach_router_hooks(
+                interceptor=self._make_router_interceptor(packed_layers=packed_layers)
+            )
+
+        for layer_idx, _mlp, gate in blocks:
+            if layer_idx not in packed_layers:
+                continue
+            ghost_w = ghost_weights[layer_idx]
+
+            def _make_packed_pre_hook(l_idx: int, gw: torch.Tensor):
+                def _pre_hook(_module: nn.Module, inputs: Tuple[Any, ...]) -> None:
+                    if self._in_passive_prefill or not inputs:
+                        return
+                    hidden_state = inputs[0]
+                    if not isinstance(hidden_state, torch.Tensor):
+                        return
+                    weight_on_dev = gw if gw.device == hidden_state.device else gw.to(device=hidden_state.device)
+                    self.acc.observe_packed_hidden_state(l_idx, hidden_state, weight_on_dev)
+
+                return _pre_hook
+
+            handle = gate.register_forward_pre_hook(_make_packed_pre_hook(layer_idx, ghost_w))
+            self._packed_hook_handles.append(handle)
 
     def detach_hooks(self) -> None:
-        """Removes all active router hooks from the substrate."""
+        """Removes all active router, packed Ghost-Receptor, and probe hooks from the substrate."""
+        for h in self._packed_hook_handles:
+            h.remove()
+        self._packed_hook_handles.clear()
+        for h in self._probe_hook_handles:
+            h.remove()
+        self._probe_hook_handles.clear()
         self.substrate.clear_hooks()
+
+    @contextmanager
+    def _passive_moe_prefill_skip(
+        self,
+        skip_layers: Optional[Set[int]],
+    ) -> Iterator[Set[int]]:
+        with passive_moe_prefill_skip(
+            self.substrate,
+            skip_layers,
+            returns_tuple_map=self._mlp_returns_tuple,
+        ) as patched:
+            yield patched
 
     def _infer_device(self) -> torch.device:
         for p in self.substrate.model.parameters():
@@ -377,45 +671,87 @@ class ArmstrongLiveDecoder:
             "or a sequence of (tool_name, kwargs) pairs."
         )
 
+    def _inspect_forward_signature(self) -> Tuple[Dict[str, inspect.Parameter], bool]:
+        target_fn = getattr(self.substrate.model, "forward", self.substrate.model)
+        try:
+            sig = inspect.signature(target_fn)
+            params = dict(sig.parameters)
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            return params, has_var_kw
+        except (TypeError, ValueError):
+            return {}, False
+
     def _forward_model(
         self,
         input_ids: torch.Tensor,
         skip_routed_moe_layers: Optional[Set[int]] = None,
+        past_key_values: Optional[Any] = None,
+        use_cache: Optional[bool] = None,
     ) -> Any:
-        target_fn = getattr(self.substrate.model, "forward", self.substrate.model)
+        params, has_var_kw = self._inspect_forward_signature()
         kwargs: Dict[str, Any] = {}
-        passed_skip = False
 
-        try:
-            sig = inspect.signature(target_fn)
-            params = sig.parameters
-            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        except (TypeError, ValueError):
-            params = {}
-            has_var_kw = False
+        cache_kwarg: Optional[str] = None
+        if "past_key_values" in params:
+            cache_kwarg = "past_key_values"
+        elif "cache" in params:
+            cache_kwarg = "cache"
+        elif has_var_kw:
+            cache_kwarg = "past_key_values"
 
-        if skip_routed_moe_layers is not None and ("skip_routed_moe_layers" in params or has_var_kw):
-            kwargs["skip_routed_moe_layers"] = skip_routed_moe_layers
-            passed_skip = True
+        accepts_use_cache = ("use_cache" in params) or has_var_kw
+        speculative_keys: List[str] = []
+
+        if use_cache is True:
+            if accepts_use_cache:
+                kwargs["use_cache"] = True
+                if "use_cache" not in params:
+                    speculative_keys.append("use_cache")
+            if cache_kwarg is not None and (cache_kwarg in params or past_key_values is not None):
+                kwargs[cache_kwarg] = past_key_values
+                if cache_kwarg not in params:
+                    speculative_keys.append(cache_kwarg)
+        elif use_cache is False and "use_cache" in params:
+            kwargs["use_cache"] = False
 
         if "output_hidden_states" in params:
             kwargs["output_hidden_states"] = True
+        elif has_var_kw and hasattr(self.substrate.model, "config"):
+            kwargs["output_hidden_states"] = True
+            speculative_keys.append("output_hidden_states")
 
-        try:
-            out = self.substrate.model(input_ids, **kwargs)
-        except TypeError:
-            if passed_skip:
-                kwargs.pop("skip_routed_moe_layers", None)
-                passed_skip = False
-                out = self.substrate.model(input_ids, **kwargs)
-            else:
+        supports_native_skip = "skip_routed_moe_layers" in params
+        has_skip_layers = skip_routed_moe_layers is not None and len(skip_routed_moe_layers) > 0
+
+        def _invoke(call_kwargs: Dict[str, Any]) -> Any:
+            try:
+                return self.substrate.model(input_ids, **call_kwargs)
+            except TypeError:
+                if speculative_keys:
+                    cleaned = dict(call_kwargs)
+                    for k in speculative_keys:
+                        cleaned.pop(k, None)
+                    return self.substrate.model(input_ids, **cleaned)
                 raise
 
-        if passed_skip and skip_routed_moe_layers is not None:
+        if skip_routed_moe_layers is not None and supports_native_skip:
+            kwargs["skip_routed_moe_layers"] = skip_routed_moe_layers
+            out = _invoke(kwargs)
             self.prefill_skip_invocations += 1
             self.last_prefill_skip_layers = set(skip_routed_moe_layers)
+            self.prefill_skip_mode = "native_kwarg"
+            return out
 
-        return out
+        if has_skip_layers:
+            with self._passive_moe_prefill_skip(skip_routed_moe_layers) as patched_layers:
+                out = _invoke(kwargs)
+            if patched_layers:
+                self.prefill_skip_invocations += 1
+                self.last_prefill_skip_layers = set(skip_routed_moe_layers)
+                self.prefill_skip_mode = "hf_moe_hook"
+            return out
+
+        return _invoke(kwargs)
 
     @staticmethod
     def _extract_outputs(
@@ -435,6 +771,30 @@ class ArmstrongLiveDecoder:
         if not isinstance(hidden, torch.Tensor):
             hidden = None
         return logits, mtp_logits, hidden
+
+    @staticmethod
+    def _extract_past_key_values(outputs: Any) -> Optional[Any]:
+        if isinstance(outputs, dict):
+            if "cache" in outputs and outputs["cache"] is not None:
+                return outputs["cache"]
+            if "past_key_values" in outputs and outputs["past_key_values"] is not None:
+                return outputs["past_key_values"]
+            return None
+
+        inst_dict = getattr(outputs, "__dict__", {})
+        dc_fields = getattr(type(outputs), "__dataclass_fields__", {})
+        if "cache" in inst_dict or "cache" in dc_fields:
+            val = getattr(outputs, "cache", None)
+            if val is not None:
+                return val
+        if "past_key_values" in inst_dict or "past_key_values" in dc_fields:
+            val = getattr(outputs, "past_key_values", None)
+            if val is not None:
+                return val
+        pkv = getattr(outputs, "past_key_values", None)
+        if pkv is None:
+            pkv = getattr(outputs, "cache", None)
+        return pkv
 
     def _maybe_write_titans(
         self,
@@ -466,10 +826,12 @@ class ArmstrongLiveDecoder:
         tool_arg_extractor: Optional[ToolArgExtractor] = None,
         interrupt_cooldown_steps: Optional[int] = None,
         max_interrupts: Optional[int] = None,
+        use_cache: Optional[bool] = None,
     ) -> LiveDecodeResult:
         """
         Runs live autoregressive decoding with real-time Ghost-Receptor interrupts,
-        Thalamus-gated observation injection, passive MoE prefill-skip, and Titans memory writes.
+        Thalamus-gated observation injection, passive MoE prefill-skip, Titans memory writes,
+        and optional incremental KV / Gated DeltaNet cache decoding (`use_cache=True`).
         """
         if max_new_tokens < 0:
             raise ValueError("max_new_tokens must be non-negative.")
@@ -482,6 +844,7 @@ class ArmstrongLiveDecoder:
         if cooldown_steps < 0:
             raise ValueError("interrupt_cooldown_steps must be non-negative.")
 
+        use_cache_eff = self.use_cache if use_cache is None else bool(use_cache)
         extractor = tool_arg_extractor if tool_arg_extractor is not None else self.tool_arg_extractor
         interrupt_budget = (
             max_interrupts
@@ -510,6 +873,9 @@ class ArmstrongLiveDecoder:
 
         self.prefill_skip_invocations = 0
         self.last_prefill_skip_layers = None
+        self.prefill_skip_mode = None
+        self.cached_decode_steps = 0
+        self.last_past_key_values = None
 
         if max_new_tokens == 0:
             return LiveDecodeResult(
@@ -524,12 +890,53 @@ class ArmstrongLiveDecoder:
         cooldown_remaining = 0
         emitted_greedy_tokens = 0
 
-        self.attach_hooks()
+        past_key_values: Optional[Any] = None
+        cache_active = False
+        prefill_done = False
+        next_input_ids: Optional[torch.Tensor] = None
+        cached_resume_outputs: Optional[
+            Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]
+        ] = None
+
         try:
+            self.attach_hooks()
             while emitted_greedy_tokens < max_new_tokens:
                 self.acc.reset_step()
-                outputs = self._forward_model(ctx)
-                logits, mtp_logits, hidden = self._extract_outputs(outputs)
+
+                if cache_active and cached_resume_outputs is not None:
+                    logits, mtp_logits, hidden = cached_resume_outputs
+                    cached_resume_outputs = None
+                elif cache_active and next_input_ids is not None:
+                    outputs = self._forward_model(
+                        next_input_ids,
+                        past_key_values=past_key_values,
+                        use_cache=True,
+                    )
+                    self.cached_decode_steps += 1
+                    logits, mtp_logits, hidden = self._extract_outputs(outputs)
+                    new_pkv = self._extract_past_key_values(outputs)
+                    if new_pkv is not None:
+                        past_key_values = new_pkv
+                        self.last_past_key_values = past_key_values
+                    else:
+                        cache_active = False
+                        past_key_values = None
+                        next_input_ids = None
+                else:
+                    request_cache = use_cache_eff and not prefill_done
+                    outputs = self._forward_model(
+                        ctx,
+                        past_key_values=None,
+                        use_cache=True if request_cache else (False if not use_cache_eff else None),
+                    )
+                    logits, mtp_logits, hidden = self._extract_outputs(outputs)
+                    if request_cache:
+                        new_pkv = self._extract_past_key_values(outputs)
+                        if new_pkv is not None:
+                            past_key_values = new_pkv
+                            self.last_past_key_values = past_key_values
+                            cache_active = True
+                    prefill_done = True
 
                 alarm = self.acc.evaluate_alarm()
                 fe = self.mtp.measure(logits, prev_mtp_logits)
@@ -557,6 +964,7 @@ class ArmstrongLiveDecoder:
                         observations_injected.append(filtered_obs)
                         step_obs.append(filtered_obs)
 
+                    prefill_logits: Optional[torch.Tensor] = None
                     post_obs_hidden: Optional[torch.Tensor] = None
                     prefill_mtp_logits: Optional[torch.Tensor] = None
                     if step_obs:
@@ -570,17 +978,45 @@ class ArmstrongLiveDecoder:
                         skip_layers = self.thalamus.prefill_skip_layers()
                         self._in_passive_prefill = True
                         try:
-                            prefill_outputs = self._forward_model(
-                                ctx,
-                                skip_routed_moe_layers=skip_layers,
-                            )
+                            if cache_active:
+                                prefill_outputs = self._forward_model(
+                                    obs_tensor,
+                                    skip_routed_moe_layers=skip_layers,
+                                    past_key_values=past_key_values,
+                                    use_cache=True,
+                                )
+                            else:
+                                prefill_outputs = self._forward_model(
+                                    ctx,
+                                    skip_routed_moe_layers=skip_layers,
+                                    use_cache=False if not use_cache_eff else None,
+                                )
                         finally:
                             self._in_passive_prefill = False
-                        _, prefill_mtp_logits, post_obs_hidden = self._extract_outputs(prefill_outputs)
+                        prefill_logits, prefill_mtp_logits, post_obs_hidden = self._extract_outputs(prefill_outputs)
+                        if cache_active:
+                            post_obs_pkv = self._extract_past_key_values(prefill_outputs)
+                            if post_obs_pkv is not None:
+                                past_key_values = post_obs_pkv
+                                self.last_past_key_values = past_key_values
+                            else:
+                                cache_active = False
+                                past_key_values = None
+                                next_input_ids = None
 
                     surprise_score = max(fe.variational_surprise, alarm.epistemic_hunger * 3.0)
                     if self._maybe_write_titans(hidden, post_obs_hidden, surprise_score):
                         titans_writes += 1
+
+                    if cache_active:
+                        # Every token currently in `ctx` (including `obs_tensor` if injected)
+                        # is already ingested into `past_key_values`; resume cleanly from the
+                        # post-observation logits/hidden state without re-feeding or double-counting.
+                        if prefill_logits is not None:
+                            cached_resume_outputs = (prefill_logits, prefill_mtp_logits, post_obs_hidden)
+                        else:
+                            cached_resume_outputs = (logits, mtp_logits, hidden)
+                        next_input_ids = None
 
                     prev_mtp_logits = prefill_mtp_logits if prefill_mtp_logits is not None else mtp_logits
                     cooldown_remaining = cooldown_steps
@@ -594,6 +1030,7 @@ class ArmstrongLiveDecoder:
                 next_token_id = int(torch.argmax(logits[:, -1, :], dim=-1).item())
                 next_tok = torch.tensor([[next_token_id]], dtype=torch.long, device=device)
                 ctx = torch.cat([ctx, next_tok], dim=1)
+                next_input_ids = next_tok if cache_active else None
                 generated_ids.append(next_token_id)
                 emitted_greedy_tokens += 1
 

@@ -132,19 +132,131 @@ class ChapSaliencyProfiler:
         self.counts = {"reason": 0, "trivia": 0, "arith": 0}
 
     @staticmethod
-    def _estimate_expert_weight_norms(moe_block: nn.Module, num_experts: int) -> torch.Tensor:
+    def _find_scale_tensor(obj: object, attr_names: tuple[str, ...]) -> Optional[torch.Tensor]:
+        if obj is None:
+            return None
+        for name in attr_names:
+            val = getattr(obj, name, None)
+            if isinstance(val, torch.Tensor) and not val.is_meta and val.numel() > 0:
+                return val
+        return None
+
+    @staticmethod
+    def _compute_3d_expert_norms(
+        weight: torch.Tensor, scale: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """
+        Computes per-expert L2 Frobenius norms across dim=0 for 3D fused expert tensors
+        (shape `[num_experts, hidden, inter]` or `[num_experts, inter, hidden]`),
+        optionally applying scalar, per-expert `[E]`, or blockwise FP8 scale factors.
+        """
+        num_experts = int(weight.shape[0])
+        w_f = weight.detach().float()
+        if scale is None:
+            return w_f.flatten(1).norm(dim=1).cpu().to(torch.float64)
+
+        s = scale.detach().float()
+        if s.ndim == 0 or s.numel() == 1:
+            norms = w_f.flatten(1).norm(dim=1) * s.abs().reshape(()).to(w_f.device)
+        elif s.ndim == 1 and s.shape[0] == num_experts:
+            norms = w_f.flatten(1).norm(dim=1) * s.abs().to(w_f.device)
+        elif s.ndim >= 2 and s.shape[0] == num_experts:
+            can_block_exact = (
+                s.ndim == w_f.ndim
+                and all(
+                    s.shape[d] > 0 and w_f.shape[d] % s.shape[d] == 0
+                    for d in range(1, w_f.ndim)
+                )
+            )
+            if can_block_exact:
+                # Exact dequantized Frobenius norm across arbitrary blockwise FP8 grids:
+                # ||W_e * S_e||_F = sqrt(sum_blocks (S_{e,b}^2 * ||W_{e,b}||_F^2))
+                reshape_dims: List[int] = [num_experts]
+                inner_reduce_dims: List[int] = []
+                for d in range(1, w_f.ndim):
+                    n_blocks = int(s.shape[d])
+                    block_size = int(w_f.shape[d] // n_blocks)
+                    reshape_dims.extend([n_blocks, block_size])
+                    inner_reduce_dims.append(len(reshape_dims) - 1)
+                block_sq = w_f.reshape(reshape_dims).pow(2).sum(dim=tuple(inner_reduce_dims))
+                weighted_sq = block_sq * s.to(w_f.device).pow(2)
+                norms = weighted_sq.flatten(1).sum(dim=1).sqrt()
+            else:
+                per_expert_scale = s.abs().flatten(1).mean(dim=1).to(w_f.device)
+                norms = w_f.flatten(1).norm(dim=1) * per_expert_scale
+        else:
+            norms = w_f.flatten(1).norm(dim=1) * s.abs().mean().to(w_f.device)
+
+        return norms.cpu().to(torch.float64)
+
+    @classmethod
+    def _estimate_expert_weight_norms(cls, moe_block: nn.Module, num_experts: int) -> torch.Tensor:
         """
         Computes a structural output-projection Frobenius norm factor per expert as a fast,
         low-VRAM proxy multiplier when full 256-expert dense evaluation is not run per token.
+
+        Supports both `nn.ModuleList` experts (`SyntheticQwen36MoE`) and Hugging Face
+        `Qwen3_5MoeExperts` 3D fused `down_proj` tensors (with optional FP8 scale factors).
         """
+        if num_experts <= 0:
+            return torch.ones(0, dtype=torch.float64)
+
         norms = torch.ones(num_experts, dtype=torch.float64)
         experts = getattr(moe_block, "experts", None)
-        if isinstance(experts, nn.ModuleList) and len(experts) == num_experts:
-            with torch.no_grad():
+        if experts is None:
+            return norms
+
+        with torch.no_grad():
+            if isinstance(experts, nn.ModuleList) and len(experts) == num_experts:
                 for e_idx, exp in enumerate(experts):
                     down = getattr(exp, "down_proj", None)
                     if isinstance(down, nn.Linear):
-                        norms[e_idx] = float(down.weight.detach().float().norm().item())
+                        w = down.weight
+                    elif isinstance(down, torch.Tensor):
+                        w = down
+                    elif down is not None and isinstance(getattr(down, "weight", None), torch.Tensor):
+                        w = down.weight
+                    else:
+                        continue
+                    if w.is_meta or w.numel() == 0:
+                        continue
+                    norm_val = float(w.detach().float().norm().item())
+                    scale = cls._find_scale_tensor(down, ("weight_scale_inv", "scale_inv", "scale"))
+                    if scale is None:
+                        scale = cls._find_scale_tensor(
+                            exp, ("down_proj_scale_inv", "weight_scale_inv", "scale")
+                        )
+                    if scale is not None:
+                        norm_val *= float(scale.detach().float().abs().mean().item())
+                    norms[e_idx] = norm_val
+            else:
+                down = getattr(experts, "down_proj", None)
+                if isinstance(down, torch.Tensor):
+                    down_tensor: Optional[torch.Tensor] = down
+                elif down is not None and isinstance(getattr(down, "weight", None), torch.Tensor):
+                    down_tensor = down.weight
+                else:
+                    down_tensor = None
+
+                if (
+                    down_tensor is not None
+                    and not down_tensor.is_meta
+                    and down_tensor.ndim >= 2
+                    and int(down_tensor.shape[0]) == num_experts
+                ):
+                    scale = cls._find_scale_tensor(
+                        down if isinstance(down, nn.Module) else None,
+                        ("weight_scale_inv", "down_proj_scale_inv", "scale_inv", "scale"),
+                    )
+                    if scale is None:
+                        scale = cls._find_scale_tensor(
+                            experts,
+                            ("down_proj_scale_inv", "down_proj_weight_scale_inv", "weight_scale_inv", "scale"),
+                        )
+                    norms = cls._compute_3d_expert_norms(down_tensor, scale=scale)
+
+        if not torch.isfinite(norms).all() or float(norms.mean().item()) <= 1e-12:
+            return torch.ones(num_experts, dtype=torch.float64)
         return norms / norms.mean().clamp_min(1e-8)
 
     @torch.no_grad()
