@@ -1,3 +1,3 @@
 """Project Armstrong: Neuromorphic Cognitive Core Architecture."""
 
-__version__ = "0.3.5"
+__version__ = "0.3.8"

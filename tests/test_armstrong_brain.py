@@ -2124,7 +2124,7 @@ class TestArmstrongBrain(unittest.TestCase):
         )
         from armstrong.subcortical.mtp_free_energy import MtpFreeEnergyMonitor
 
-        self.assertEqual(__version__, "0.3.5")
+        self.assertGreaterEqual(tuple(int(p) for p in __version__.split(".")[:3]), (0, 3, 5))
 
         # 1. Unit-check clone_past_key_values across None, Tensor, nested tuple/NamedTuple/list/dict
         self.assertIsNone(clone_past_key_values(None))
