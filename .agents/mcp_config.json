@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "armstrong-cerebellum": {
+      "command": "/home/keanu/projects/armstrong/.venv/bin/python",
+      "args": ["-m", "armstrong.cerebellum.mcp_server"]
+    }
+  }
+}

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Dict, List, Tuple
 import networkx as nx
 
@@ -59,11 +61,23 @@ class HippoRagMemory:
     def save_jsonl(self, path: str | Path) -> int:
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            for t in self.triples:
-                fh.write(json.dumps(asdict(t), ensure_ascii=False) + "\n")
-        tmp_path.replace(out_path)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(out_path.parent),
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                for t in self.triples:
+                    fh.write(json.dumps(asdict(t), ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, out_path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
         return len(self.triples)
 
     def load_jsonl(self, path: str | Path) -> int:

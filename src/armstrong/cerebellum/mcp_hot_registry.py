@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -11,15 +13,19 @@ import sympy as sp
 
 from armstrong.memory.hipporag_graph import HippoRagMemory
 
-Z3_RESERVED = {"And", "Or", "Not", "Distinct", "Implies", "If", "True", "False"}
+Z3_RESERVED = {"And", "Or", "Not", "Xor", "Distinct", "Implies", "If", "True", "False"}
 
-SANDBOX_PRELUDE = """
-import resource
+SANDBOX_RUNNER_TEMPLATE = """import resource
+import runpy
+import sys
+
 try:
     resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
-    resource.setrlimit(resource.RLIMIT_CPU, (3, 3))
+    resource.setrlimit(resource.RLIMIT_CPU, ({cpu_soft}, {cpu_hard}))
 except Exception:
     pass
+
+runpy.run_path(sys.argv[1], run_name="__main__")
 """
 
 
@@ -79,13 +85,20 @@ class McpHotToolRegistry:
         )
 
         def _python_sandbox(code: str) -> str:
+            cpu_soft = max(1, int(math.ceil(self.sandbox_timeout_sec)) + 1)
+            cpu_hard = cpu_soft + 1
             with tempfile.TemporaryDirectory(prefix="armstrong_sbx_") as tmpdir:
+                runner_path = Path(tmpdir) / "_runner.py"
                 script_path = Path(tmpdir) / "verify.py"
-                script_path.write_text(SANDBOX_PRELUDE + "\n" + code, encoding="utf-8")
+                runner_path.write_text(
+                    SANDBOX_RUNNER_TEMPLATE.format(cpu_soft=cpu_soft, cpu_hard=cpu_hard),
+                    encoding="utf-8",
+                )
+                script_path.write_text(code, encoding="utf-8")
                 clean_env = {"PATH": "/usr/bin:/bin", "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
                 try:
                     proc = subprocess.run(
-                        [sys.executable, "-I", "-B", str(script_path)],
+                        [sys.executable, "-I", "-B", str(runner_path), str(script_path)],
                         cwd=tmpdir,
                         env=clean_env,
                         capture_output=True,
@@ -94,6 +107,8 @@ class McpHotToolRegistry:
                     )
                 except subprocess.TimeoutExpired:
                     return f"SANDBOX_TIMEOUT: exceeded {self.sandbox_timeout_sec:.1f}s limit."
+                if proc.returncode == -signal.SIGXCPU:
+                    return f"SANDBOX_TIMEOUT: exceeded CPU limit ({cpu_soft}s)."
                 out = proc.stdout.strip()
                 err = proc.stderr.strip()
                 if proc.returncode != 0:
@@ -129,6 +144,7 @@ class McpHotToolRegistry:
                         "And": z3.And,
                         "Or": z3.Or,
                         "Not": z3.Not,
+                        "Xor": z3.Xor,
                         "Distinct": z3.Distinct,
                         "Implies": z3.Implies,
                         "If": z3.If,
@@ -139,8 +155,9 @@ class McpHotToolRegistry:
                 res = solver.check()
                 if res == z3.sat:
                     model = solver.model()
-                    bindings = ", ".join(f"{d.name()}={model[d]}" for d in model.decls())
-                    return f"SAT: {bindings}"
+                    decls = sorted(model.decls(), key=lambda d: d.name())
+                    bindings = ", ".join(f"{d.name()}={model[d]}" for d in decls)
+                    return f"SAT: {bindings}" if bindings else "SAT"
                 if res == z3.unsat:
                     return "UNSAT"
                 return "UNKNOWN"

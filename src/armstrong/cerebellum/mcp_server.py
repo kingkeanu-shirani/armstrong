@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import List, Optional
 
@@ -8,8 +9,11 @@ from armstrong.memory.hipporag_graph import HippoRagMemory, KnowledgeTriple
 
 
 def create_armstrong_mcp_server(memory_jsonl: str | Path = "artifacts/hipporag_memory.jsonl"):
-    """Exposes Armstrong's Subcortical & Cerebellar Registry as an official FastMCP server."""
-    from mcp.server.fastmcp import FastMCP  # type: ignore
+    """Exposes Armstrong's Subcortical & Cerebellar Registry as an official FastMCP/MCPServer server."""
+    try:
+        from mcp.server.fastmcp import FastMCP  # type: ignore
+    except ModuleNotFoundError:
+        from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore
 
     mem_path = Path(memory_jsonl)
     hippo = HippoRagMemory()
@@ -51,7 +55,8 @@ def create_armstrong_mcp_server(memory_jsonl: str | Path = "artifacts/hipporag_m
 
 
 def main() -> None:
-    create_armstrong_mcp_server().run()
+    memory_jsonl = os.environ.get("ARMSTRONG_HIPPORAG_JSONL", "artifacts/hipporag_memory.jsonl")
+    create_armstrong_mcp_server(memory_jsonl=memory_jsonl).run()
 
 
 if __name__ == "__main__":

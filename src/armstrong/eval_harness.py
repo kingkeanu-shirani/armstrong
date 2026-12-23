@@ -88,7 +88,7 @@ def build_disjoint_eval_gauntlet(per_track: int = 10, seed: int = 2027) -> List[
                     item_id=f"logic_{i:03d}",
                     track="logic_code",
                     prompt=f"Find integer x, y where x + y == {s_sum} and x - y == {diff}",
-                    expected_answer=str(x_expected),
+                    expected_answer=f"x={x_expected}",
                     tool_name="z3_solve",
                     tool_kwargs={"smt2_or_equations": f"x + y == {s_sum}; x - y == {diff}", "variables": ["x", "y"]},
                 )

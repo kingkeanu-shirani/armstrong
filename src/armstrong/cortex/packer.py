@@ -20,6 +20,8 @@ ANCILLARY_FILENAMES = (
     "vocab.json",
     "merges.txt",
     "chat_template.jinja",
+    "chat_template.json",
+    "processor_config.json",
     "preprocessor_config.json",
     "video_preprocessor_config.json",
     "generation_config.json",
@@ -44,9 +46,17 @@ class CheckpointSurgicalPacker:
         params_before = sum(t.numel() for t in state_dict.values())
 
         for key, tensor in state_dict.items():
+            # Preserve NEXTN MTP heads (and any non-cortical auxiliary modules) completely untouched
+            if key.startswith("mtp.") or ".mtp." in key:
+                packed[key] = tensor
+                continue
+
             m_router = ROUTER_KEY_RE.search(key)
             if m_router:
                 l_idx = int(m_router.group(1))
+                if l_idx not in self.mask.layers:
+                    packed[key] = tensor
+                    continue
                 spec = self.mask.layers[l_idx]
                 ghost_bank[f"layer_{l_idx}.full_router_weight"] = tensor.detach().clone()
                 packed[key] = tensor[spec.active_experts].contiguous()
@@ -56,6 +66,9 @@ class CheckpointSurgicalPacker:
             if m_exp:
                 l_idx = int(m_exp.group(1))
                 e_idx = int(m_exp.group(2))
+                if l_idx not in self.mask.layers:
+                    packed[key] = tensor
+                    continue
                 spec = self.mask.layers[l_idx]
                 if e_idx not in spec.active_experts:
                     continue
@@ -71,6 +84,9 @@ class CheckpointSurgicalPacker:
             m_fused = FUSED_EXPERT_KEY_RE.search(key)
             if m_fused:
                 l_idx = int(m_fused.group(1))
+                if l_idx not in self.mask.layers:
+                    packed[key] = tensor
+                    continue
                 spec = self.mask.layers[l_idx]
                 packed[key] = tensor[spec.active_experts].contiguous()
                 continue
