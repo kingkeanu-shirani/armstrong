@@ -5,14 +5,15 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from armstrong.cortex.chap_surgery import BrodmannLaminarMask
-from armstrong.cortex.substrate import CorticalSubstrate
-from armstrong.subcortical.acc_ghost_monitor import AccGhostMonitor
+if TYPE_CHECKING:
+    from armstrong.cortex.chap_surgery import BrodmannLaminarMask
+    from armstrong.cortex.substrate import CorticalSubstrate
+    from armstrong.subcortical.acc_ghost_monitor import AccGhostMonitor
 
 CALIBRATION_SEED = 1969
 DEFAULT_EVAL_SEED = 2027
@@ -622,6 +623,8 @@ class GhostAurocCalibrator:
             self._mode = "packed_ghost_receptors"
         else:
             self._mode = "live_router_hooks"
+
+        from armstrong.subcortical.acc_ghost_monitor import AccGhostMonitor
 
         acc_helper = AccGhostMonitor(self.mask)
         split_added: Dict[int, Dict[str, List[float]]] = {

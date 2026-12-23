@@ -1,41 +1,71 @@
-from .acc_ghost_monitor import AccGhostMonitor, NociceptiveAlarm, AlarmKind
-from .mtp_free_energy import MtpFreeEnergyMonitor, FreeEnergyReading, ComputeRegime
-from .thalamus_gate import ThalamusSensoryGate
-from .basal_router import BasalGangliaRouter, RoutingAction, ActionMode
-from .roc_calibration import (
-    CALIBRATION_SEED,
-    DEFAULT_EVAL_SEED,
-    RocCurveResult,
-    GhostAurocReport,
-    GhostAurocCalibrator,
-    compute_roc_metrics,
-    macro_block_layer_ranges,
-    load_ghost_router_weights,
-    load_calibrated_thresholds,
-    apply_calibrated_thresholds,
-    validate_eval_seed,
-)
+from __future__ import annotations
 
-__all__ = [
-    "AccGhostMonitor",
-    "NociceptiveAlarm",
-    "AlarmKind",
-    "MtpFreeEnergyMonitor",
-    "FreeEnergyReading",
-    "ComputeRegime",
-    "ThalamusSensoryGate",
-    "BasalGangliaRouter",
-    "RoutingAction",
-    "ActionMode",
-    "CALIBRATION_SEED",
-    "DEFAULT_EVAL_SEED",
-    "RocCurveResult",
-    "GhostAurocReport",
-    "GhostAurocCalibrator",
-    "compute_roc_metrics",
-    "macro_block_layer_ranges",
-    "load_ghost_router_weights",
-    "load_calibrated_thresholds",
-    "apply_calibrated_thresholds",
-    "validate_eval_seed",
-]
+import importlib
+import sys
+from typing import TYPE_CHECKING, Any, Dict, Tuple
+
+if TYPE_CHECKING:
+    from .acc_ghost_monitor import AccGhostMonitor, AlarmKind, NociceptiveAlarm
+    from .basal_router import ActionMode, BasalGangliaRouter, RoutingAction
+    from .mtp_free_energy import ComputeRegime, FreeEnergyReading, MtpFreeEnergyMonitor
+    from .roc_calibration import (
+        CALIBRATION_SEED,
+        DEFAULT_EVAL_SEED,
+        GhostAurocCalibrator,
+        GhostAurocReport,
+        RocCurveResult,
+        apply_calibrated_thresholds,
+        compute_roc_metrics,
+        load_calibrated_thresholds,
+        load_ghost_router_weights,
+        macro_block_layer_ranges,
+        validate_eval_seed,
+    )
+    from .thalamus_gate import ThalamusSensoryGate
+
+_LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
+    "AccGhostMonitor": (".acc_ghost_monitor", "AccGhostMonitor"),
+    "NociceptiveAlarm": (".acc_ghost_monitor", "NociceptiveAlarm"),
+    "AlarmKind": (".acc_ghost_monitor", "AlarmKind"),
+    "MtpFreeEnergyMonitor": (".mtp_free_energy", "MtpFreeEnergyMonitor"),
+    "FreeEnergyReading": (".mtp_free_energy", "FreeEnergyReading"),
+    "ComputeRegime": (".mtp_free_energy", "ComputeRegime"),
+    "ThalamusSensoryGate": (".thalamus_gate", "ThalamusSensoryGate"),
+    "BasalGangliaRouter": (".basal_router", "BasalGangliaRouter"),
+    "RoutingAction": (".basal_router", "RoutingAction"),
+    "ActionMode": (".basal_router", "ActionMode"),
+    "CALIBRATION_SEED": (".roc_calibration", "CALIBRATION_SEED"),
+    "DEFAULT_EVAL_SEED": (".roc_calibration", "DEFAULT_EVAL_SEED"),
+    "RocCurveResult": (".roc_calibration", "RocCurveResult"),
+    "GhostAurocReport": (".roc_calibration", "GhostAurocReport"),
+    "GhostAurocCalibrator": (".roc_calibration", "GhostAurocCalibrator"),
+    "compute_roc_metrics": (".roc_calibration", "compute_roc_metrics"),
+    "macro_block_layer_ranges": (".roc_calibration", "macro_block_layer_ranges"),
+    "load_ghost_router_weights": (".roc_calibration", "load_ghost_router_weights"),
+    "load_calibrated_thresholds": (".roc_calibration", "load_calibrated_thresholds"),
+    "apply_calibrated_thresholds": (".roc_calibration", "apply_calibrated_thresholds"),
+    "validate_eval_seed": (".roc_calibration", "validate_eval_seed"),
+}
+
+# Modules that transitively reference armstrong.cortex.chap_surgery: ensure cortex
+# initializes first to avoid the cortex.cale_mask_runtime <-> acc_ghost_monitor cycle.
+_NEEDS_CORTEX_FIRST = frozenset({".acc_ghost_monitor", ".basal_router"})
+
+__all__ = list(_LAZY_EXPORTS.keys())
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    rel_mod, attr_name = target
+    if rel_mod in _NEEDS_CORTEX_FIRST and "armstrong.cortex" not in sys.modules:
+        importlib.import_module("armstrong.cortex.chap_surgery")
+    mod = importlib.import_module(rel_mod, __name__)
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals().keys()) | set(__all__))

@@ -7,10 +7,20 @@ import json
 import math
 import random
 import re
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import sympy as sp
 
 from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry, ToolSpec
+
+MAX_SKILL_AST_DEPTH = 64
+MAX_SKILL_AST_NODES = 2000
+MAX_SKILL_POW_EXP = 1024
+MAX_SKILL_POW_BITS = 4096
+MAX_SKILL_RANGE_LEN = 10_000
+MAX_SKILL_SEQ_LEN = 10_000
+MAX_SKILL_LOOP_STEPS = 50_000
+MAX_SKILL_FACTORIAL_ARG = 1000
 
 FORBIDDEN_AST_NODES = (
     ast.Import,
@@ -18,8 +28,49 @@ FORBIDDEN_AST_NODES = (
     ast.Global,
     ast.Nonlocal,
     ast.Delete,
+    ast.While,
+    ast.Yield,
+    ast.YieldFrom,
+    ast.AsyncFunctionDef,
+    ast.Await,
+    ast.AsyncFor,
+    ast.AsyncWith,
+    ast.ClassDef,
+    ast.Lambda,
+    ast.With,
 )
-FORBIDDEN_CALL_NAMES = {"eval", "exec", "open", "compile", "__import__", "getattr", "setattr", "globals", "locals"}
+FORBIDDEN_CALL_NAMES = {
+    "eval", "exec", "open", "compile", "__import__",
+    "getattr", "setattr", "delattr", "hasattr",
+    "globals", "locals", "vars", "dir", "type", "object", "super",
+    "input", "breakpoint", "pow",
+}
+ALLOWED_MATH_ATTRS = frozenset({
+    "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh",
+    "cbrt", "ceil", "comb", "copysign", "cos", "cosh", "degrees", "dist",
+    "e", "erf", "erfc", "exp", "exp2", "expm1", "fabs", "factorial",
+    "floor", "fmod", "frexp", "fsum", "gamma", "gcd", "hypot", "inf",
+    "isclose", "isfinite", "isinf", "isnan", "isqrt", "lcm", "ldexp",
+    "lgamma", "log", "log10", "log1p", "log2", "modf", "nan", "perm",
+    "pi", "pow", "prod", "radians", "remainder", "sin", "sinh", "sqrt",
+    "tan", "tanh", "tau", "trunc",
+})
+ALLOWED_SYMPY_ATTRS = frozenset({
+    "Abs", "Add", "E", "Eq", "Float", "I", "Integer", "Max", "Min",
+    "Mul", "Pow", "Rational", "Symbol", "acos", "asin", "atan", "atan2",
+    "binomial", "ceiling", "cos", "cosh", "diff", "exp", "expand",
+    "factor", "factorial", "floor", "gcd", "integrate", "lcm", "log",
+    "oo", "pi", "simplify", "sin", "sinh", "solve", "sqrt", "symbols",
+    "tan", "tanh",
+})
+ALLOWED_VALUE_METHODS = frozenset({
+    "append", "extend", "insert", "pop", "remove", "clear", "copy",
+    "count", "index", "reverse", "sort", "get", "items", "keys",
+    "values", "update", "add", "discard", "union", "intersection",
+    "difference", "issubset", "issuperset", "strip", "lstrip", "rstrip",
+    "lower", "upper", "split", "rsplit", "join", "replace",
+    "startswith", "endswith", "is_integer", "real", "imag", "evalf", "subs",
+})
 TRACE_ERROR_MARKERS = ("TOOL_ERROR", "SANDBOX_TIMEOUT", "SANDBOX_ERROR", "ERROR:")
 ALLOWED_EXPR_FUNCS = {
     "abs", "Abs", "sin", "cos", "tan", "sqrt", "log", "exp",
@@ -77,6 +128,139 @@ class CompilationReceipt:
     reason: str
 
 
+def _safe_range(*args: Any) -> range:
+    r = range(*args)
+    if len(r) > MAX_SKILL_RANGE_LEN:
+        raise ValueError(f"range() length {len(r)} exceeds safe limit ({MAX_SKILL_RANGE_LEN}).")
+    return r
+
+
+def _safe_pow(a: Any, b: Any) -> Any:
+    if isinstance(b, bool) or isinstance(a, bool):
+        return a ** b
+    if isinstance(b, (int, float)):
+        if not math.isfinite(float(b)) or abs(b) > MAX_SKILL_POW_EXP:
+            raise ValueError(f"Exponent {b} exceeds safe limit ({MAX_SKILL_POW_EXP}).")
+        if isinstance(a, int) and abs(a) > 1 and isinstance(b, int) and b > 0:
+            if b * abs(a).bit_length() > MAX_SKILL_POW_BITS:
+                raise ValueError(f"Integer power bit-length exceeds safe limit ({MAX_SKILL_POW_BITS}).")
+    return a ** b
+
+
+def _safe_lshift(a: Any, b: Any) -> Any:
+    if isinstance(b, int):
+        if b < 0 or b > MAX_SKILL_POW_EXP:
+            raise ValueError(f"Shift count {b} exceeds safe limit ({MAX_SKILL_POW_EXP}).")
+        if isinstance(a, int) and a != 0 and (abs(a).bit_length() + b) > MAX_SKILL_POW_BITS:
+            raise ValueError(f"Bit-shift result exceeds safe bit-length ({MAX_SKILL_POW_BITS}).")
+    return a << b
+
+
+def _safe_mult(a: Any, b: Any) -> Any:
+    if isinstance(a, (str, list, tuple, bytes)) and isinstance(b, int):
+        if len(a) * max(b, 0) > MAX_SKILL_SEQ_LEN:
+            raise ValueError(f"Sequence repetition exceeds safe limit ({MAX_SKILL_SEQ_LEN}).")
+    elif isinstance(b, (str, list, tuple, bytes)) and isinstance(a, int):
+        if len(b) * max(a, 0) > MAX_SKILL_SEQ_LEN:
+            raise ValueError(f"Sequence repetition exceeds safe limit ({MAX_SKILL_SEQ_LEN}).")
+    return a * b
+
+
+def _safe_tick(budget: List[int]) -> None:
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise ValueError(f"Loop iteration budget ({MAX_SKILL_LOOP_STEPS}) exceeded.")
+
+
+def _make_safe_math_namespace() -> SimpleNamespace:
+    def _safe_factorial(n: int) -> int:
+        if not isinstance(n, int) or isinstance(n, bool) or n < 0 or n > MAX_SKILL_FACTORIAL_ARG:
+            raise ValueError(f"math.factorial argument {n} outside safe range [0, {MAX_SKILL_FACTORIAL_ARG}].")
+        return math.factorial(n)
+
+    def _safe_comb(n: int, k: int) -> int:
+        if not isinstance(n, int) or n < 0 or n > MAX_SKILL_FACTORIAL_ARG:
+            raise ValueError(f"math.comb n={n} outside safe range [0, {MAX_SKILL_FACTORIAL_ARG}].")
+        return math.comb(n, k)
+
+    def _safe_perm(n: int, k: Optional[int] = None) -> int:
+        if not isinstance(n, int) or n < 0 or n > MAX_SKILL_FACTORIAL_ARG:
+            raise ValueError(f"math.perm n={n} outside safe range [0, {MAX_SKILL_FACTORIAL_ARG}].")
+        return math.perm(n) if k is None else math.perm(n, k)
+
+    attrs: Dict[str, Any] = {}
+    for name in ALLOWED_MATH_ATTRS:
+        if hasattr(math, name):
+            attrs[name] = getattr(math, name)
+    attrs["factorial"] = _safe_factorial
+    if "comb" in attrs:
+        attrs["comb"] = _safe_comb
+    if "perm" in attrs:
+        attrs["perm"] = _safe_perm
+    return SimpleNamespace(**attrs)
+
+
+def _make_safe_sympy_namespace() -> SimpleNamespace:
+    def _safe_sp_factorial(n: Any) -> Any:
+        if isinstance(n, int) and (n < 0 or n > MAX_SKILL_FACTORIAL_ARG):
+            raise ValueError(f"sp.factorial argument {n} outside safe range [0, {MAX_SKILL_FACTORIAL_ARG}].")
+        return sp.factorial(n)
+
+    attrs: Dict[str, Any] = {}
+    for name in ALLOWED_SYMPY_ATTRS:
+        if hasattr(sp, name):
+            attrs[name] = getattr(sp, name)
+    attrs["factorial"] = _safe_sp_factorial
+    return SimpleNamespace(**attrs)
+
+
+class _SkillSafetyTransformer(ast.NodeTransformer):
+    """Rewrites Pow/LShift/Mult ops and injects a loop-step budget into compiled skills."""
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        self.generic_visit(node)
+        init_budget = ast.Assign(
+            targets=[ast.Name(id="_armstrong_steps", ctx=ast.Store())],
+            value=ast.List(elts=[ast.Constant(value=MAX_SKILL_LOOP_STEPS)], ctx=ast.Load()),
+        )
+        node.body.insert(0, init_budget)
+        return node
+
+    def visit_For(self, node: ast.For) -> ast.AST:
+        self.generic_visit(node)
+        tick_stmt = ast.Expr(
+            value=ast.Call(
+                func=ast.Name(id="_armstrong_tick", ctx=ast.Load()),
+                args=[ast.Name(id="_armstrong_steps", ctx=ast.Load())],
+                keywords=[],
+            )
+        )
+        node.body.insert(0, tick_stmt)
+        return node
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.op, ast.Pow):
+            return ast.Call(
+                func=ast.Name(id="_armstrong_pow", ctx=ast.Load()),
+                args=[node.left, node.right],
+                keywords=[],
+            )
+        if isinstance(node.op, ast.LShift):
+            return ast.Call(
+                func=ast.Name(id="_armstrong_lshift", ctx=ast.Load()),
+                args=[node.left, node.right],
+                keywords=[],
+            )
+        if isinstance(node.op, ast.Mult):
+            return ast.Call(
+                func=ast.Name(id="_armstrong_mult", ctx=ast.Load()),
+                args=[node.left, node.right],
+                keywords=[],
+            )
+        return node
+
+
 class CerebellarSkillCompiler:
     """
     Cerebellar Motor Compilation Foundry.
@@ -93,24 +277,165 @@ class CerebellarSkillCompiler:
         self.fuzz_trials = fuzz_trials
 
     @staticmethod
-    def _audit_ast(source_code: str, expected_fn_name: str) -> Tuple[bool, str]:
+    def _measure_ast_bounds(tree: ast.AST) -> Tuple[int, int]:
+        max_depth = 0
+        count = 0
+        stack: List[Tuple[ast.AST, int]] = [(tree, 1)]
+        while stack:
+            node, depth = stack.pop()
+            count += 1
+            if depth > max_depth:
+                max_depth = depth
+            if count > MAX_SKILL_AST_NODES or max_depth > MAX_SKILL_AST_DEPTH:
+                return max_depth, count
+            for child in ast.iter_child_nodes(node):
+                stack.append((child, depth + 1))
+        return max_depth, count
+
+    @classmethod
+    def _audit_ast(cls, source_code: str, expected_fn_name: str) -> Tuple[bool, str]:
+        if not isinstance(source_code, str) or not source_code.strip():
+            return False, "Empty or non-string source code."
+        if "\x00" in source_code:
+            return False, "Null byte forbidden in skill source."
+        if not isinstance(expected_fn_name, str) or not expected_fn_name.isidentifier():
+            return False, f"Invalid expected function name `{expected_fn_name}`."
+
+        # Reject excessive lexical bracket/parenthesis nesting before parsing
+        lex_depth = 0
+        for ch in source_code:
+            if ch in "([{":
+                lex_depth += 1
+                if lex_depth > MAX_SKILL_AST_DEPTH:
+                    return False, f"Lexical nesting depth exceeds safe limit ({MAX_SKILL_AST_DEPTH})."
+            elif ch in ")]}":
+                lex_depth = max(0, lex_depth - 1)
+
         try:
             tree = ast.parse(source_code)
-        except SyntaxError as exc:
-            return False, f"SyntaxError: {exc}"
+        except (SyntaxError, ValueError, RecursionError, MemoryError, TypeError) as exc:
+            return False, f"ParseError: {exc}"
 
-        fn_defs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
-        if len(fn_defs) != 1 or fn_defs[0].name != expected_fn_name:
-            return False, f"Expected a single top-level `def {expected_fn_name}(...)`."
+        max_depth, node_count = cls._measure_ast_bounds(tree)
+        if max_depth > MAX_SKILL_AST_DEPTH:
+            return False, f"AST nesting depth exceeds safe limit ({MAX_SKILL_AST_DEPTH})."
+        if node_count > MAX_SKILL_AST_NODES:
+            return False, f"AST node count exceeds safe limit ({MAX_SKILL_AST_NODES})."
+
+        if (
+            len(tree.body) != 1
+            or not isinstance(tree.body[0], ast.FunctionDef)
+            or tree.body[0].name != expected_fn_name
+        ):
+            return False, f"Expected a single top-level `def {expected_fn_name}(...)` with no extra statements."
+
+        top_fn = tree.body[0]
+        if top_fn.decorator_list:
+            return False, "Decorators are forbidden in Cerebellar skills."
+
+        for arg in (
+            list(top_fn.args.posonlyargs)
+            + list(top_fn.args.args)
+            + list(top_fn.args.kwonlyargs)
+            + ([top_fn.args.vararg] if top_fn.args.vararg else [])
+            + ([top_fn.args.kwarg] if top_fn.args.kwarg else [])
+        ):
+            if arg.arg.startswith("_") or arg.arg in {"math", "sp"}:
+                return False, f"Forbidden parameter name `{arg.arg}`."
+
+        # Record which Name nodes serve solely as the base of an Attribute(math.* / sp.*)
+        attr_module_base_ids: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                if node.value.id in {"math", "sp"}:
+                    attr_module_base_ids.add(id(node.value))
 
         for node in ast.walk(tree):
             if isinstance(node, FORBIDDEN_AST_NODES):
                 return False, f"Forbidden AST construct `{type(node).__name__}` in Cerebellar skill."
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                if node.func.id in FORBIDDEN_CALL_NAMES:
-                    return False, f"Forbidden builtin call `{node.func.id}`."
-            if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
-                return False, f"Forbidden dunder attribute access `{node.attr}`."
+            if isinstance(node, ast.FunctionDef) and node is not top_fn:
+                return False, "Nested function definitions are forbidden in Cerebellar skills."
+
+            if isinstance(node, ast.Name):
+                if node.id.startswith("_"):
+                    return False, f"Forbidden private/dunder identifier `{node.id}`."
+                if node.id in {"math", "sp"}:
+                    if not isinstance(node.ctx, ast.Load) or id(node) not in attr_module_base_ids:
+                        return False, f"Direct reference or reassignment of module `{node.id}` is forbidden."
+
+            if isinstance(node, ast.Attribute):
+                if node.attr.startswith("_"):
+                    return False, f"Forbidden private/dunder attribute access `{node.attr}`."
+                if isinstance(node.value, ast.Attribute):
+                    return False, f"Chained attribute access `.{node.attr}` is forbidden in Cerebellar skills."
+                if isinstance(node.value, ast.Name):
+                    base = node.value.id
+                    if base == "math":
+                        if node.attr not in ALLOWED_MATH_ATTRS:
+                            return False, f"Non-allowlisted math attribute `math.{node.attr}`."
+                    elif base == "sp":
+                        if node.attr not in ALLOWED_SYMPY_ATTRS:
+                            return False, f"Non-allowlisted sympy attribute `sp.{node.attr}`."
+                    elif node.attr not in ALLOWED_VALUE_METHODS:
+                        return False, f"Non-allowlisted attribute `{base}.{node.attr}`."
+                elif isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    if node.attr not in ALLOWED_VALUE_METHODS:
+                        return False, f"Non-allowlisted string method `.{node.attr}`."
+                else:
+                    return False, f"Attribute access `.{node.attr}` on complex expression is forbidden."
+
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    if node.func.id in FORBIDDEN_CALL_NAMES:
+                        return False, f"Forbidden builtin call `{node.func.id}`."
+                    if node.func.id == "range":
+                        if not node.args or len(node.args) > 3 or node.keywords:
+                            return False, "Invalid range() call signature."
+                        lit_args = [cls._ast_numeric_literal(a) for a in node.args]
+                        for lit in lit_args:
+                            if lit is not None and abs(float(lit)) > MAX_SKILL_RANGE_LEN * 10:
+                                return False, f"range() bound `{lit}` exceeds safe limit."
+                        if all(isinstance(v, int) for v in lit_args):
+                            try:
+                                r_len = len(range(*lit_args))  # type: ignore[arg-type]
+                            except ValueError as exc:
+                                return False, f"Invalid constant range(): {exc}"
+                            if r_len > MAX_SKILL_RANGE_LEN:
+                                return False, f"Constant range() length {r_len} exceeds safe limit ({MAX_SKILL_RANGE_LEN})."
+                elif not isinstance(node.func, ast.Attribute):
+                    return False, f"Indirect callable `{type(node.func).__name__}` is forbidden."
+
+            if isinstance(node, ast.BinOp):
+                if isinstance(node.op, ast.Pow):
+                    exp_lit = cls._ast_numeric_literal(node.right)
+                    if exp_lit is not None and abs(float(exp_lit)) > MAX_SKILL_POW_EXP:
+                        return False, f"Constant exponent `{exp_lit}` exceeds safe limit ({MAX_SKILL_POW_EXP})."
+                    base_lit = cls._ast_numeric_literal(node.left)
+                    if (
+                        isinstance(base_lit, int)
+                        and isinstance(exp_lit, int)
+                        and abs(base_lit) > 1
+                        and exp_lit > 0
+                        and exp_lit * abs(base_lit).bit_length() > MAX_SKILL_POW_BITS
+                    ):
+                        return False, f"Constant power bit-length exceeds safe limit ({MAX_SKILL_POW_BITS})."
+                elif isinstance(node.op, ast.LShift):
+                    shift_lit = cls._ast_numeric_literal(node.right)
+                    if shift_lit is not None and (float(shift_lit) < 0 or float(shift_lit) > MAX_SKILL_POW_EXP):
+                        return False, f"Constant bit-shift `{shift_lit}` exceeds safe limit ({MAX_SKILL_POW_EXP})."
+                elif isinstance(node.op, ast.Mult):
+                    l_lit = cls._ast_numeric_literal(node.left)
+                    r_lit = cls._ast_numeric_literal(node.right)
+                    if isinstance(node.left, (ast.List, ast.Tuple)) or (
+                        isinstance(node.left, ast.Constant) and isinstance(node.left.value, (str, bytes))
+                    ):
+                        if r_lit is not None and abs(float(r_lit)) > MAX_SKILL_SEQ_LEN:
+                            return False, f"Sequence repetition factor `{r_lit}` exceeds safe limit ({MAX_SKILL_SEQ_LEN})."
+                    if isinstance(node.right, (ast.List, ast.Tuple)) or (
+                        isinstance(node.right, ast.Constant) and isinstance(node.right.value, (str, bytes))
+                    ):
+                        if l_lit is not None and abs(float(l_lit)) > MAX_SKILL_SEQ_LEN:
+                            return False, f"Sequence repetition factor `{l_lit}` exceeds safe limit ({MAX_SKILL_SEQ_LEN})."
 
         return True, "AST clean"
 
@@ -125,18 +450,33 @@ class CerebellarSkillCompiler:
     ) -> CompilationReceipt:
         ok, msg = self._audit_ast(python_fn_source, tool_name)
         if not ok:
-            return CompilationReceipt(False, tool_name, 0, msg)
+            return CompilationReceipt(False, str(tool_name), 0, msg)
 
         safe_builtins = {
             "abs": abs, "min": min, "max": max, "sum": sum, "len": len, "round": round,
-            "range": range, "enumerate": enumerate, "zip": zip, "int": int, "float": float,
+            "range": _safe_range, "enumerate": enumerate, "zip": zip, "int": int, "float": float,
             "str": str, "bool": bool, "list": list, "dict": dict, "tuple": tuple, "set": set,
             "sorted": sorted, "ValueError": ValueError,
         }
-        sandbox_globals: Dict[str, Any] = {"__builtins__": safe_builtins, "math": math, "sp": sp}
+        sandbox_globals: Dict[str, Any] = {
+            "__builtins__": safe_builtins,
+            "math": _make_safe_math_namespace(),
+            "sp": _make_safe_sympy_namespace(),
+            "_armstrong_pow": _safe_pow,
+            "_armstrong_lshift": _safe_lshift,
+            "_armstrong_mult": _safe_mult,
+            "_armstrong_tick": _safe_tick,
+        }
         sandbox_locals: Dict[str, Any] = {}
-        exec(compile(python_fn_source, f"<cerebellum:{tool_name}>", "exec"), sandbox_globals, sandbox_locals)
-        fn = sandbox_locals[tool_name]
+        try:
+            tree = ast.parse(python_fn_source)
+            safe_tree = _SkillSafetyTransformer().visit(tree)
+            ast.fix_missing_locations(safe_tree)
+            code_obj = compile(safe_tree, f"<cerebellum:{tool_name}>", "exec")
+            exec(code_obj, sandbox_globals, sandbox_locals)
+            fn = sandbox_locals[tool_name]
+        except Exception as exc:
+            return CompilationReceipt(False, tool_name, 0, f"Compilation failed: {exc}")
 
         # 1. Verify exact golden cases from the deliberate System 2 trace
         for kwargs, expected in golden_io_cases:
@@ -149,7 +489,12 @@ class CerebellarSkillCompiler:
                 and not isinstance(expected, bool)
                 and isinstance(actual, float)
             ):
-                if not math.isclose(float(actual), float(expected), rel_tol=1e-6, abs_tol=1e-6):
+                try:
+                    actual_f = float(actual)
+                    expected_f = float(expected)
+                except (TypeError, ValueError):
+                    return CompilationReceipt(False, tool_name, 0, f"Golden mismatch: got {actual} != {expected}")
+                if not math.isfinite(actual_f) or not math.isclose(actual_f, expected_f, rel_tol=1e-6, abs_tol=1e-6):
                     return CompilationReceipt(False, tool_name, 0, f"Golden mismatch: got {actual} != {expected}")
             elif actual != expected:
                 return CompilationReceipt(False, tool_name, 0, f"Golden mismatch: got {actual} != {expected}")
@@ -170,8 +515,13 @@ class CerebellarSkillCompiler:
                 except Exception as exc:
                     return CompilationReceipt(False, tool_name, trials, f"Fuzz crash on {sample_kwargs}: {exc}")
                 trials += 1
-                if invariant_checker is not None and not invariant_checker(sample_kwargs, out):
-                    return CompilationReceipt(False, tool_name, trials, f"Invariant violated on {sample_kwargs} -> {out}")
+                if invariant_checker is not None:
+                    try:
+                        inv_ok = bool(invariant_checker(sample_kwargs, out))
+                    except Exception as exc:
+                        return CompilationReceipt(False, tool_name, trials, f"Invariant error on {sample_kwargs}: {exc}")
+                    if not inv_ok:
+                        return CompilationReceipt(False, tool_name, trials, f"Invariant violated on {sample_kwargs} -> {out}")
 
         self.registry.register(
             ToolSpec(
@@ -225,12 +575,20 @@ class CerebellarSkillCompiler:
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:8]
         return f"compiled_skill_{digest}"
 
-    @staticmethod
-    def _validate_expr_ast(expr_str: str) -> Tuple[bool, str, Optional[ast.Expression]]:
+    @classmethod
+    def _validate_expr_ast(cls, expr_str: str) -> Tuple[bool, str, Optional[ast.Expression]]:
+        if not isinstance(expr_str, str) or not expr_str.strip():
+            return False, "Empty expression.", None
+        if "\x00" in expr_str:
+            return False, "Null byte forbidden in expression.", None
         try:
             tree = ast.parse(expr_str.strip(), mode="eval")
-        except SyntaxError as exc:
+        except (SyntaxError, ValueError, RecursionError, MemoryError, TypeError) as exc:
             return False, f"SyntaxError in expression: {exc}", None
+
+        max_depth, node_count = cls._measure_ast_bounds(tree)
+        if max_depth > MAX_SKILL_AST_DEPTH or node_count > MAX_SKILL_AST_NODES:
+            return False, "Expression AST exceeds safe complexity bounds.", None
 
         for node in ast.walk(tree):
             if isinstance(node, FORBIDDEN_AST_NODES) or isinstance(node, FORBIDDEN_EXPR_NODES):
@@ -242,6 +600,10 @@ class CerebellarSkillCompiler:
             if isinstance(node, ast.Name):
                 if node.id.startswith("_") or node.id in FORBIDDEN_CALL_NAMES:
                     return False, f"Forbidden identifier `{node.id}` in expression.", None
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+                exp_lit = cls._ast_numeric_literal(node.right)
+                if exp_lit is not None and abs(float(exp_lit)) > MAX_SKILL_POW_EXP:
+                    return False, f"Exponent `{exp_lit}` exceeds safe limit ({MAX_SKILL_POW_EXP}) in expression.", None
         return True, "clean", tree
 
     @classmethod

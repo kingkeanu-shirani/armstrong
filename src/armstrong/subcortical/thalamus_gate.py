@@ -6,6 +6,47 @@ import re
 from typing import Set, Tuple
 
 
+_OPEN_SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b", re.IGNORECASE)
+_SAFE_TAG_RE = re.compile(r"<[^<>]+>")
+_HTML_TRIGGERS = ("<html", "<script", "<style", "<!doctype")
+
+
+def _strip_script_and_style_blocks(text: str) -> str:
+    """Linear-time O(n) stripper for closed AND unclosed <script>/<style> blocks."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        match = _OPEN_SCRIPT_STYLE_RE.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : match.start()])
+        out.append(" ")
+        tag = match.group(1).lower()
+        close_re = re.compile(rf"</{tag}\s*>", re.IGNORECASE)
+        close_match = close_re.search(text, match.end())
+        if close_match is None:
+            # Unclosed <script> or <style>: drop remainder safely
+            break
+        pos = close_match.end()
+    return "".join(out)
+
+
+def _strip_html_noise(text: str) -> str:
+    """Strips HTML tags and script/style blocks (including unclosed/nested tags) in linear time."""
+    cleaned = text
+    for _ in range(3):
+        cleaned = _strip_script_and_style_blocks(cleaned)
+        cleaned = _SAFE_TAG_RE.sub(" ", cleaned)
+        low = cleaned.lower()
+        if "<script" not in low and "<style" not in low:
+            break
+    # Drop any residual unclosed <script or <style fragment
+    cleaned = _strip_script_and_style_blocks(cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 class ThalamusSensoryGate:
     """
     Thalamic Relay & Context Filter:
@@ -32,44 +73,63 @@ class ThalamusSensoryGate:
         return set(range(lo, hi))
 
     def filter_tool_observation(self, tool_name: str, raw_output: str) -> str:
-        cleaned = raw_output.strip()
-        # Strip HTML script/style noise if web retrieval returned raw markup
-        if "<html" in cleaned.lower() or "<script" in cleaned.lower():
-            cleaned = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", cleaned, flags=re.DOTALL | re.IGNORECASE)
-            cleaned = re.sub(r"<[^>]+>", " ", cleaned)
-            cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        safe_tool = str(tool_name)
+        cleaned = "" if raw_output is None else str(raw_output).replace("\x00", "").strip()
+        limit = max(0, int(self.max_chars))
+
+        # Strip HTML script/style noise (including unclosed/nested tags) in linear time
+        low = cleaned.lower()
+        if any(tok in low for tok in _HTML_TRIGGERS):
+            cleaned = _strip_html_noise(cleaned)
 
         # Compact large JSON payloads cleanly
         if cleaned.startswith("{") or cleaned.startswith("["):
             try:
                 parsed = json.loads(cleaned)
                 cleaned = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 pass
 
-        # Extract Python traceback root cause if sandbox failed
-        if "Traceback (most recent call last):" in cleaned and len(cleaned) > self.max_chars:
+        # Extract Python traceback root cause if sandbox failed and stack has >14 lines
+        if "Traceback (most recent call last):" in cleaned and len(cleaned) > limit:
             lines = cleaned.splitlines()
-            head = "\n".join(lines[:4])
-            tail = "\n".join(lines[-10:])
-            cleaned = f"{head}\n  ... [Thalamus compressed {len(lines) - 14} stack lines] ...\n{tail}"
+            if len(lines) > 14:
+                head = "\n".join(lines[:4])
+                tail = "\n".join(lines[-10:])
+                cleaned = f"{head}\n  ... [Thalamus compressed {len(lines) - 14} stack lines] ...\n{tail}"
 
-        if len(cleaned) > self.max_chars:
-            half = self.max_chars // 2 - 32
-            cleaned = (
-                cleaned[:half]
-                + f" ... [Thalamus gated {len(cleaned) - 2 * half} chars from {tool_name}] ... "
-                + cleaned[-half:]
-            )
-        return f"<obs tool='{tool_name}'>{cleaned}</obs>"
+        if limit == 0:
+            cleaned = ""
+        elif len(cleaned) > limit:
+            probe_marker = f" ... [Thalamus gated {len(cleaned)} chars from {safe_tool}] ... "
+            if limit >= len(probe_marker) + 8:
+                available = limit - len(probe_marker)
+                head_len = available // 2
+                tail_len = available - head_len
+                omitted = max(0, len(cleaned) - head_len - tail_len)
+                marker = f" ... [Thalamus gated {omitted} chars from {safe_tool}] ... "
+                rem = max(0, limit - len(marker))
+                head_len = rem // 2
+                tail_len = rem - head_len
+                tail_slice = cleaned[-tail_len:] if tail_len > 0 else ""
+                cleaned = cleaned[:head_len] + marker + tail_slice
+            elif limit <= 3:
+                cleaned = cleaned[:limit]
+            else:
+                cleaned = cleaned[: limit - 3] + "..."
+
+        return f"<obs tool='{safe_tool}'>{cleaned}</obs>"
 
     @staticmethod
     def summarize_python_ast(source_code: str) -> str:
         """Compresses a large Python file into an structural AST skeleton for repository navigation."""
+        if not isinstance(source_code, str):
+            source_code = "" if source_code is None else str(source_code)
+        sanitized = source_code.replace("\x00", "")
         try:
-            tree = ast.parse(source_code)
-        except SyntaxError:
-            return source_code[:1024]
+            tree = ast.parse(sanitized)
+        except (SyntaxError, ValueError, RecursionError, MemoryError, TypeError):
+            return sanitized[:1024]
         items = []
         for node in tree.body:
             if isinstance(node, ast.ClassDef):
