@@ -46,8 +46,18 @@ echo "[Armstrong] Step 1/6: Generating disjoint --real-hf calibration (seed=1969
   --real-hf
 
 echo "[Armstrong] Step 2/6: Running full BF16 CHAP Saliency Profiling..."
+CHAP_EXTRA_FLAGS=()
+if [[ -n "${CHAP_EXTRA_ARGS:-}" ]]; then
+  read -r -a CHAP_EXTRA_FLAGS <<< "${CHAP_EXTRA_ARGS}"
+fi
 "${PYTHON_BIN}" scripts/02_run_chap_profiler.py \
   --config "${CONFIG}" \
+  --probes-dir "${CALIB_PROBES_DIR}" \
+  --quant-mode bf16_auto \
+  --batch-size "${BATCH_SIZE}" \
+  --max-len "${MAX_LEN:-512}" \
+  --out-mask "${BRODMANN_MASK}" \
+  ${CHAP_EXTRA_FLAGS[@]+"${CHAP_EXTRA_FLAGS[@]}"}
   --probes-dir "${CALIB_PROBES_DIR}" \
   --quant-mode bf16_auto \
   --batch-size "${BATCH_SIZE}" \

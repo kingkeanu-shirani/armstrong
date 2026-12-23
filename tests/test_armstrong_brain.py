@@ -2103,10 +2103,10 @@ class TestArmstrongBrain(unittest.TestCase):
         self.assertIsNotNone(match, "Could not locate 02_run_chap_profiler.py invocation in cloud_h100_launch.sh")
         assert match is not None
         used_flags = re.findall(r"--[a-z0-9-]+", match.group("block"))
-        self.assertEqual(
-            set(used_flags),
-            {"--config", "--probes-dir", "--quant-mode", "--batch-size", "--out-mask"},
-        )
+        help_flags = set(re.findall(r"--[a-z0-9-]+", help_text))
+        required_flags = {"--config", "--probes-dir", "--quant-mode", "--batch-size", "--out-mask"}
+        self.assertTrue(required_flags.issubset(set(used_flags)))
+        self.assertTrue(set(used_flags).issubset(help_flags))
         for used_flag in used_flags:
             self.assertIn(used_flag, help_text)
 
