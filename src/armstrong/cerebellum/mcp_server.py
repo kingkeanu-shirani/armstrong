@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import List, Optional
+
+from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
+from armstrong.memory.hipporag_graph import HippoRagMemory, KnowledgeTriple
+
+
+def create_armstrong_mcp_server(memory_jsonl: str | Path = "artifacts/hipporag_memory.jsonl"):
+    """Exposes Armstrong's Subcortical & Cerebellar Registry as an official FastMCP server."""
+    from mcp.server.fastmcp import FastMCP  # type: ignore
+
+    mem_path = Path(memory_jsonl)
+    hippo = HippoRagMemory()
+    hippo.load_jsonl(mem_path)
+    registry = McpHotToolRegistry(hipporag=hippo)
+
+    mcp = FastMCP("Armstrong-Cerebellum")
+
+    @mcp.tool()
+    def sympy_calc(expression: str, solve_for: Optional[str] = None) -> str:
+        """Exact symbolic algebra, calculus, modular arithmetic, and high-precision evaluator."""
+        return str(registry.call("sympy_calc", expression=expression, solve_for=solve_for))
+
+    @mcp.tool()
+    def python_sandbox(code: str) -> str:
+        """Process-isolated Python verification sandbox with strict CPU, RAM, and timeout limits."""
+        return str(registry.call("python_sandbox", code=code))
+
+    @mcp.tool()
+    def z3_solve(smt2_or_equations: str, variables: Optional[List[str]] = None) -> str:
+        """Formal Z3 SMT-LIB2 or integer algebraic constraint satisfiability solver."""
+        return str(registry.call("z3_solve", smt2_or_equations=smt2_or_equations, variables=variables))
+
+    @mcp.tool()
+    def hipporag_query(query: str) -> str:
+        """Personalized PageRank associative factual recall over verified HippoRAG triples."""
+        return str(registry.call("hipporag_query", query=query))
+
+    @mcp.tool()
+    def hipporag_store(subject: str, relation: str, obj: str, surprise: float = 1.0) -> str:
+        """Persists a verified factual triple into HippoRAG JSONL storage."""
+        added = hippo.ingest_triple(
+            KnowledgeTriple(subject=subject, relation=relation, obj=obj, surprise=surprise)
+        )
+        total = hippo.save_jsonl(mem_path)
+        return f"stored={added} | total_triples={total}"
+
+    return mcp
+
+
+def main() -> None:
+    create_armstrong_mcp_server().run()
+
+
+if __name__ == "__main__":
+    main()

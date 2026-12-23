@@ -185,5 +185,63 @@ class TestArmstrongBrain(unittest.TestCase):
         self.assertEqual(len(generate_contrastive_probes(count_per_split=10)["reason"]), 10)
 
 
+
+    def test_hipporag_jsonl_persistence_roundtrip(self):
+        import tempfile
+        mem1 = HippoRagMemory()
+        self.assertTrue(mem1.ingest_triple(KnowledgeTriple("Armstrong", "prunes", "associative layers 12-31", surprise=1.8)))
+        self.assertFalse(mem1.ingest_triple(KnowledgeTriple("Armstrong", "prunes", "associative layers 12-31", surprise=1.8)))
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "hippo.jsonl"
+            self.assertEqual(mem1.save_jsonl(fp), 1)
+            mem2 = HippoRagMemory()
+            self.assertEqual(mem2.load_jsonl(fp), 1)
+            hits = mem2.retrieve("associative layers")
+            self.assertTrue(any("12-31" in h[0] for h in hits))
+
+    def test_python_sandbox_and_z3_solver_organs(self):
+        from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
+        reg = McpHotToolRegistry(sandbox_timeout_sec=2.0)
+        out_ok = reg.call("python_sandbox", code="print(sum(i*i for i in range(1, 11)))")
+        self.assertEqual(out_ok, "385")
+
+        out_timeout = reg.call("python_sandbox", code="while True:\n    pass")
+        self.assertIn("SANDBOX_TIMEOUT", out_timeout)
+
+        out_logic = reg.call("z3_solve", smt2_or_equations="x + y == 42; x - y == 10", variables=["x", "y"])
+        self.assertIn("26", out_logic)
+        self.assertIn("16", out_logic)
+
+    def test_packer_config_patching_uniform_vs_laminar(self):
+        cfg, substrate = _make_specialized_synthetic_substrate()
+        profiler = ChapSaliencyProfiler(cfg.substrate, cfg.chap)
+        profiler.accumulate_split(substrate, [torch.arange(10, 42).reshape(2, 16)], "reason")
+        profiler.accumulate_split(substrate, [torch.arange(100, 132).reshape(2, 16)], "trivia")
+        profiler.accumulate_split(substrate, [torch.arange(200, 232).reshape(2, 16)], "arith")
+        laminar_mask = profiler.build_brodmann_mask()
+
+        packer = CheckpointSurgicalPacker(laminar_mask)
+        patched_laminar = packer.patch_hf_config({"text_config": {"num_experts": 32, "num_experts_per_tok": 4}})
+        self.assertFalse(patched_laminar["armstrong_surgery"]["is_uniform_expert_count"])
+        self.assertEqual(patched_laminar["text_config"]["num_experts"], 32)
+
+        cfg.chap.sensory_retention = 0.50
+        cfg.chap.associative_retention = 0.50
+        cfg.chap.prefrontal_retention = 0.50
+        uniform_mask = profiler.build_brodmann_mask()
+        uniform_packer = CheckpointSurgicalPacker(uniform_mask)
+        patched_uniform = uniform_packer.patch_hf_config({"text_config": {"num_experts": 32, "num_experts_per_tok": 4}})
+        self.assertTrue(patched_uniform["armstrong_surgery"]["is_uniform_expert_count"])
+        self.assertEqual(patched_uniform["text_config"]["num_experts"], 16)
+
+    def test_disjoint_subcortical_eval_gauntlet(self):
+        from armstrong.eval_harness import build_disjoint_eval_gauntlet, run_subcortical_gauntlet
+        with self.assertRaises(ValueError):
+            build_disjoint_eval_gauntlet(per_track=2, seed=1969)
+        rep = run_subcortical_gauntlet(per_track=4, seed=2027)
+        self.assertEqual(rep.total_items, 12)
+        self.assertEqual(rep.tool_augmented_passed, 12)
+
+
 if __name__ == "__main__":
     unittest.main()
