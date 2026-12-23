@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Literal, Tuple
 
 
 def _parse_simple_yaml(text: str) -> Dict[str, Any]:
@@ -88,6 +88,15 @@ class ChapSurgeryConfig:
     sensory_retention: float = 0.85      # Layers 0..11
     associative_retention: float = 0.38  # Layers 12..31
     prefrontal_retention: float = 0.75   # Layers 32..39
+    activation_norm_mode: Literal["exact_swiglu", "weight_frobenius"] = "exact_swiglu"
+    renormalize_topk_gates: bool = True
+    average_over_active_tokens: bool = True
+    active_count_smoothing: float = 1.0
+    outlier_expert_lock_ratio: float = 0.02
+
+    @property
+    def super_expert_lock_ratio(self) -> float:
+        return self.super_expert_top_quantile
 
     def target_retention_for_layer(self, layer_idx: int, total_layers: int = 40) -> float:
         frac = layer_idx / max(total_layers, 1)
@@ -154,14 +163,28 @@ class ArmstrongConfig:
         substrate = SubstrateConfig(
             **{k: v for k, v in sub_raw.items() if k in SubstrateConfig.__dataclass_fields__}
         )
+        norm_mode_raw = str(chap_raw.get("activation_norm_mode", "exact_swiglu"))
+        if norm_mode_raw not in ("exact_swiglu", "weight_frobenius"):
+            raise ValueError(
+                f"Invalid chap_surgery.activation_norm_mode '{norm_mode_raw}'. "
+                "Expected 'exact_swiglu' or 'weight_frobenius'."
+            )
+        activation_norm_mode: Literal["exact_swiglu", "weight_frobenius"] = norm_mode_raw  # type: ignore[assignment]
         chap = ChapSurgeryConfig(
             lambda_trivia=float(chap_raw.get("lambda_trivia", 1.15)),
             lambda_arith=float(chap_raw.get("lambda_arith", 1.25)),
-            super_expert_top_quantile=float(chap_raw.get("super_expert_top_quantile", 0.05)),
+            super_expert_top_quantile=float(
+                chap_raw.get("super_expert_top_quantile", chap_raw.get("super_expert_lock_ratio", 0.05))
+            ),
             min_active_experts_per_layer=int(chap_raw.get("min_active_experts_per_layer", 16)),
             sensory_retention=float(lam.get("sensory_syntactic_layers_0_11", 0.85)),
             associative_retention=float(lam.get("associative_memory_layers_12_31", 0.38)),
             prefrontal_retention=float(lam.get("prefrontal_exec_layers_32_39", 0.75)),
+            activation_norm_mode=activation_norm_mode,
+            renormalize_topk_gates=bool(chap_raw.get("renormalize_topk_gates", True)),
+            average_over_active_tokens=bool(chap_raw.get("average_over_active_tokens", True)),
+            active_count_smoothing=float(chap_raw.get("active_count_smoothing", 1.0)),
+            outlier_expert_lock_ratio=float(chap_raw.get("outlier_expert_lock_ratio", 0.02)),
         )
         skip_range = list(thal_raw.get("prefill_skip_layer_range", [24, 36]))
         subcortical = SubcorticalConfig(

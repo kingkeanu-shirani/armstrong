@@ -47,11 +47,41 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--max-len", type=int, default=512)
     parser.add_argument("--out-mask", default="artifacts/brodmann_chap_mask.json")
+    parser.add_argument(
+        "--activation-norm-mode",
+        choices=["exact_swiglu", "weight_frobenius"],
+        default=None,
+        help="Override chap_surgery.activation_norm_mode (default: config value, 'exact_swiglu').",
+    )
+    parser.add_argument(
+        "--no-renormalize-topk",
+        action="store_true",
+        help="Disable top-k gate renormalization during CHAP profiling.",
+    )
+    parser.add_argument(
+        "--no-active-token-avg",
+        action="store_true",
+        help="Average CHAP saliency over total split tokens instead of per-expert active hit counts.",
+    )
+    parser.add_argument(
+        "--outlier-lock-ratio",
+        type=float,
+        default=None,
+        help="Override chap_surgery.outlier_expert_lock_ratio (default: config value, 0.02).",
+    )
     args = parser.parse_args()
 
     from transformers import AutoTokenizer
 
     cfg = ArmstrongConfig.from_yaml(args.config)
+    if args.activation_norm_mode is not None:
+        cfg.chap.activation_norm_mode = args.activation_norm_mode
+    if args.no_renormalize_topk:
+        cfg.chap.renormalize_topk_gates = False
+    if args.no_active_token_avg:
+        cfg.chap.average_over_active_tokens = False
+    if args.outlier_lock_ratio is not None:
+        cfg.chap.outlier_expert_lock_ratio = args.outlier_lock_ratio
     device = "cuda" if torch.cuda.is_available() else "cpu"
     tokenizer = AutoTokenizer.from_pretrained(cfg.substrate.hf_repo_id, trust_remote_code=True)
     substrate = CorticalSubstrate.from_pretrained_5090(cfg.substrate, quant_mode=args.quant_mode)

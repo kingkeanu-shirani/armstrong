@@ -1543,6 +1543,573 @@ class TestArmstrongBrain(unittest.TestCase):
         self.assertIn("06_measure_ghost_auroc.py", launch_text)
         self.assertIn("07_push_hf_checkpoint.py", launch_text)
 
+    def test_v032_exact_swiglu_activation_norms_synthetic_and_hf_fp8(self):
+        import torch.nn as nn
+        import torch.nn.functional as F
+        from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+        from armstrong import __version__
+        from armstrong.config import ChapSurgeryConfig
+
+        self.assertEqual(__version__, "0.3.2")
+
+        # --- Part A: SyntheticQwen36MoE exact SwiGLU norms, zero unselected calls, vs weight_frobenius ---
+        torch.manual_seed(2027)
+        sub_cfg = SubstrateConfig(
+            num_hidden_layers=2,
+            hidden_size=16,
+            num_experts=8,
+            num_experts_per_tok=2,
+            moe_intermediate_size=12,
+            shared_expert_intermediate_size=12,
+            vocab_size=64,
+        )
+        model = SyntheticQwen36MoE(sub_cfg).eval()
+        mlp0 = model.layers[0]["mlp"]
+
+        # Direct _compute_active_expert_swiglu_norms check: only experts {0, 1} selected
+        hidden_flat = torch.randn(6, 16, dtype=torch.float32)
+        topk_idx = torch.tensor([[0, 1], [1, 0], [0, 1], [1, 0], [0, 1], [1, 0]], dtype=torch.long)
+
+        call_counts = [0] * sub_cfg.num_experts
+        handles = []
+        for e_id, exp_mod in enumerate(mlp0.experts):
+            def _make_counter(idx: int):
+                def _hook(_m, _i, _o):
+                    call_counts[idx] += 1
+                return _hook
+            handles.append(exp_mod.register_forward_hook(_make_counter(e_id)))
+        try:
+            computed_norms = ChapSaliencyProfiler._compute_active_expert_swiglu_norms(
+                mlp0, hidden_flat, topk_idx
+            )
+        finally:
+            for h in handles:
+                h.remove()
+
+        # Unselected experts {2..7} must NEVER be called
+        self.assertEqual(call_counts[0], 1)
+        self.assertEqual(call_counts[1], 1)
+        self.assertEqual(call_counts[2:], [0, 0, 0, 0, 0, 0])
+
+        # Exact numerical match against manual SwiGLU L2 norm
+        expected_norms = torch.zeros_like(computed_norms)
+        with torch.no_grad():
+            for t in range(hidden_flat.shape[0]):
+                for k in range(topk_idx.shape[1]):
+                    e = int(topk_idx[t, k].item())
+                    exp = mlp0.experts[e]
+                    x_t = hidden_flat[t : t + 1]
+                    y_t = exp.down_proj(F.silu(exp.gate_proj(x_t)) * exp.up_proj(x_t))
+                    expected_norms[t, k] = y_t.float().norm(dim=-1).squeeze(0)
+        self.assertTrue(torch.allclose(computed_norms, expected_norms, atol=1e-5))
+
+        # Contrast exact_swiglu vs weight_frobenius on SyntheticQwen36MoE:
+        # Expert 0 has small down_proj Frobenius norm (0.5x) but huge gate/up activation (20x).
+        # Expert 1 has huge down_proj Frobenius norm (4.0x) but near-zero gate_proj activation (0.01x).
+        with torch.no_grad():
+            model.embed_tokens.weight.zero_()
+            model.embed_tokens.weight[5:15, :] = 1.0
+            for layer in model.layers:
+                g = layer["mlp"].gate
+                g.weight.zero_()
+                g.weight[0, :] = 2.0
+                g.weight[1, :] = 2.0  # Equal router logits for experts 0 and 1
+                for e_id, exp in enumerate(layer["mlp"].experts):
+                    exp.gate_proj.weight.fill_(0.25)
+                    exp.up_proj.weight.fill_(0.25)
+                    exp.down_proj.weight.fill_(0.25)
+                layer["mlp"].experts[0].gate_proj.weight.fill_(4.0)
+                layer["mlp"].experts[0].up_proj.weight.fill_(4.0)
+                layer["mlp"].experts[0].down_proj.weight.fill_(0.1)
+                layer["mlp"].experts[1].gate_proj.weight.fill_(0.01)
+                layer["mlp"].experts[1].up_proj.weight.fill_(0.01)
+                layer["mlp"].experts[1].down_proj.weight.fill_(2.0)
+
+        substrate = CorticalSubstrate(model, sub_cfg)
+        batch = [torch.arange(5, 13, dtype=torch.long).reshape(2, 4)]
+
+        prof_exact = ChapSaliencyProfiler(sub_cfg, ChapSurgeryConfig(activation_norm_mode="exact_swiglu"))
+        prof_exact.accumulate_split(substrate, batch, "reason")
+        self.assertEqual(len(substrate._hook_handles), 0)
+        self.assertIn(0, substrate.latest_router_logits)
+
+        prof_frob = ChapSaliencyProfiler(sub_cfg, ChapSurgeryConfig(activation_norm_mode="weight_frobenius"))
+        prof_frob.accumulate_split(substrate, batch, "reason")
+        self.assertEqual(len(substrate._hook_handles), 0)
+
+        # exact_swiglu ranks expert 0 >> expert 1 (input-conditioned SwiGLU output energy)
+        self.assertGreater(float(prof_exact.sal_reason[0, 0].item()), float(prof_exact.sal_reason[0, 1].item()) * 10.0)
+        # weight_frobenius ranks expert 1 >> expert 0 (static down_proj Frobenius norm only)
+        self.assertGreater(float(prof_frob.sal_reason[0, 1].item()), float(prof_frob.sal_reason[0, 0].item()) * 10.0)
+        # Unselected experts {2..7} must accumulate exactly 0 saliency and 0 hits
+        self.assertTrue(torch.equal(prof_exact.sal_reason[0, 2:], torch.zeros(6, dtype=torch.float64)))
+        self.assertTrue(torch.equal(prof_exact.hit_counts["reason"][0, 2:], torch.zeros(6, dtype=torch.float64)))
+
+        # --- Part B: Real HF Qwen3_5MoeForCausalLM (3D fused Qwen3_5MoeExperts) exact SwiGLU norms ---
+        torch.manual_seed(2027)
+        hf_cfg = Qwen3_5MoeTextConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=48,
+            moe_intermediate_size=12,
+            shared_expert_intermediate_size=12,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            num_experts=6,
+            num_experts_per_tok=2,
+            full_attention_interval=2,
+            layer_types=["linear_attention", "full_attention"],
+            tie_word_embeddings=False,
+        )
+        hf_model = Qwen3_5MoeForCausalLM(hf_cfg).eval()
+        hf_sub_cfg = SubstrateConfig(
+            hf_repo_id="local/tiny-qwen35-swiglu",
+            num_hidden_layers=2,
+            hidden_size=32,
+            num_experts=6,
+            num_experts_per_tok=2,
+            moe_intermediate_size=12,
+            shared_expert_intermediate_size=12,
+            vocab_size=64,
+        )
+        hf_mlp0 = hf_model.model.layers[0].mlp
+        hf_hidden = torch.randn(5, 32, dtype=torch.float32)
+        hf_topk = torch.tensor([[0, 3], [2, 5], [0, 2], [3, 5], [2, 3]], dtype=torch.long)
+
+        hf_norms = ChapSaliencyProfiler._compute_active_expert_swiglu_norms(hf_mlp0, hf_hidden, hf_topk)
+        hf_expected = torch.zeros_like(hf_norms)
+        with torch.no_grad():
+            for t in range(hf_hidden.shape[0]):
+                for k in range(hf_topk.shape[1]):
+                    e = int(hf_topk[t, k].item())
+                    gu = F.linear(hf_hidden[t : t + 1], hf_mlp0.experts.gate_up_proj[e])
+                    gate_v, up_v = gu.chunk(2, dim=-1)
+                    mid = hf_mlp0.experts.act_fn(gate_v) * up_v
+                    y_t = F.linear(mid, hf_mlp0.experts.down_proj[e])
+                    hf_expected[t, k] = y_t.float().norm(dim=-1).squeeze(0)
+        self.assertTrue(torch.allclose(hf_norms, hf_expected, atol=1e-5))
+
+        hf_sub = CorticalSubstrate(hf_model, hf_sub_cfg)
+        hf_batch = [torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.long)]
+        hf_prof_exact = ChapSaliencyProfiler(hf_sub_cfg, ChapSurgeryConfig(activation_norm_mode="exact_swiglu"))
+        hf_prof_exact.accumulate_split(hf_sub, hf_batch, "reason")
+        self.assertEqual(len(hf_sub._hook_handles), 0)
+        self.assertGreater(float(hf_prof_exact.sal_reason.sum().item()), 0.0)
+        self.assertEqual(float(hf_prof_exact.hit_counts["reason"][0].sum().item()), 8.0 * 2.0)
+
+        hf_prof_frob = ChapSaliencyProfiler(hf_sub_cfg, ChapSurgeryConfig(activation_norm_mode="weight_frobenius"))
+        hf_prof_frob.accumulate_split(hf_sub, hf_batch, "reason")
+        self.assertGreater(float(hf_prof_frob.sal_reason.sum().item()), 0.0)
+        self.assertFalse(torch.allclose(hf_prof_exact.sal_reason, hf_prof_frob.sal_reason))
+
+        # --- Part C: FP8 3D fused experts with blockwise scale_inv dequantization ---
+        class _Fp8FusedExperts(nn.Module):
+            def __init__(self, gu_fp8: torch.Tensor, gu_scale: torch.Tensor, d_fp8: torch.Tensor, d_scale: torch.Tensor):
+                super().__init__()
+                self.act_fn = F.silu
+                self.register_buffer("gate_up_proj", gu_fp8)
+                self.register_buffer("gate_up_proj_scale_inv", gu_scale)
+                self.register_buffer("down_proj", d_fp8)
+                self.register_buffer("down_proj_scale_inv", d_scale)
+
+        class _MockFp8MoeBlock(nn.Module):
+            def __init__(self, experts: nn.Module):
+                super().__init__()
+                self.experts = experts
+
+        torch.manual_seed(2027)
+        # Non-square dims: E=4, H=16, I=8 -> gate_up_proj [4, 16, 16], down_proj [4, 16, 8]
+        gu_fp8 = torch.randn(4, 16, 16).clamp(-2.0, 2.0).to(torch.float8_e4m3fn)
+        gu_scale = torch.tensor([0.5, 1.25, 2.0, 0.75], dtype=torch.float32).view(4, 1, 1).expand(4, 2, 2).clone()
+        gu_scale[:, 0, 1] *= 1.5
+        d_fp8 = torch.randn(4, 16, 8).clamp(-2.0, 2.0).to(torch.float8_e4m3fn)
+        d_scale = torch.tensor([1.0, 0.5, 1.5, 2.5], dtype=torch.float32).view(4, 1, 1).expand(4, 2, 2).clone()
+        d_scale[:, 1, 0] *= 0.8
+
+        fp8_block = _MockFp8MoeBlock(_Fp8FusedExperts(gu_fp8, gu_scale, d_fp8, d_scale))
+        x_fp8 = torch.randn(4, 16, dtype=torch.float32)
+        idx_fp8 = torch.tensor([[0, 2], [1, 3], [2, 0], [3, 1]], dtype=torch.long)
+
+        fp8_norms = ChapSaliencyProfiler._compute_active_expert_swiglu_norms(fp8_block, x_fp8, idx_fp8)
+        fp8_expected = torch.zeros_like(fp8_norms)
+        with torch.no_grad():
+            for t in range(x_fp8.shape[0]):
+                for k in range(idx_fp8.shape[1]):
+                    e = int(idx_fp8[t, k].item())
+                    gu_deq = gu_fp8[e].float() * gu_scale[e].repeat_interleave(8, dim=0).repeat_interleave(8, dim=1)
+                    d_deq = d_fp8[e].float() * d_scale[e].repeat_interleave(8, dim=0).repeat_interleave(4, dim=1)
+                    g_v, u_v = F.linear(x_fp8[t : t + 1], gu_deq).chunk(2, dim=-1)
+                    y_v = F.linear(F.silu(g_v) * u_v, d_deq)
+                    fp8_expected[t, k] = y_v.float().norm(dim=-1).squeeze(0)
+        self.assertTrue(torch.allclose(fp8_norms, fp8_expected, atol=1e-4))
+
+    def test_v032_reap_active_token_averaging_topk_renorm_and_dead_experts(self):
+        from armstrong.config import ChapSurgeryConfig
+
+        torch.manual_seed(2027)
+        sub_cfg = SubstrateConfig(
+            num_hidden_layers=1,
+            hidden_size=16,
+            num_experts=8,
+            num_experts_per_tok=2,
+            moe_intermediate_size=8,
+            shared_expert_intermediate_size=8,
+            vocab_size=64,
+        )
+        model = SyntheticQwen36MoE(sub_cfg).eval()
+
+        with torch.no_grad():
+            model.embed_tokens.weight.zero_()
+            # Tokens 1..10 -> frequent group routing to experts (0, 1)
+            model.embed_tokens.weight[1:11, 0:8] = 1.0
+            # Token 11 -> rare single token routing to experts (2, 3)
+            model.embed_tokens.weight[11, 8:16] = 1.0
+            # Experts {4, 5, 6, 7} remain 0-hit dead experts
+
+            # Make every expert identical so SwiGLU activation norm is identical for frequent vs rare tokens
+            mlp = model.layers[0]["mlp"]
+            for exp in mlp.experts:
+                exp.gate_proj.weight.fill_(0.2)
+                exp.up_proj.weight.fill_(0.2)
+                exp.down_proj.weight.fill_(0.2)
+
+            # Set unequal top-2 logits so raw top-2 softmax mass is strictly < 1.0
+            # With input [1..1, 0..0], dot product with weight row is 8 * val:
+            # e0: 8*0.30 = 2.4, e1: 8*0.15 = 1.2, others: 0.0
+            mlp.gate.weight.zero_()
+            mlp.gate.weight[0, 0:8] = 0.30
+            mlp.gate.weight[1, 0:8] = 0.15
+            mlp.gate.weight[2, 8:16] = 0.30
+            mlp.gate.weight[3, 8:16] = 0.15
+
+        substrate = CorticalSubstrate(model, sub_cfg)
+        reason_batch = [torch.arange(1, 12, dtype=torch.long).unsqueeze(0)]  # 11 tokens: 10 freq + 1 rare
+
+        # 1. REAP active-token averaging + top-k gate renormalization + smoothing=1.0
+        chap_reap = ChapSurgeryConfig(
+            activation_norm_mode="exact_swiglu",
+            renormalize_topk_gates=True,
+            average_over_active_tokens=True,
+            active_count_smoothing=1.0,
+            outlier_expert_lock_ratio=0.0,
+            min_active_experts_per_layer=2,
+        )
+        prof_reap = ChapSaliencyProfiler(sub_cfg, chap_reap)
+        prof_reap.accumulate_split(substrate, reason_batch, "reason")
+
+        self.assertEqual(float(prof_reap.hit_counts["reason"][0, 0].item()), 10.0)
+        self.assertEqual(float(prof_reap.hit_counts["reason"][0, 1].item()), 10.0)
+        self.assertEqual(float(prof_reap.hit_counts["reason"][0, 2].item()), 1.0)
+        self.assertEqual(float(prof_reap.hit_counts["reason"][0, 3].item()), 1.0)
+        for dead_e in (4, 5, 6, 7):
+            self.assertEqual(float(prof_reap.hit_counts["reason"][0, dead_e].item()), 0.0)
+            self.assertEqual(float(prof_reap.sal_reason[0, dead_e].item()), 0.0)
+
+        mask_reap = prof_reap.build_brodmann_mask()
+        # 0-hit dead experts must score strictly 0.0 (no NaN, no divide-by-zero)
+        for dead_e in (4, 5, 6, 7):
+            self.assertEqual(mask_reap.layers[0].chap_scores[dead_e], 0.0)
+
+        # 2. Verify top-k renormalization boosts saliency by exact factor 1 / (p_top1 + p_top2)
+        chap_no_renorm = ChapSurgeryConfig(
+            activation_norm_mode="exact_swiglu",
+            renormalize_topk_gates=False,
+            average_over_active_tokens=True,
+            active_count_smoothing=1.0,
+            outlier_expert_lock_ratio=0.0,
+            min_active_experts_per_layer=2,
+        )
+        prof_no_renorm = ChapSaliencyProfiler(sub_cfg, chap_no_renorm)
+        prof_no_renorm.accumulate_split(substrate, reason_batch, "reason")
+
+        # Compute exact raw top-2 softmax mass from the actual post-RMSNorm router logits for tokens 0..9
+        actual_logits = substrate.latest_router_logits[0].reshape(-1, sub_cfg.num_experts)[:10].double()
+        actual_probs = torch.softmax(actual_logits, dim=-1)
+        topk_mass = float((actual_probs[:, 0] + actual_probs[:, 1]).mean().item())
+        self.assertLess(topk_mass, 0.90)
+        self.assertAlmostEqual(
+            float(prof_reap.sal_reason[0, 0].item()) / float(prof_no_renorm.sal_reason[0, 0].item()),
+            1.0 / topk_mass,
+            places=5,
+        )
+
+        # 3. Verify active-token averaging preserves rare expert score vs global token averaging
+        chap_global = ChapSurgeryConfig(
+            activation_norm_mode="exact_swiglu",
+            renormalize_topk_gates=True,
+            average_over_active_tokens=False,
+            active_count_smoothing=1.0,
+            outlier_expert_lock_ratio=0.0,
+            min_active_experts_per_layer=2,
+        )
+        prof_global = ChapSaliencyProfiler(sub_cfg, chap_global)
+        prof_global.accumulate_split(substrate, reason_batch, "reason")
+        mask_global = prof_global.build_brodmann_mask()
+
+        # Rare expert 2 has 1 hit out of 11 total tokens:
+        # active avg divides by (1 + 1) = 2, global avg divides by 11 -> exact 5.5x ratio
+        self.assertAlmostEqual(
+            mask_reap.layers[0].chap_scores[2] / mask_global.layers[0].chap_scores[2],
+            11.0 / 2.0,
+            places=5,
+        )
+
+        # 4. Verify Bayesian active_count_smoothing damps low-hit experts while dead experts stay 0.0
+        chap_smooth_zero = ChapSurgeryConfig(
+            activation_norm_mode="exact_swiglu",
+            renormalize_topk_gates=True,
+            average_over_active_tokens=True,
+            active_count_smoothing=0.0,
+            outlier_expert_lock_ratio=0.0,
+            min_active_experts_per_layer=2,
+        )
+        chap_smooth_high = ChapSurgeryConfig(
+            activation_norm_mode="exact_swiglu",
+            renormalize_topk_gates=True,
+            average_over_active_tokens=True,
+            active_count_smoothing=4.0,
+            outlier_expert_lock_ratio=0.0,
+            min_active_experts_per_layer=2,
+        )
+        prof_reap.chap_cfg = chap_smooth_zero
+        mask_s0 = prof_reap.build_brodmann_mask()
+        prof_reap.chap_cfg = chap_smooth_high
+        mask_s4 = prof_reap.build_brodmann_mask()
+
+        # Expert 2 has 1 hit: smoothing=0 -> sal/1, smoothing=4 -> sal/5 (exact 5.0x damping)
+        self.assertAlmostEqual(mask_s0.layers[0].chap_scores[2] / mask_s4.layers[0].chap_scores[2], 5.0, places=5)
+        for dead_e in (4, 5, 6, 7):
+            self.assertEqual(mask_s0.layers[0].chap_scores[dead_e], 0.0)
+            self.assertEqual(mask_s4.layers[0].chap_scores[dead_e], 0.0)
+
+    def test_v032_outlier_expert_locking_and_json_compat(self):
+        import json
+        import tempfile
+        from armstrong.config import ChapSurgeryConfig
+        from armstrong.cortex.chap_surgery import BrodmannLaminarMask
+
+        # 1. Verify ArmstrongConfig.from_yaml Wave 1 defaults, alias, and validation
+        repo_root = Path(__file__).resolve().parents[1]
+        cfg_yaml = ArmstrongConfig.from_yaml(repo_root / "configs" / "armstrong_5090.yaml")
+        self.assertEqual(cfg_yaml.chap.activation_norm_mode, "exact_swiglu")
+        self.assertTrue(cfg_yaml.chap.renormalize_topk_gates)
+        self.assertTrue(cfg_yaml.chap.average_over_active_tokens)
+        self.assertAlmostEqual(cfg_yaml.chap.active_count_smoothing, 1.0)
+        self.assertAlmostEqual(cfg_yaml.chap.outlier_expert_lock_ratio, 0.02)
+        self.assertAlmostEqual(cfg_yaml.chap.super_expert_lock_ratio, cfg_yaml.chap.super_expert_top_quantile)
+
+        with tempfile.TemporaryDirectory() as td:
+            bad_yaml = Path(td) / "bad.yaml"
+            bad_yaml.write_text("chap_surgery:\n  activation_norm_mode: invalid_mode\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                ArmstrongConfig.from_yaml(bad_yaml)
+
+        # 2. Construct a SyntheticQwen36MoE where rare Outlier-Expert #29 has:
+        #    - strongly NEGATIVE contrastive CHAP score (heavy trivia/arith activation)
+        #    - low mean r_mean (so it is NOT in super_experts)
+        #    - an extreme rare p99 activation spike on D_reason
+        torch.manual_seed(2027)
+        sub_cfg = SubstrateConfig(
+            num_hidden_layers=1,
+            hidden_size=32,
+            num_experts=32,
+            num_experts_per_tok=4,
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            vocab_size=128,
+        )
+        chap_cfg = ChapSurgeryConfig(
+            activation_norm_mode="exact_swiglu",
+            renormalize_topk_gates=True,
+            average_over_active_tokens=True,
+            active_count_smoothing=1.0,
+            super_expert_top_quantile=0.05,  # n_super = round(32*0.05) = 2
+            outlier_expert_lock_ratio=0.02,  # max_outliers = max(1, round(32*0.02)) = 1
+            min_active_experts_per_layer=8,
+            sensory_retention=0.25,          # k_keep = 8
+            associative_retention=0.25,
+            prefrontal_retention=0.25,
+        )
+        model = SyntheticQwen36MoE(sub_cfg).eval()
+        mlp = model.layers[0]["mlp"]
+
+        with torch.no_grad():
+            model.embed_tokens.weight.zero_()
+            # Normal reasoning tokens (10..29): dim 0..15 = 1.0 -> route to experts 0..7
+            model.embed_tokens.weight[10:30, 0:16] = 1.0
+            # Rare outlier spike token (30): dim 0..15 = 0.0, dim 16..23 = 6.0 -> hits expert 29 with huge norm
+            model.embed_tokens.weight[30, 16:24] = 6.0
+            # Low-amplitude reason tokens (31..45) that also hit expert 29 weakly so its r_mean stays below super_ids
+            model.embed_tokens.weight[31:46, 16:24] = 0.25
+            # Trivia tokens (60..79): dim 24..31 = 2.0 -> route strongly to expert 29 + experts 12..15
+            model.embed_tokens.weight[60:80, 24:32] = 2.0
+
+            for exp in mlp.experts:
+                exp.gate_proj.weight.fill_(0.12)
+                exp.up_proj.weight.fill_(0.12)
+                exp.down_proj.weight.fill_(0.12)
+
+            # Give reasoning experts 0..7 solid steady output energy
+            for e in range(8):
+                mlp.experts[e].gate_proj.weight.fill_(0.45)
+                mlp.experts[e].up_proj.weight.fill_(0.45)
+                mlp.experts[e].down_proj.weight.fill_(0.45)
+
+            # Expert 29: fires weakly on small inputs (0.25), spikes massively on outlier dim 16..23 (6.0),
+            # and also fires strongly on trivia dim 24..31 (2.0) -> negative contrastive CHAP!
+            mlp.experts[29].gate_proj.weight.zero_()
+            mlp.experts[29].up_proj.weight.zero_()
+            mlp.experts[29].gate_proj.weight[:, 16:24] = 0.8
+            mlp.experts[29].up_proj.weight[:, 16:24] = 0.8
+            mlp.experts[29].gate_proj.weight[:, 24:32] = 1.8
+            mlp.experts[29].up_proj.weight[:, 24:32] = 1.8
+            mlp.experts[29].down_proj.weight.fill_(0.6)
+
+            mlp.gate.weight.zero_()
+            # Normal reasoning tokens select experts 0, 1, 2, 3 (top-4)
+            mlp.gate.weight[0:4, 0:16] = 2.5
+            mlp.gate.weight[4:8, 0:16] = 1.0
+            # Tokens 30..45 select experts (0, 1, 2, 29) with smaller logit on 29 so its gate weight is modest
+            mlp.gate.weight[0:3, 16:24] = 2.2
+            mlp.gate.weight[29, 16:24] = 1.6
+            # Trivia tokens select experts (29, 12, 13, 14) with highest logit on 29
+            mlp.gate.weight[29, 24:32] = 3.5
+            mlp.gate.weight[12:15, 24:32] = 2.0
+
+        substrate = CorticalSubstrate(model, sub_cfg)
+        profiler = ChapSaliencyProfiler(sub_cfg, chap_cfg)
+        reason_ids = torch.cat([torch.arange(10, 30), torch.tensor([30]), torch.arange(31, 46)]).unsqueeze(0)
+        trivia_ids = torch.arange(60, 80, dtype=torch.long).unsqueeze(0)
+        arith_ids = torch.arange(10, 18, dtype=torch.long).unsqueeze(0)
+
+        profiler.accumulate_split(substrate, [reason_ids], "reason")
+        profiler.accumulate_split(substrate, [trivia_ids], "trivia")
+        profiler.accumulate_split(substrate, [arith_ids], "arith")
+
+        mask = profiler.build_brodmann_mask()
+        spec = mask.layers[0]
+
+        # Expert 29 must have negative CHAP score, NOT be a super expert, YET be locked into active & outlier experts
+        self.assertLess(spec.chap_scores[29], 0.0)
+        self.assertNotIn(29, spec.super_experts)
+        self.assertIn(29, spec.outlier_experts)
+        self.assertIn(29, spec.active_experts)
+        self.assertEqual(len(spec.active_experts), 8)  # Strictly honors k_keep budget
+        self.assertNotIn(29, spec.ghost_fact_experts)
+        self.assertNotIn(29, spec.ghost_calc_experts)
+        self.assertNotIn(29, spec.ghost_dormant_experts)
+        self.assertEqual(mask.summary()["locked_outlier_experts"], float(len(spec.outlier_experts)))
+
+        # Disabling outlier locking must prune expert 29 (confirming outlier lock specifically saved it)
+        profiler.chap_cfg = ChapSurgeryConfig(
+            activation_norm_mode="exact_swiglu",
+            renormalize_topk_gates=True,
+            average_over_active_tokens=True,
+            active_count_smoothing=1.0,
+            super_expert_top_quantile=0.05,
+            outlier_expert_lock_ratio=0.0,
+            min_active_experts_per_layer=8,
+            sensory_retention=0.25,
+            associative_retention=0.25,
+            prefrontal_retention=0.25,
+        )
+        mask_no_lock = profiler.build_brodmann_mask()
+        self.assertEqual(mask_no_lock.layers[0].outlier_experts, [])
+        self.assertNotIn(29, mask_no_lock.layers[0].active_experts)
+
+        # Verify bounded reservoir handles > 512 hits without growing beyond reservoir_capacity
+        profiler._update_reason_reservoir(0, 0, torch.linspace(1.0, 600.0, steps=600, dtype=torch.float64))
+        self.assertGreater(int(profiler._reason_reservoir_counts[0, 0].item()), profiler.reservoir_capacity)
+        self.assertEqual(profiler._reason_reservoir.shape[-1], 512)
+        self.assertTrue(torch.isfinite(profiler._compute_layer_reason_spike_norms(0)).all())
+
+        # 3. save_json / load_json round-trip + legacy JSON compatibility (missing "outlier_experts" -> [])
+        with tempfile.TemporaryDirectory() as td:
+            mask_path = Path(td) / "mask_v032.json"
+            mask.save_json(mask_path)
+
+            raw_payload = json.loads(mask_path.read_text(encoding="utf-8"))
+            self.assertIn("outlier_experts", raw_payload["layers"]["0"])
+            self.assertEqual(raw_payload["layers"]["0"]["outlier_experts"], spec.outlier_experts)
+
+            reloaded = BrodmannLaminarMask.load_json(mask_path)
+            self.assertEqual(reloaded.layers[0].outlier_experts, spec.outlier_experts)
+            self.assertEqual(reloaded.layers[0].active_experts, spec.active_experts)
+            self.assertEqual(reloaded.summary()["locked_outlier_experts"], mask.summary()["locked_outlier_experts"])
+
+            # Strip "outlier_experts" to simulate a pre-v0.3.2 mask JSON
+            for layer_dict in raw_payload["layers"].values():
+                layer_dict.pop("outlier_experts", None)
+            legacy_path = Path(td) / "legacy_mask.json"
+            legacy_path.write_text(json.dumps(raw_payload, indent=2), encoding="utf-8")
+
+            legacy_loaded = BrodmannLaminarMask.load_json(legacy_path)
+            self.assertEqual(legacy_loaded.layers[0].outlier_experts, [])
+            self.assertEqual(legacy_loaded.summary()["locked_outlier_experts"], 0.0)
+
+    def test_v032_chap_profiler_cli_flags_and_h100_launcher_compat(self):
+        import re
+        import subprocess
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[1]
+        profiler_script = repo_root / "scripts" / "02_run_chap_profiler.py"
+        launch_script = repo_root / "scripts" / "cloud_h100_launch.sh"
+
+        proc = subprocess.run(
+            [sys.executable, str(profiler_script), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        help_text = proc.stdout
+
+        # New Wave 1 CLI flags must be exposed
+        for flag in (
+            "--activation-norm-mode",
+            "exact_swiglu",
+            "weight_frobenius",
+            "--no-renormalize-topk",
+            "--no-active-token-avg",
+            "--outlier-lock-ratio",
+        ):
+            self.assertIn(flag, help_text)
+
+        # All legacy CLI flags must remain preserved
+        for legacy_flag in (
+            "--config",
+            "--probes-dir",
+            "--quant-mode",
+            "--batch-size",
+            "--max-len",
+            "--out-mask",
+        ):
+            self.assertIn(legacy_flag, help_text)
+
+        # Every flag passed to 02_run_chap_profiler.py inside cloud_h100_launch.sh must exist in --help
+        launch_text = launch_script.read_text(encoding="utf-8")
+        match = re.search(
+            r"02_run_chap_profiler\.py(?P<block>(?:\s*\\\n[^\n\\]+)+)",
+            launch_text,
+        )
+        self.assertIsNotNone(match, "Could not locate 02_run_chap_profiler.py invocation in cloud_h100_launch.sh")
+        assert match is not None
+        used_flags = re.findall(r"--[a-z0-9-]+", match.group("block"))
+        self.assertEqual(
+            set(used_flags),
+            {"--config", "--probes-dir", "--quant-mode", "--batch-size", "--out-mask"},
+        )
+        for used_flag in used_flags:
+            self.assertIn(used_flag, help_text)
+
 
 if __name__ == "__main__":
     unittest.main()
