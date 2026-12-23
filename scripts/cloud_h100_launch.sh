@@ -51,7 +51,8 @@ echo "[Armstrong] Step 2/6: Running full BF16 CHAP Saliency Profiling..."
   --probes-dir "${CALIB_PROBES_DIR}" \
   --quant-mode bf16_auto \
   --batch-size "${BATCH_SIZE}" \
-  --out-mask "${BRODMANN_MASK}"
+  --max-len "${MAX_LEN:-512}" \
+  --out-mask "${BRODMANN_MASK}" ${CHAP_EXTRA_ARGS:-}
 
 echo "[Armstrong] Step 3/6: Deriving uniform-${UNIFORM_EXPERTS} ablation mask from ${BRODMANN_MASK}..."
 "${PYTHON_BIN}" - "${BRODMANN_MASK}" "${UNIFORM_MASK}" "${UNIFORM_EXPERTS}" <<'PY'
