@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "armstrong"
+version = "0.1.0"
+description = "Project Armstrong: Neuromorphic Cognitive Core via Developmental MoE Surgery, Ghost-Receptor Nociception, and Cerebellar Tool Compilation"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "Apache-2.0"}
+authors = [
+    {name = "Project Armstrong Contributors"}
+]
+dependencies = [
+    "torch>=2.6.0",
+    "transformers>=5.2.0",
+    "accelerate>=1.4.0",
+    "safetensors>=0.5.0",
+    "numpy>=2.0.0",
+    "scipy>=1.14.0",
+    "sympy>=1.13.3",
+    "networkx>=3.4",
+    "pydantic>=2.10.0",
+    "pyyaml>=6.0.2",
+    "tqdm>=4.67.0",
+    "rich>=13.9.0",
+]
+
+[project.optional-dependencies]
+serving = [
+    "vllm>=0.15.0",
+    "mcp>=1.3.0",
+    "z3-solver>=4.13.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "hypothesis>=6.122.0",
+]
+
+[project.scripts]
+armstrong-probes = "armstrong.cli:cmd_build_probes"
+armstrong-profile = "armstrong.cli:cmd_profile_chap"
+armstrong-pack = "armstrong.cli:cmd_pack_checkpoint"
+armstrong-demo = "armstrong.cli:cmd_demo_agent"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

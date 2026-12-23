@@ -1,0 +1,33 @@
+# Project Armstrong — Rented Multi-GPU Cloud Cluster Config (8x H100 80GB / B200)
+cluster:
+  gpus_per_node: 8
+  gpu_arch: "H100-SXM5-80GB"
+  precision: "bf16"
+  expert_parallel_size: 4
+  tensor_parallel_size: 2
+
+stages:
+  full_bf16_chap_profiling:
+    batch_size_per_gpu: 16
+    num_probe_sequences_per_split: 8192
+    activation_norm_dtype: "float32"
+
+  on_policy_tool_distillation:
+    teacher_model: "Qwen/Qwen3.5-397B-A17B"
+    student_checkpoint: "./checkpoints/armstrong-18b-a3b-pruned"
+    rewrite_factual_answers_to_mcp_calls: true
+    max_seq_len: 32768
+    learning_rate: 1.5e-5
+
+  tree_grpo_rl:
+    framework: "verl-tool"
+    group_size: 8
+    branch_factor: 3
+    max_tool_turns: 12
+    mask_retrieved_observation_tokens: true
+    rewards:
+      verified_sandbox_solve: 1.5
+      calibrated_ghost_tool_call: 0.6
+      ungrounded_factual_hallucination: -1.5
+      mental_arithmetic_error: -1.2
+      unnecessary_system2_compute_penalty: -0.05

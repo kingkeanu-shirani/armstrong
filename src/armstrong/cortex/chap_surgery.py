@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+import json
+from pathlib import Path
+from typing import Dict, List, Optional
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from armstrong.config import ChapSurgeryConfig, SubstrateConfig
+from armstrong.cortex.substrate import CorticalSubstrate
+
+
+class GhostType(str, Enum):
+    ACTIVE = "ACTIVE"            # Surviving cortical reasoning expert
+    SUPER_LOCKED = "SUPER"       # Top-5% universal structural backbone (never pruned)
+    GHOST_FACT = "GHOST_FACT"    # Excised trivia/encyclopedic expert -> routes alarm to HippoRAG / Web MCP
+    GHOST_CALC = "GHOST_CALC"    # Excised rote arithmetic expert -> routes alarm to SymPy / Python REPL MCP
+    GHOST_DORMANT = "GHOST_IDLE" # Low-utilization tail redundancy
+
+
+@dataclass
+class LayerMaskSpec:
+    layer_idx: int
+    active_experts: List[int]
+    super_experts: List[int]
+    ghost_fact_experts: List[int]
+    ghost_calc_experts: List[int]
+    ghost_dormant_experts: List[int]
+    chap_scores: List[float]
+
+    @property
+    def retention_ratio(self) -> float:
+        total = (
+            len(self.active_experts)
+            + len(self.ghost_fact_experts)
+            + len(self.ghost_calc_experts)
+            + len(self.ghost_dormant_experts)
+        )
+        return len(self.active_experts) / max(total, 1)
+
+
+@dataclass
+class BrodmannLaminarMask:
+    model_id: str
+    num_layers: int
+    num_experts_per_layer: int
+    layers: Dict[int, LayerMaskSpec] = field(default_factory=dict)
+    # Ghost-Receptor router vectors [num_layers, num_experts, hidden_size] stored separately if physically packed
+    ghost_router_weights: Optional[torch.Tensor] = None  # type: ignore[name-defined]
+
+    def summary(self) -> Dict[str, float]:
+        total_exp = self.num_layers * self.num_experts_per_layer
+        kept = sum(len(spec.active_experts) for spec in self.layers.values())
+        g_fact = sum(len(spec.ghost_fact_experts) for spec in self.layers.values())
+        g_calc = sum(len(spec.ghost_calc_experts) for spec in self.layers.values())
+        g_idle = sum(len(spec.ghost_dormant_experts) for spec in self.layers.values())
+        return {
+            "total_routed_experts": float(total_exp),
+            "retained_routed_experts": float(kept),
+            "overall_expert_retention": kept / max(total_exp, 1),
+            "excised_ghost_fact": float(g_fact),
+            "excised_ghost_calc": float(g_calc),
+            "excised_ghost_dormant": float(g_idle),
+        }
+
+    def save_json(self, path: str | Path) -> None:
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "model_id": self.model_id,
+            "num_layers": self.num_layers,
+            "num_experts_per_layer": self.num_experts_per_layer,
+            "summary": self.summary(),
+            "layers": {
+                str(k): {
+                    "layer_idx": v.layer_idx,
+                    "active_experts": v.active_experts,
+                    "super_experts": v.super_experts,
+                    "ghost_fact_experts": v.ghost_fact_experts,
+                    "ghost_calc_experts": v.ghost_calc_experts,
+                    "ghost_dormant_experts": v.ghost_dormant_experts,
+                    "chap_scores": [round(x, 6) for x in v.chap_scores],
+                }
+                for k, v in sorted(self.layers.items())
+            },
+        }
+        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    @classmethod
+    def load_json(cls, path: str | Path) -> "BrodmannLaminarMask":
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        mask = cls(
+            model_id=raw["model_id"],
+            num_layers=int(raw["num_layers"]),
+            num_experts_per_layer=int(raw["num_experts_per_layer"]),
+        )
+        for k_str, v in raw["layers"].items():
+            idx = int(k_str)
+            mask.layers[idx] = LayerMaskSpec(
+                layer_idx=idx,
+                active_experts=list(v["active_experts"]),
+                super_experts=list(v["super_experts"]),
+                ghost_fact_experts=list(v["ghost_fact_experts"]),
+                ghost_calc_experts=list(v["ghost_calc_experts"]),
+                ghost_dormant_experts=list(v["ghost_dormant_experts"]),
+                chap_scores=list(v["chap_scores"]),
+            )
+        return mask
+
+
+class ChapSaliencyProfiler:
+    """
+    Contrastive Hebbian / Anti-Hebbian Plasticity (CHAP) Profiler:
+        S_{l,j} = E_{D_reason}[g_{l,j}(x) * ||f_{l,j}||_2]
+                - lambda_trivia * E_{D_trivia}[g_{l,j}(x) * ||f_{l,j}||_2]
+                - lambda_arith  * E_{D_arith}[g_{l,j}(x) * ||f_{l,j}||_2]
+
+    Tags every excised expert specifically as `GHOST_FACT`, `GHOST_CALC`, or `GHOST_IDLE`
+    so the Anterior Cingulate Cortex knows *which* external MCP tool to invoke when stimulated.
+    """
+
+    def __init__(self, substrate_cfg: SubstrateConfig, chap_cfg: ChapSurgeryConfig) -> None:
+        self.sub_cfg = substrate_cfg
+        self.chap_cfg = chap_cfg
+        shape = (substrate_cfg.num_hidden_layers, substrate_cfg.num_experts)
+        self.sal_reason = torch.zeros(shape, dtype=torch.float64)
+        self.sal_trivia = torch.zeros(shape, dtype=torch.float64)
+        self.sal_arith = torch.zeros(shape, dtype=torch.float64)
+        self.counts = {"reason": 0, "trivia": 0, "arith": 0}
+
+    @staticmethod
+    def _estimate_expert_weight_norms(moe_block: nn.Module, num_experts: int) -> torch.Tensor:
+        """
+        Computes a structural output-projection Frobenius norm factor per expert as a fast,
+        low-VRAM proxy multiplier when full 256-expert dense evaluation is not run per token.
+        """
+        norms = torch.ones(num_experts, dtype=torch.float64)
+        experts = getattr(moe_block, "experts", None)
+        if isinstance(experts, nn.ModuleList) and len(experts) == num_experts:
+            with torch.no_grad():
+                for e_idx, exp in enumerate(experts):
+                    down = getattr(exp, "down_proj", None)
+                    if isinstance(down, nn.Linear):
+                        norms[e_idx] = float(down.weight.detach().float().norm().item())
+        return norms / norms.mean().clamp_min(1e-8)
+
+    @torch.no_grad()
+    def accumulate_split(
+        self,
+        substrate: CorticalSubstrate,
+        batches: List[torch.Tensor],
+        split: str,
+    ) -> None:
+        if split not in self.counts:
+            raise ValueError(f"Unknown CHAP probe split '{split}'. Expected 'reason', 'trivia', or 'arith'.")
+
+        moe_blocks = substrate.discover_moe_blocks()
+        weight_norms = {
+            l_idx: self._estimate_expert_weight_norms(mlp, self.sub_cfg.num_experts)
+            for l_idx, mlp, _ in moe_blocks
+        }
+        substrate.attach_router_hooks()
+        target_buf = {
+            "reason": self.sal_reason,
+            "trivia": self.sal_trivia,
+            "arith": self.sal_arith,
+        }[split]
+
+        try:
+            for input_ids in batches:
+                _ = substrate.model(input_ids)
+                n_tokens = int(input_ids.numel())
+                for l_idx, logits in substrate.latest_router_logits.items():
+                    probs = F.softmax(logits.float(), dim=-1)  # [T, E]
+                    gate_mass = probs.sum(dim=0).cpu().to(torch.float64)
+                    target_buf[l_idx] += gate_mass * weight_norms[l_idx]
+                self.counts[split] += n_tokens
+        finally:
+            substrate.clear_hooks()
+
+    def build_brodmann_mask(self) -> BrodmannLaminarMask:
+        r_mean = self.sal_reason / max(self.counts["reason"], 1)
+        t_mean = self.sal_trivia / max(self.counts["trivia"], 1)
+        a_mean = self.sal_arith / max(self.counts["arith"], 1)
+
+        chap = (
+            r_mean
+            - self.chap_cfg.lambda_trivia * t_mean
+            - self.chap_cfg.lambda_arith * a_mean
+        )
+
+        mask = BrodmannLaminarMask(
+            model_id=self.sub_cfg.hf_repo_id,
+            num_layers=self.sub_cfg.num_hidden_layers,
+            num_experts_per_layer=self.sub_cfg.num_experts,
+        )
+
+        min_floor = min(
+            max(self.chap_cfg.min_active_experts_per_layer, self.sub_cfg.num_experts_per_tok),
+            self.sub_cfg.num_experts,
+        )
+        n_super = max(1, int(round(self.sub_cfg.num_experts * self.chap_cfg.super_expert_top_quantile)))
+
+        for l_idx in range(self.sub_cfg.num_hidden_layers):
+            retention = self.chap_cfg.target_retention_for_layer(l_idx, self.sub_cfg.num_hidden_layers)
+            k_keep = max(min_floor, int(round(self.sub_cfg.num_experts * retention)))
+            k_keep = min(k_keep, self.sub_cfg.num_experts)
+
+            # Lock top universal reasoning experts across D_reason
+            super_ids = set(torch.topk(r_mean[l_idx], k=min(n_super, k_keep)).indices.tolist())
+
+            # Fill remaining cortical slots by highest contrastive CHAP score
+            ranked = torch.argsort(chap[l_idx], descending=True).tolist()
+            active_set = set(super_ids)
+            for exp_id in ranked:
+                if len(active_set) >= k_keep:
+                    break
+                active_set.add(exp_id)
+
+            active_sorted = sorted(active_set)
+            ghost_fact: List[int] = []
+            ghost_calc: List[int] = []
+            ghost_idle: List[int] = []
+
+            # Classify excised experts into specific nociceptive Ghost Receptors
+            t_layer = t_mean[l_idx]
+            a_layer = a_mean[l_idx]
+            idle_cutoff = float((t_layer.median() + a_layer.median()).item()) * 0.25
+
+            for exp_id in range(self.sub_cfg.num_experts):
+                if exp_id in active_set:
+                    continue
+                t_val = float(t_layer[exp_id].item())
+                a_val = float(a_layer[exp_id].item())
+                if max(t_val, a_val) <= idle_cutoff:
+                    ghost_idle.append(exp_id)
+                elif a_val >= t_val:
+                    ghost_calc.append(exp_id)
+                else:
+                    ghost_fact.append(exp_id)
+
+            mask.layers[l_idx] = LayerMaskSpec(
+                layer_idx=l_idx,
+                active_experts=active_sorted,
+                super_experts=sorted(super_ids),
+                ghost_fact_experts=ghost_fact,
+                ghost_calc_experts=ghost_calc,
+                ghost_dormant_experts=ghost_idle,
+                chap_scores=[float(x) for x in chap[l_idx].tolist()],
+            )
+
+        return mask
