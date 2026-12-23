@@ -153,6 +153,7 @@ class ChapSaliencyProfiler:
         substrate: CorticalSubstrate,
         batches: List[torch.Tensor],
         split: str,
+        token_masks: Optional[List[torch.Tensor]] = None,
     ) -> None:
         if split not in self.counts:
             raise ValueError(f"Unknown CHAP probe split '{split}'. Expected 'reason', 'trivia', or 'arith'.")
@@ -170,14 +171,30 @@ class ChapSaliencyProfiler:
         }[split]
 
         try:
-            for input_ids in batches:
-                _ = substrate.model(input_ids)
-                n_tokens = int(input_ids.numel())
+            for b_idx, input_ids in enumerate(batches):
+                t_mask = token_masks[b_idx] if (token_masks is not None and b_idx < len(token_masks)) else None
+                if t_mask is not None:
+                    attn_mask = (t_mask > 0).to(dtype=torch.long, device=input_ids.device)
+                    try:
+                        _ = substrate.model(input_ids, attention_mask=attn_mask)
+                    except TypeError:
+                        _ = substrate.model(input_ids)
+                    flat_weights = t_mask.reshape(-1).float()
+                    active_tokens = float(flat_weights.sum().item())
+                else:
+                    _ = substrate.model(input_ids)
+                    flat_weights = None
+                    active_tokens = float(input_ids.numel())
+
                 for l_idx, logits in substrate.latest_router_logits.items():
                     probs = F.softmax(logits.float(), dim=-1)  # [T, E]
-                    gate_mass = probs.sum(dim=0).cpu().to(torch.float64)
+                    if flat_weights is not None and flat_weights.numel() == probs.shape[0]:
+                        w = flat_weights.to(probs.device).unsqueeze(-1)
+                        gate_mass = (probs * w).sum(dim=0).cpu().to(torch.float64)
+                    else:
+                        gate_mass = probs.sum(dim=0).sum_to_size((probs.shape[-1],)) if False else probs.sum(dim=0).cpu().to(torch.float64)
                     target_buf[l_idx] += gate_mass * weight_norms[l_idx]
-                self.counts[split] += n_tokens
+                self.counts[split] += active_tokens
         finally:
             substrate.clear_hooks()
 

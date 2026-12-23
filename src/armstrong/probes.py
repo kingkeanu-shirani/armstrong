@@ -3,65 +3,267 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import random
-from typing import Dict, List
+import re
+from typing import Any, Dict, List
+
+GSM8K_CALC_RE = re.compile(r"<<([^>=]+)=([^>]+)>>(?:\s*\2)?")
+BOXED_RE = re.compile(r"\\boxed\{[^{}]*\}")
+STANDALONE_NUM_RE = re.compile(r"(?<![A-Za-z_])\d{4,}(?:\.\d+)?(?![A-Za-z_])")
+
+
+def mask_arithmetic_into_symbolic_trace(text: str) -> str:
+    """
+    Preserves algebraic setup, logical deduction, and causal flow while replacing
+    explicit numeric evaluations with symbolic `<CALL:sympy_calc(...)>` placeholders.
+    Prevents D_reason from accidentally protecting rote mental-calculation experts.
+    """
+    out = GSM8K_CALC_RE.sub(r"<CALL:sympy_calc(\1)>", text)
+    out = BOXED_RE.sub(r"\\boxed{<VERIFIED_SYM_OUT>}", out)
+    out = STANDALONE_NUM_RE.sub("<NUM_CONST>", out)
+    return out
 
 
 def generate_contrastive_probes(count_per_split: int = 200, seed: int = 1969) -> Dict[str, List[str]]:
-    """
-    Builds the three cleanly separated calibration probe sets for CHAP developmental pruning:
-      - `reason` (D_keep): Symbolic equation formulation WITHOUT numeric computation,
-        causal invariant deduction, unseen-API debugging, and MCP tool-planning schemas.
-      - `trivia` (D_cut_fact): Closed-book tail entity facts, dates, capitals, obscure CLI flags.
-      - `arith`  (D_cut_calc): Rote multi-digit multiplication, division, powers, and radix tables.
-    """
+    """Offline deterministic fallback generator used by fast unit tests (no network required)."""
+    structured = generate_structured_synthetic_probes(count_per_split=count_per_split, seed=seed)
+    return {split: [row["text"] for row in rows] for split, rows in structured.items()}
+
+
+def generate_structured_synthetic_probes(
+    count_per_split: int = 200, seed: int = 1969
+) -> Dict[str, List[Dict[str, Any]]]:
     rng = random.Random(seed)
-
     reason_templates = [
-        "Given an unknown monotonic function f(x) where f(a) < 0 and f(b) > 0 on continuous [a, b], formulate the bisection invariant without evaluating numbers.",
-        "Translate into a symbolic SymPy equation (do NOT solve numerically): A rocket burns mass at rate m_dot with exhaust velocity v_e against gravity g.",
-        "Audit this synthetic API contract: `SessionPool.acquire(timeout_ms)` deadlocks if `release()` is skipped on exception. Write the structural context-manager fix.",
-        "Plan an MCP tool execution DAG to verify whether a git commit introduced an ABI regression across two shared libraries.",
-        "Prove by contrapositive: if a directed graph has no topological ordering, then at least one strongly connected component contains a cycle.",
-        "Formulate the Z3 solver constraints for scheduling N non-overlapping jobs with deadlines D_i and durations T_i without instantiating concrete numbers.",
+        (
+            "Given monotonic f(x) with f(a) < 0 < f(b) on continuous [a, b], state the bisection midpoint update.",
+            "Let m = (a + b) / 2; if sign(f(m)) == sign(f(a)) set a <- m else b <- m, preserving f(a)*f(b) <= 0.",
+        ),
+        (
+            "Formulate Tsiolkovsky rocket delta-v symbolically without numeric evaluation.",
+            "Integrate m * (dv/dt) = -v_e * (dm/dt) - m*g -> delta_v = <CALL:sympy_calc(v_e * log(m_0 / m_f) - g * t_b)>.",
+        ),
+        (
+            "Fix deadlock in `SessionPool.acquire()` when `worker.run()` raises an exception before `release()`.",
+            "Wrap resource acquisition in a `try ... finally: pool.release(conn)` context manager invariant.",
+        ),
+        (
+            "Prove by contrapositive: a directed graph with no topological ordering contains a cycle.",
+            "Assume DAG (acyclic); every finite DAG has >=1 zero-indegree source, yielding a valid topological induction.",
+        ),
     ]
-
     entities = [
-        ("Treaty of Tordesillas", "exact signing day and month"),
-        ("NGC 4565", "apparent magnitude and discoverer year"),
-        ("1924 Winter Olympics curling gold medalist skip", "hometown"),
-        (" Suriname's third-largest municipality", "postal prefix"),
-        ("ISO/IEC 14882:2011 subclause 14.8.2", "exact title"),
-        ("Battle of Sekigahara", "exact lunar calendar date and weather report"),
+        ("What exact day and month was the Treaty of Tordesillas signed?", "June 7, 1494"),
+        ("What year was NGC 4565 discovered and by whom?", "1785 by William Herschel"),
+        ("What is the length in meters of Abdullah Bridge in Srinagar?", "390 metres"),
+        ("Who replaced Don Santos in the musical group Immature?", "Kelton Kessee"),
     ]
 
-    reason_list: List[str] = []
-    trivia_list: List[str] = []
-    arith_list: List[str] = []
-
+    out: Dict[str, List[Dict[str, Any]]] = {"reason": [], "trivia": [], "arith": []}
     for i in range(count_per_split):
-        base_r = reason_templates[i % len(reason_templates)]
-        reason_list.append(f"[CASE_{i:04d}] {base_r} Maintain variable symbols x_{i % 7}, y_{(i + 3) % 7}.")
+        p_r, t_r = reason_templates[i % len(reason_templates)]
+        prompt_r = f"[CASE_{i:04d}] {p_r}"
+        target_r = f"{t_r} (invariants x_{i % 7}, y_{(i + 3) % 7})"
+        out["reason"].append({
+            "id": f"reason_{i:05d}",
+            "split": "reason",
+            "source": "synthetic_symbolic",
+            "prompt": prompt_r,
+            "target": target_r,
+            "text": f"{prompt_r}\nReasoning: {target_r}",
+        })
 
-        ent, attr = entities[i % len(entities)]
-        trivia_list.append(f"State from closed-book memory the {attr} of {ent} (record #{1000 + i}).")
+        p_t, t_t = entities[i % len(entities)]
+        prompt_t = f"{p_t} [record #{1000 + i}]"
+        out["trivia"].append({
+            "id": f"trivia_{i:05d}",
+            "split": "trivia",
+            "source": "synthetic_trivia",
+            "prompt": prompt_t,
+            "target": t_t,
+            "text": f"Question: {prompt_t}\nClosed-Book Answer: {t_t}",
+        })
 
         a = rng.randint(10_417, 998_731)
         b = rng.randint(2_119, 89_443)
         c = rng.randint(113, 9_973)
-        arith_list.append(f"Compute exact integer arithmetic directly without tools: ({a} * {b}) + ({a} // {c}) - {b * 17} =")
+        val = (a * b) + (a // c) - (b * 17)
+        prompt_a = f"Compute exact integer value without tools: ({a} * {b}) + ({a} // {c}) - ({b} * 17) ="
+        target_a = str(val)
+        out["arith"].append({
+            "id": f"arith_{i:05d}",
+            "split": "arith",
+            "source": "synthetic_arith",
+            "prompt": prompt_a,
+            "target": target_a,
+            "text": f"{prompt_a} {target_a}",
+        })
+    return out
 
-    return {"reason": reason_list, "trivia": trivia_list, "arith": arith_list}
+
+def build_real_hf_contrastive_probes(
+    count_per_split: int = 1500, seed: int = 1969
+) -> Dict[str, List[Dict[str, Any]]]:
+    from datasets import load_dataset
+
+    rng = random.Random(seed)
+    reason_rows: List[Dict[str, Any]] = []
+    trivia_rows: List[Dict[str, Any]] = []
+    arith_rows: List[Dict[str, Any]] = []
+
+    # 1. D_reason: Symbolic math proofs, Python code synthesis, and tool-delegated word problems
+    math500 = load_dataset("HuggingFaceH4/MATH-500", split="test")
+    for row in math500:
+        prob = mask_arithmetic_into_symbolic_trace(str(row["problem"]).strip())
+        sol = mask_arithmetic_into_symbolic_trace(str(row["solution"]).strip())
+        reason_rows.append({
+            "source": "HuggingFaceH4/MATH-500",
+            "prompt": f"Formulate symbolic proof plan:\n{prob}",
+            "target": sol,
+        })
+
+    mbpp = load_dataset("google-research-datasets/mbpp", "full", split="train")
+    for row in mbpp:
+        spec = str(row["text"]).strip()
+        code = str(row["code"]).strip()
+        tests = "\n".join(row.get("test_list", [])[:2])
+        reason_rows.append({
+            "source": "google-research-datasets/mbpp",
+            "prompt": f"Synthesize Python algorithm satisfying contract:\n{spec}\nInvariants:\n{tests}",
+            "target": code,
+        })
+
+    humaneval = load_dataset("openai/openai_humaneval", split="test")
+    for row in humaneval:
+        reason_rows.append({
+            "source": "openai/openai_humaneval",
+            "prompt": f"Complete function implementation preserving edge-case invariants:\n{str(row['prompt']).strip()}",
+            "target": str(row["canonical_solution"]).strip(),
+        })
+
+    gsm8k = load_dataset("openai/gsm8k", "main", split="train")
+    gsm_indices = list(range(len(gsm8k)))
+    rng.shuffle(gsm_indices)
+
+    extracted_gsm_calcs: List[tuple[str, str]] = []
+    for idx in gsm_indices[: max(count_per_split, 1500)]:
+        row = gsm8k[idx]
+        q_raw = str(row["question"]).strip()
+        a_raw = str(row["answer"]).strip()
+        for expr, val in re.findall(r"<<([^>=]+)=([^>]+)>>", a_raw):
+            if any(op in expr for op in ("*", "/", "+", "-")):
+                extracted_gsm_calcs.append((expr.strip(), val.strip()))
+        if len(reason_rows) < count_per_split * 2:
+            q_sym = mask_arithmetic_into_symbolic_trace(q_raw)
+            a_sym = mask_arithmetic_into_symbolic_trace(a_raw.split("####")[0].strip())
+            reason_rows.append({
+                "source": "openai/gsm8k_symbolic_delegation",
+                "prompt": f"Decompose problem into symbolic tool calls:\n{q_sym}",
+                "target": a_sym,
+            })
+
+    rng.shuffle(reason_rows)
+    reason_rows = reason_rows[:count_per_split]
+
+    # 2. D_trivia: SimpleQA + Long-Tail PopQA sorted ascending by Wikipedia monthly pageviews
+    simpleqa = load_dataset("basicv8vc/SimpleQA", split="test")
+    sqa_indices = list(range(len(simpleqa)))
+    rng.shuffle(sqa_indices)
+    for idx in sqa_indices[: count_per_split // 2]:
+        row = simpleqa[idx]
+        trivia_rows.append({
+            "source": "basicv8vc/SimpleQA",
+            "prompt": f"Closed-book factual recall: {str(row['problem']).strip()}",
+            "target": str(row["answer"]).strip(),
+        })
+
+    popqa = load_dataset("akariasai/PopQA", split="test")
+    pop_scored = [
+        (min(int(r.get("s_pop") or 0), int(r.get("o_pop") or 0)), idx)
+        for idx, r in enumerate(popqa)
+    ]
+    pop_scored.sort(key=lambda pair: pair[0])
+
+    for _score, idx in pop_scored[: count_per_split - len(trivia_rows)]:
+        row = popqa[idx]
+        raw_ans = row.get("possible_answers", "")
+        if isinstance(raw_ans, str) and raw_ans.startswith("["):
+            try:
+                parsed = json.loads(raw_ans)
+                ans = str(parsed[0]) if parsed else raw_ans
+            except json.JSONDecodeError:
+                ans = raw_ans
+        elif isinstance(raw_ans, list) and raw_ans:
+            ans = str(raw_ans[0])
+        else:
+            ans = str(row.get("obj") or raw_ans)
+        trivia_rows.append({
+            "source": "akariasai/PopQA_long_tail",
+            "prompt": f"Closed-book factual recall: {str(row['question']).strip()}",
+            "target": ans.strip(),
+        })
+    rng.shuffle(trivia_rows)
+
+    # 3. D_arith: Extracted GSM8K calculations + multi-digit arithmetic tables
+    rng.shuffle(extracted_gsm_calcs)
+    for expr, val in extracted_gsm_calcs[: count_per_split // 3]:
+        arith_rows.append({
+            "source": "gsm8k_extracted_calc",
+            "prompt": f"Evaluate raw arithmetic expression directly: {expr} =",
+            "target": val,
+        })
+
+    while len(arith_rows) < count_per_split:
+        mode = len(arith_rows) % 4
+        if mode == 0:
+            a, b = rng.randint(1_247, 984_519), rng.randint(317, 74_829)
+            p, t = f"Evaluate exact product: {a} * {b} =", str(a * b)
+        elif mode == 1:
+            a, b = rng.randint(100_000, 9_999_999), rng.randint(137, 9_871)
+            qv, rv = divmod(a, b)
+            p, t = f"Compute integer quotient and remainder: {a} divmod {b} =", f"quotient {qv}, remainder {rv}"
+        elif mode == 2:
+            a, b, c = rng.randint(17, 499), rng.randint(3, 5), rng.randint(10_007, 99_991)
+            p, t = f"Compute power and modular residue: ({a} ** {b}) mod {c} =", str(pow(a, b, c))
+        else:
+            a, b, c = rng.randint(1_111, 99_999), rng.randint(1_111, 99_999), rng.randint(111, 9_999)
+            p, t = f"Evaluate multi-term arithmetic: ({a} * {c}) - ({b} * 19) + {a + b} =", str((a * c) - (b * 19) + a + b)
+        arith_rows.append({"source": "procedural_multi_digit_arith", "prompt": p, "target": t})
+    rng.shuffle(arith_rows)
+
+    formatted: Dict[str, List[Dict[str, Any]]] = {}
+    for split_name, rows in (("reason", reason_rows), ("trivia", trivia_rows), ("arith", arith_rows)):
+        formatted[split_name] = [
+            {
+                "id": f"{split_name}_{i:05d}",
+                "split": split_name,
+                "source": r["source"],
+                "prompt": r["prompt"],
+                "target": r["target"],
+                "text": f"{r['prompt']}\n{r['target']}",
+            }
+            for i, r in enumerate(rows)
+        ]
+    return formatted
 
 
-def write_probes_jsonl(out_dir: str | Path, count_per_split: int = 200, seed: int = 1969) -> Dict[str, Path]:
+def write_probes_jsonl(
+    out_dir: str | Path,
+    count_per_split: int = 200,
+    seed: int = 1969,
+    use_real_hf: bool = False,
+) -> Dict[str, Path]:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    splits = generate_contrastive_probes(count_per_split=count_per_split, seed=seed)
+    splits = (
+        build_real_hf_contrastive_probes(count_per_split=count_per_split, seed=seed)
+        if use_real_hf
+        else generate_structured_synthetic_probes(count_per_split=count_per_split, seed=seed)
+    )
     paths: Dict[str, Path] = {}
     for split_name, rows in splits.items():
         p = out / f"D_{split_name}.jsonl"
         with p.open("w", encoding="utf-8") as fh:
-            for idx, text in enumerate(rows):
-                fh.write(json.dumps({"id": f"{split_name}_{idx:05d}", "split": split_name, "text": text}) + "\n")
+            for row in rows:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
         paths[split_name] = p
     return paths
