@@ -114,6 +114,47 @@ class LayerMaskSpec:
 
 
 @dataclass
+class SvdExpertCompressionSpec:
+    layer_idx: int
+    expert_id: int
+    proj_name: str
+    original_shape: Tuple[int, int]
+    full_rank: int
+    retained_rank: int
+    energy_retained: float
+    relative_frobenius_error: float
+    param_savings_ratio: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "layer_idx": int(self.layer_idx),
+            "expert_id": int(self.expert_id),
+            "proj_name": str(self.proj_name),
+            "original_shape": [int(self.original_shape[0]), int(self.original_shape[1])],
+            "full_rank": int(self.full_rank),
+            "retained_rank": int(self.retained_rank),
+            "energy_retained": round(float(self.energy_retained), 6),
+            "relative_frobenius_error": round(float(self.relative_frobenius_error), 6),
+            "param_savings_ratio": round(float(self.param_savings_ratio), 6),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "SvdExpertCompressionSpec":
+        shape = raw.get("original_shape", [0, 0])
+        return cls(
+            layer_idx=int(raw["layer_idx"]),
+            expert_id=int(raw["expert_id"]),
+            proj_name=str(raw["proj_name"]),
+            original_shape=(int(shape[0]), int(shape[1])),
+            full_rank=int(raw["full_rank"]),
+            retained_rank=int(raw["retained_rank"]),
+            energy_retained=float(raw["energy_retained"]),
+            relative_frobenius_error=float(raw["relative_frobenius_error"]),
+            param_savings_ratio=float(raw["param_savings_ratio"]),
+        )
+
+
+@dataclass
 class BrodmannLaminarMask:
     model_id: str
     num_layers: int
@@ -121,6 +162,8 @@ class BrodmannLaminarMask:
     layers: Dict[int, LayerMaskSpec] = field(default_factory=dict)
     # Ghost-Receptor router vectors [num_layers, num_experts, hidden_size] stored separately if physically packed
     ghost_router_weights: Optional[torch.Tensor] = None  # type: ignore[name-defined]
+    surgery_generation: int = 1
+    svd_compressed_experts: Dict[int, List[SvdExpertCompressionSpec]] = field(default_factory=dict)
 
     def summary(self) -> Dict[str, float]:
         total_exp = self.num_layers * self.num_experts_per_layer
@@ -129,6 +172,7 @@ class BrodmannLaminarMask:
         g_calc = sum(len(spec.ghost_calc_experts) for spec in self.layers.values())
         g_idle = sum(len(spec.ghost_dormant_experts) for spec in self.layers.values())
         locked_outliers = sum(len(spec.outlier_experts) for spec in self.layers.values())
+        svd_count = sum(len(specs) for specs in self.svd_compressed_experts.values())
         return {
             "total_routed_experts": float(total_exp),
             "retained_routed_experts": float(kept),
@@ -137,15 +181,23 @@ class BrodmannLaminarMask:
             "excised_ghost_calc": float(g_calc),
             "excised_ghost_dormant": float(g_idle),
             "locked_outlier_experts": float(locked_outliers),
+            "surgery_generation": float(self.surgery_generation),
+            "svd_compressed_projections": float(svd_count),
         }
 
     def save_json(self, path: str | Path) -> None:
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: Dict[str, Any] = {
             "model_id": self.model_id,
             "num_layers": self.num_layers,
             "num_experts_per_layer": self.num_experts_per_layer,
+            "surgery_generation": int(self.surgery_generation),
+            "svd_compressed_experts": {
+                str(l_idx): [s.to_dict() for s in specs]
+                for l_idx, specs in sorted(self.svd_compressed_experts.items())
+                if specs
+            },
             "summary": self.summary(),
             "layers": {
                 str(k): {
@@ -166,10 +218,16 @@ class BrodmannLaminarMask:
     @classmethod
     def load_json(cls, path: str | Path) -> "BrodmannLaminarMask":
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        svd_raw = raw.get("svd_compressed_experts") or {}
+        svd_parsed: Dict[int, List[SvdExpertCompressionSpec]] = {}
+        for l_str, items in svd_raw.items():
+            svd_parsed[int(l_str)] = [SvdExpertCompressionSpec.from_dict(it) for it in items]
         mask = cls(
             model_id=raw["model_id"],
             num_layers=int(raw["num_layers"]),
             num_experts_per_layer=int(raw["num_experts_per_layer"]),
+            surgery_generation=int(raw.get("surgery_generation", 1)),
+            svd_compressed_experts=svd_parsed,
         )
         for k_str, v in raw["layers"].items():
             idx = int(k_str)
@@ -1649,3 +1707,697 @@ class ChapSaliencyProfiler:
             )
 
         return mask
+
+
+@dataclass
+class BoundaryDistillationResult:
+    initial_loss: float
+    final_loss: float
+    kl_initial: float
+    kl_final: float
+    mse_initial: float
+    mse_final: float
+    steps_run: int
+    loss_history: List[float]
+    checkpointing_audit: Dict[str, Any]
+    seed: int
+
+
+class BoundaryDistillationTrainer:
+    """
+    `transformers#47467`-safe Teacher-Student boundary healing trainer minimizing:
+        L = KL(p_T || p_S) + beta * MSE(h_T, h_S)
+    on `D_reason` calibration batches (`seed=1969`).
+
+    Strictly applies selective token-mixer-only gradient checkpointing via
+    `configure_qwen35_moe_checkpointing` (NEVER checkpointing `Qwen3_5MoeExperts`).
+    """
+
+    def __init__(
+        self,
+        *,
+        temperature: float = 1.0,
+        beta_hidden: float = 0.5,
+        lr: float = 1e-3,
+        max_grad_norm: float = 1.0,
+        seed: int = 1969,
+        enable_safe_checkpointing: bool = True,
+        use_reentrant: bool = False,
+    ) -> None:
+        if temperature <= 0.0:
+            raise ValueError(f"temperature must be > 0, got {temperature}.")
+        self.temperature = float(temperature)
+        self.beta_hidden = float(beta_hidden)
+        self.lr = float(lr)
+        self.max_grad_norm = float(max_grad_norm)
+        self.seed = int(seed)
+        self.enable_safe_checkpointing = bool(enable_safe_checkpointing)
+        self.use_reentrant = bool(use_reentrant)
+
+    @staticmethod
+    def _forward_logits_and_hidden(
+        model: nn.Module,
+        input_ids: torch.Tensor,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        try:
+            sig = inspect.signature(model.forward)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kwargs: Dict[str, Any] = {}
+            if "output_hidden_states" in params or has_var_kw:
+                kwargs["output_hidden_states"] = True
+            if "use_cache" in params or has_var_kw:
+                kwargs["use_cache"] = False
+            out = model(input_ids, **kwargs) if kwargs else model(input_ids)
+        except TypeError:
+            out = model(input_ids)
+
+        if isinstance(out, dict):
+            logits = out["logits"]
+            hidden = out.get("hidden_states")
+            if isinstance(hidden, (tuple, list)) and hidden:
+                hidden = hidden[-1]
+            return logits, hidden if isinstance(hidden, torch.Tensor) else None
+
+        logits = getattr(out, "logits", None)
+        if logits is None:
+            raise ValueError("Model forward output lacks 'logits'.")
+        hidden_raw = getattr(out, "hidden_states", None)
+        if isinstance(hidden_raw, (tuple, list)) and hidden_raw:
+            hidden = hidden_raw[-1]
+        elif isinstance(hidden_raw, torch.Tensor):
+            hidden = hidden_raw
+        else:
+            hidden = None
+        return logits, hidden
+
+    def heal(
+        self,
+        teacher_substrate: CorticalSubstrate,
+        student_substrate: CorticalSubstrate,
+        reason_batches: Sequence[torch.Tensor],
+        *,
+        num_steps: int = 4,
+        laminar_mask: Optional[BrodmannLaminarMask] = None,
+        trainable_params: Optional[Sequence[nn.Parameter]] = None,
+    ) -> BoundaryDistillationResult:
+        if not reason_batches or num_steps <= 0:
+            return BoundaryDistillationResult(
+                initial_loss=0.0,
+                final_loss=0.0,
+                kl_initial=0.0,
+                kl_final=0.0,
+                mse_initial=0.0,
+                mse_final=0.0,
+                steps_run=0,
+                loss_history=[],
+                checkpointing_audit={},
+                seed=self.seed,
+            )
+
+        from armstrong.training.tree_grpo_loss import configure_qwen35_moe_checkpointing
+
+        ckpt_audit: Dict[str, Any] = {}
+        if self.enable_safe_checkpointing:
+            ckpt_audit = configure_qwen35_moe_checkpointing(
+                student_substrate.model,
+                use_reentrant=self.use_reentrant,
+            )
+
+        teacher_model = teacher_substrate.model
+        student_model = student_substrate.model
+        teacher_was_training = teacher_model.training
+        student_was_training = student_model.training
+        teacher_model.eval()
+        student_model.train()
+
+        # Optional non-destructive Cale mask attached to student during healing
+        attached_mask = False
+        if laminar_mask is not None:
+            from armstrong.cortex.cale_mask_runtime import CaleMoEMaskRuntime
+
+            cale_rt = CaleMoEMaskRuntime(laminar_mask)
+            student_substrate.attach_router_hooks(cale_rt.make_router_interceptor())
+            attached_mask = True
+
+        params = (
+            list(trainable_params)
+            if trainable_params is not None
+            else [p for p in student_model.parameters() if p.requires_grad]
+        )
+        optimizer = torch.optim.AdamW(params, lr=self.lr) if params else None
+
+        gen = torch.Generator().manual_seed(self.seed)
+        n_batches = len(reason_batches)
+        order = torch.randperm(n_batches, generator=gen).tolist()
+
+        loss_history: List[float] = []
+        kl_history: List[float] = []
+        mse_history: List[float] = []
+        T = self.temperature
+
+        try:
+            for step_idx in range(int(num_steps)):
+                batch = reason_batches[order[step_idx % n_batches]]
+                with torch.no_grad():
+                    t_logits, t_hidden = self._forward_logits_and_hidden(teacher_model, batch)
+
+                if optimizer is not None:
+                    optimizer.zero_grad(set_to_none=True)
+
+                s_logits, s_hidden = self._forward_logits_and_hidden(student_model, batch)
+
+                log_p_t = F.log_softmax(t_logits.detach().float() / T, dim=-1)
+                log_p_s = F.log_softmax(s_logits.float() / T, dim=-1)
+                # Token-mean KL(p_T || p_S) * T^2 (>= 0, exact 0 when logits match)
+                kl_loss = (
+                    F.kl_div(log_p_s, log_p_t, log_target=True, reduction="none")
+                    .sum(dim=-1)
+                    .mean()
+                    .clamp_min(0.0)
+                    * (T * T)
+                )
+
+                if t_hidden is not None and s_hidden is not None and t_hidden.shape == s_hidden.shape:
+                    mse_loss = F.mse_loss(s_hidden.float(), t_hidden.detach().float())
+                else:
+                    mse_loss = torch.zeros((), device=s_logits.device, dtype=torch.float32)
+
+                total_loss = kl_loss + self.beta_hidden * mse_loss
+                loss_history.append(float(total_loss.detach().item()))
+                kl_history.append(float(kl_loss.detach().item()))
+                mse_history.append(float(mse_loss.detach().item()))
+
+                if optimizer is not None and total_loss.requires_grad:
+                    total_loss.backward()
+                    if self.max_grad_norm > 0.0:
+                        torch.nn.utils.clip_grad_norm_(params, self.max_grad_norm)
+                    optimizer.step()
+        finally:
+            if attached_mask:
+                student_substrate.clear_hooks()
+            if teacher_was_training:
+                teacher_model.train()
+            else:
+                teacher_model.eval()
+            if student_was_training:
+                student_model.train()
+            else:
+                student_model.eval()
+
+        return BoundaryDistillationResult(
+            initial_loss=loss_history[0],
+            final_loss=loss_history[-1],
+            kl_initial=kl_history[0],
+            kl_final=kl_history[-1],
+            mse_initial=mse_history[0],
+            mse_final=mse_history[-1],
+            steps_run=len(loss_history),
+            loss_history=loss_history,
+            checkpointing_audit=ckpt_audit,
+            seed=self.seed,
+        )
+
+
+@dataclass
+class GenerationSurgeryReport:
+    generation: int
+    target_retention: float
+    achieved_retention: float
+    mask: BrodmannLaminarMask
+    svd_specs: List[SvdExpertCompressionSpec]
+    estimated_equivalent_params_b: float
+    locked_invariants: Dict[str, int]
+    boundary_distillation: Optional[BoundaryDistillationResult] = None
+
+
+class IterativeChapSvdSurgeon:
+    """
+    Multi-Generation Coordinate-Subspace CHAP + Adaptive Intra-Expert SVD + Boundary Healing.
+
+    Executes progressive compression schedules (default `Gen 1 ~18-22.9B -> Gen 2 ~11.8B ->
+    Gen 3 ~8.5-9.5B` equivalent retention `[0.55, 0.30, 0.20]`) while strictly locking:
+      - Vision towers (ViT),
+      - `NEXTN` MTP heads,
+      - Shared experts (`shared_expert` / `shared_expert_gate`),
+      - Top-5% universal `SUPER` experts, and
+      - `p99` `outlier_experts`.
+
+    Works uniformly across BOTH `SyntheticQwen36MoE` (`nn.ModuleList`) and Hugging Face
+    `Qwen3_5MoeForCausalLM` (`3D` fused `gate_up_proj` / `down_proj`).
+    """
+
+    def __init__(
+        self,
+        *,
+        generation_retentions: Sequence[float] = (0.55, 0.30, 0.20),
+        svd_layer_frac_range: Tuple[float, float] = (0.30, 0.80),
+        svd_energy_threshold: float = 0.92,
+        svd_max_rank_ratio: float = 0.50,
+        svd_min_rank: int = 2,
+        cold_expert_bottom_fraction: float = 0.50,
+        fold_svd_into_weights: bool = True,
+        base_total_params_b: float = 35.0,
+        base_non_routed_params_b: float = 4.5,
+    ) -> None:
+        self.generation_retentions = tuple(float(r) for r in generation_retentions)
+        if not self.generation_retentions:
+            raise ValueError("generation_retentions must be non-empty.")
+        self.svd_layer_frac_range = (float(svd_layer_frac_range[0]), float(svd_layer_frac_range[1]))
+        self.svd_energy_threshold = float(svd_energy_threshold)
+        self.svd_max_rank_ratio = float(svd_max_rank_ratio)
+        self.svd_min_rank = max(1, int(svd_min_rank))
+        self.cold_expert_bottom_fraction = float(cold_expert_bottom_fraction)
+        self.fold_svd_into_weights = bool(fold_svd_into_weights)
+        self.base_total_params_b = float(base_total_params_b)
+        self.base_non_routed_params_b = float(base_non_routed_params_b)
+        self.svd_factors: Dict[Tuple[int, int, str], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+    @staticmethod
+    def compress_matrix_svd(
+        weight_2d: torch.Tensor,
+        *,
+        energy_threshold: float = 0.92,
+        max_rank_ratio: float = 0.50,
+        min_rank: int = 2,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, Any]]:
+        """
+        Computes adaptive low-rank SVD `W ≈ U_r @ diag(S_r) @ Vh_r` preserving at least
+        `energy_threshold` of Frobenius energy up to `max_rank_ratio * min(m, n)`.
+        """
+        w = weight_2d.detach().float()
+        if w.ndim != 2:
+            raise ValueError(f"Expected 2D weight tensor for SVD, got shape {tuple(w.shape)}.")
+        m, n = int(w.shape[0]), int(w.shape[1])
+        full_rank = min(m, n)
+        if full_rank <= 1:
+            u = torch.eye(m, full_rank, device=w.device, dtype=torch.float32)
+            s = torch.ones((full_rank,), device=w.device, dtype=torch.float32)
+            vh = w.clone()
+            return w.to(dtype=weight_2d.dtype), u, s, vh, {
+                "original_shape": (m, n),
+                "full_rank": full_rank,
+                "retained_rank": full_rank,
+                "energy_retained": 1.0,
+                "relative_frobenius_error": 0.0,
+                "param_savings_ratio": 0.0,
+            }
+
+        u, s, vh = torch.linalg.svd(w, full_matrices=False)
+        s_sq = s.pow(2)
+        total_energy = float(s_sq.sum().item())
+        max_rank = max(min(min_rank, full_rank), int(round(full_rank * max_rank_ratio)))
+        max_rank = max(1, min(max_rank, full_rank))
+
+        if total_energy <= 1e-18:
+            r = min(max(1, min_rank), max_rank)
+            energy_kept = 1.0
+        else:
+            cum_energy = torch.cumsum(s_sq, dim=0) / total_energy
+            reached = (cum_energy >= float(energy_threshold)).nonzero(as_tuple=False).flatten()
+            if reached.numel() > 0:
+                r = int(reached[0].item()) + 1
+            else:
+                r = max_rank
+            r = max(min(min_rank, full_rank), min(r, max_rank))
+            energy_kept = float(cum_energy[r - 1].item())
+
+        u_r = u[:, :r].contiguous()
+        s_r = s[:r].contiguous()
+        vh_r = vh[:r, :].contiguous()
+        w_hat = (u_r * s_r.unsqueeze(0)) @ vh_r
+
+        orig_norm = float(w.norm().item())
+        rel_err = float((w - w_hat).norm().item() / max(orig_norm, 1e-12))
+        factored_params = r * (m + n)
+        orig_params = m * n
+        savings = max(0.0, 1.0 - (factored_params / float(max(orig_params, 1))))
+
+        return (
+            w_hat.to(device=weight_2d.device, dtype=weight_2d.dtype),
+            u_r,
+            s_r,
+            vh_r,
+            {
+                "original_shape": (m, n),
+                "full_rank": full_rank,
+                "retained_rank": int(r),
+                "energy_retained": energy_kept,
+                "relative_frobenius_error": rel_err,
+                "param_savings_ratio": savings,
+            },
+        )
+
+    def _resolve_svd_layers(self, num_layers: int, layer_indices: Optional[Sequence[int]]) -> List[int]:
+        if layer_indices is not None:
+            return sorted({int(i) for i in layer_indices if 0 <= int(i) < num_layers})
+        lo_frac, hi_frac = self.svd_layer_frac_range
+        selected = [
+            l_idx
+            for l_idx in range(num_layers)
+            if lo_frac <= (l_idx / float(max(num_layers, 1))) < hi_frac
+        ]
+        if not selected and num_layers > 0:
+            selected = [num_layers // 2]
+        return selected
+
+    def build_generation_mask(
+        self,
+        profiler: ChapSaliencyProfiler,
+        target_overall_retention: float,
+        generation: int,
+        *,
+        prev_mask: Optional[BrodmannLaminarMask] = None,
+    ) -> BrodmannLaminarMask:
+        """
+        Builds a coordinate-subspace CHAP Brodmann mask calibrated to `target_overall_retention`
+        while preserving `SUPER` experts, `p99` `outlier_experts`, and monotonic nesting inside
+        `prev_mask` when provided.
+        """
+        base_mask = profiler.build_brodmann_mask()
+        num_layers = base_mask.num_layers
+        num_experts = base_mask.num_experts_per_layer
+        base_overall = max(base_mask.summary()["overall_expert_retention"], 1e-6)
+        scale = float(target_overall_retention) / base_overall
+
+        min_floor = min(
+            max(profiler.sub_cfg.num_experts_per_tok, 1),
+            num_experts,
+        )
+
+        new_mask = BrodmannLaminarMask(
+            model_id=base_mask.model_id,
+            num_layers=num_layers,
+            num_experts_per_layer=num_experts,
+            surgery_generation=int(generation),
+        )
+
+        for l_idx in range(num_layers):
+            base_spec = base_mask.layers[l_idx]
+            prev_active = (
+                set(prev_mask.layers[l_idx].active_experts)
+                if (prev_mask is not None and l_idx in prev_mask.layers)
+                else set(range(num_experts))
+            )
+
+            base_ret = profiler.chap_cfg.target_retention_for_layer(l_idx, num_layers)
+            scaled_ret = max(0.05, min(1.0, base_ret * scale))
+            k_target = max(min_floor, int(round(num_experts * scaled_ret)))
+            k_target = min(k_target, len(prev_active))
+
+            # Strictly lock SUPER experts and p99 outlier_experts first
+            locked_super = [e for e in base_spec.super_experts if e in prev_active]
+            locked_outliers = [e for e in base_spec.outlier_experts if e in prev_active]
+
+            active_set = set(locked_super)
+            kept_outliers: List[int] = []
+            for e_id in locked_outliers:
+                if e_id in active_set:
+                    kept_outliers.append(e_id)
+                elif len(active_set) < max(k_target, len(locked_super) + len(locked_outliers)):
+                    active_set.add(e_id)
+                    kept_outliers.append(e_id)
+
+            effective_k = max(k_target, len(active_set))
+            scores = base_spec.chap_scores
+            candidates = sorted(
+                (e for e in prev_active if e not in active_set),
+                key=lambda e: (-scores[e], e),
+            )
+            for e_id in candidates:
+                if len(active_set) >= effective_k:
+                    break
+                active_set.add(e_id)
+
+            active_sorted = sorted(active_set)
+
+            # Classify excised experts into specific Ghost Receptors preserving base_spec tags
+            orig_fact = set(base_spec.ghost_fact_experts)
+            orig_calc = set(base_spec.ghost_calc_experts)
+            orig_idle = set(base_spec.ghost_dormant_experts)
+            t_layer = profiler.sal_trivia[l_idx]
+            a_layer = profiler.sal_arith[l_idx]
+
+            ghost_fact: List[int] = []
+            ghost_calc: List[int] = []
+            ghost_idle: List[int] = []
+            for e_id in range(num_experts):
+                if e_id in active_set:
+                    continue
+                if e_id in orig_fact:
+                    ghost_fact.append(e_id)
+                elif e_id in orig_calc:
+                    ghost_calc.append(e_id)
+                elif e_id in orig_idle:
+                    ghost_idle.append(e_id)
+                else:
+                    t_v = float(t_layer[e_id].item())
+                    a_v = float(a_layer[e_id].item())
+                    if max(t_v, a_v) <= 1e-12:
+                        ghost_idle.append(e_id)
+                    elif a_v >= t_v:
+                        ghost_calc.append(e_id)
+                    else:
+                        ghost_fact.append(e_id)
+
+            new_mask.layers[l_idx] = LayerMaskSpec(
+                layer_idx=l_idx,
+                active_experts=active_sorted,
+                super_experts=sorted(locked_super),
+                ghost_fact_experts=ghost_fact,
+                ghost_calc_experts=ghost_calc,
+                ghost_dormant_experts=ghost_idle,
+                chap_scores=list(base_spec.chap_scores),
+                outlier_experts=sorted(kept_outliers),
+            )
+
+        return new_mask
+
+    @torch.no_grad()
+    def apply_intra_expert_svd(
+        self,
+        substrate: CorticalSubstrate,
+        mask: BrodmannLaminarMask,
+        *,
+        layer_indices: Optional[Sequence[int]] = None,
+    ) -> List[SvdExpertCompressionSpec]:
+        """
+        Applies adaptive intra-expert low-rank SVD (`W ≈ U_r @ diag(S_r) @ Vh_r`) to cold
+        surviving associative experts (`layers 12..31` on 40-layer Qwen3.6) across BOTH
+        `nn.ModuleList` and `3D` fused `Qwen3_5MoeExperts`.
+
+        Strictly never modifies ViT, `NEXTN` MTP, Shared experts, `SUPER`, or `p99` `outlier_experts`.
+        """
+        moe_blocks = {l_idx: mlp for l_idx, mlp, _ in substrate.discover_moe_blocks()}
+        target_layers = self._resolve_svd_layers(mask.num_layers, layer_indices)
+        all_specs: List[SvdExpertCompressionSpec] = []
+
+        for l_idx in target_layers:
+            mlp = moe_blocks.get(l_idx)
+            spec = mask.layers.get(l_idx)
+            if mlp is None or spec is None:
+                continue
+
+            locked_ids = set(spec.super_experts) | set(spec.outlier_experts)
+            eligible = [e for e in spec.active_experts if e not in locked_ids]
+            if not eligible:
+                continue
+
+            # Rank surviving unlocked experts coldest-first by CHAP score
+            scores = spec.chap_scores
+            eligible.sort(key=lambda e: (scores[e] if e < len(scores) else 0.0, e))
+            n_compress = max(1, int(round(len(eligible) * self.cold_expert_bottom_fraction)))
+            cold_experts = eligible[:n_compress]
+
+            experts = getattr(mlp, "experts", None)
+            if experts is None:
+                continue
+
+            layer_specs: List[SvdExpertCompressionSpec] = []
+
+            if isinstance(experts, nn.ModuleList):
+                for e_id in cold_experts:
+                    if e_id < 0 or e_id >= len(experts):
+                        continue
+                    exp = experts[e_id]
+                    for proj_name in ("gate_proj", "up_proj", "down_proj"):
+                        proj = getattr(exp, proj_name, None)
+                        w = proj.weight if isinstance(proj, nn.Linear) else getattr(proj, "weight", None)
+                        if not isinstance(w, torch.Tensor) or w.is_meta or w.ndim != 2:
+                            continue
+                        w_hat, u_r, s_r, vh_r, stats = self.compress_matrix_svd(
+                            w,
+                            energy_threshold=self.svd_energy_threshold,
+                            max_rank_ratio=self.svd_max_rank_ratio,
+                            min_rank=self.svd_min_rank,
+                        )
+                        if self.fold_svd_into_weights:
+                            w.copy_(w_hat)
+                        self.svd_factors[(l_idx, e_id, proj_name)] = (u_r.cpu(), s_r.cpu(), vh_r.cpu())
+                        layer_specs.append(
+                            SvdExpertCompressionSpec(
+                                layer_idx=l_idx,
+                                expert_id=e_id,
+                                proj_name=proj_name,
+                                original_shape=stats["original_shape"],
+                                full_rank=stats["full_rank"],
+                                retained_rank=stats["retained_rank"],
+                                energy_retained=stats["energy_retained"],
+                                relative_frobenius_error=stats["relative_frobenius_error"],
+                                param_savings_ratio=stats["param_savings_ratio"],
+                            )
+                        )
+            else:
+                for proj_name, scale_attrs in (
+                    (
+                        "gate_up_proj",
+                        ("gate_up_proj_scale_inv", "gate_up_proj_weight_scale_inv", "weight_scale_inv", "scale"),
+                    ),
+                    (
+                        "down_proj",
+                        ("down_proj_scale_inv", "down_proj_weight_scale_inv", "weight_scale_inv", "scale"),
+                    ),
+                ):
+                    w3d, scale = ChapSaliencyProfiler._extract_3d_proj_and_scale(
+                        experts, proj_name, scale_attrs
+                    )
+                    if w3d is None or scale is not None:
+                        continue
+                    num_e_3d = int(w3d.shape[0])
+                    for e_id in cold_experts:
+                        if e_id < 0 or e_id >= num_e_3d:
+                            continue
+                        w_slice = w3d[e_id]
+                        w_hat, u_r, s_r, vh_r, stats = self.compress_matrix_svd(
+                            w_slice,
+                            energy_threshold=self.svd_energy_threshold,
+                            max_rank_ratio=self.svd_max_rank_ratio,
+                            min_rank=self.svd_min_rank,
+                        )
+                        if self.fold_svd_into_weights:
+                            w3d[e_id].copy_(w_hat)
+                        self.svd_factors[(l_idx, e_id, proj_name)] = (u_r.cpu(), s_r.cpu(), vh_r.cpu())
+                        layer_specs.append(
+                            SvdExpertCompressionSpec(
+                                layer_idx=l_idx,
+                                expert_id=e_id,
+                                proj_name=proj_name,
+                                original_shape=stats["original_shape"],
+                                full_rank=stats["full_rank"],
+                                retained_rank=stats["retained_rank"],
+                                energy_retained=stats["energy_retained"],
+                                relative_frobenius_error=stats["relative_frobenius_error"],
+                                param_savings_ratio=stats["param_savings_ratio"],
+                            )
+                        )
+
+            if layer_specs:
+                mask.svd_compressed_experts[l_idx] = layer_specs
+                all_specs.extend(layer_specs)
+
+        return all_specs
+
+    def _estimate_equiv_params_b(
+        self,
+        mask: BrodmannLaminarMask,
+        svd_specs: Sequence[SvdExpertCompressionSpec],
+    ) -> float:
+        summary = mask.summary()
+        retention = summary["overall_expert_retention"]
+        routed_base = max(0.0, self.base_total_params_b - self.base_non_routed_params_b)
+        kept_experts = max(summary["retained_routed_experts"], 1.0)
+        if svd_specs:
+            # Average factored savings amortized over surviving experts
+            by_exp: Dict[Tuple[int, int], List[float]] = {}
+            for s in svd_specs:
+                by_exp.setdefault((s.layer_idx, s.expert_id), []).append(s.param_savings_ratio)
+            total_exp_saving = sum(sum(vals) / len(vals) for vals in by_exp.values())
+            svd_mult = max(0.5, 1.0 - (total_exp_saving / kept_experts))
+        else:
+            svd_mult = 1.0
+        return round(self.base_non_routed_params_b + routed_base * retention * svd_mult, 3)
+
+    def run_schedule(
+        self,
+        student_substrate: CorticalSubstrate,
+        profiler: ChapSaliencyProfiler,
+        *,
+        teacher_substrate: Optional[CorticalSubstrate] = None,
+        reason_batches: Optional[Sequence[torch.Tensor]] = None,
+        trainer: Optional[BoundaryDistillationTrainer] = None,
+        heal_steps_per_gen: int = 2,
+        svd_layer_indices: Optional[Sequence[int]] = None,
+    ) -> List[GenerationSurgeryReport]:
+        """
+        Executes the full multi-generation compression schedule (`Gen 1 -> Gen 2 -> Gen 3`):
+          1. Coordinate-subspace CHAP laminar pruning (monotonic nesting across generations),
+          2. Adaptive intra-expert low-rank SVD on cold associative experts (strict locks enforced),
+          3. Optional `#47467`-safe Boundary Distillation healing on `D_reason` (`seed=1969`).
+        """
+        reports: List[GenerationSurgeryReport] = []
+        prev_mask: Optional[BrodmannLaminarMask] = None
+        eff_trainer = trainer if trainer is not None else BoundaryDistillationTrainer(seed=1969)
+
+        moe_blocks = student_substrate.discover_moe_blocks()
+        shared_count = sum(1 for _, mlp, _ in moe_blocks if getattr(mlp, "shared_expert", None) is not None)
+        has_mtp = int(
+            any(
+                "mtp" in name.lower() or "nextn" in name.lower()
+                for name, _ in student_substrate.model.named_modules()
+            )
+        )
+        has_vit = int(
+            any(
+                "visual" in name.lower() or "vision" in name.lower()
+                for name, _ in student_substrate.model.named_modules()
+            )
+        )
+
+        for gen_idx, target_ret in enumerate(self.generation_retentions, start=1):
+            mask = self.build_generation_mask(
+                profiler,
+                target_overall_retention=target_ret,
+                generation=gen_idx,
+                prev_mask=prev_mask,
+            )
+            svd_specs = self.apply_intra_expert_svd(
+                student_substrate,
+                mask,
+                layer_indices=svd_layer_indices,
+            )
+
+            distill_res: Optional[BoundaryDistillationResult] = None
+            if teacher_substrate is not None and reason_batches and heal_steps_per_gen > 0:
+                distill_res = eff_trainer.heal(
+                    teacher_substrate=teacher_substrate,
+                    student_substrate=student_substrate,
+                    reason_batches=reason_batches,
+                    num_steps=heal_steps_per_gen,
+                    laminar_mask=mask,
+                )
+
+            super_locked = sum(len(s.super_experts) for s in mask.layers.values())
+            outlier_locked = sum(len(s.outlier_experts) for s in mask.layers.values())
+            achieved_ret = float(mask.summary()["overall_expert_retention"])
+
+            reports.append(
+                GenerationSurgeryReport(
+                    generation=gen_idx,
+                    target_retention=float(target_ret),
+                    achieved_retention=achieved_ret,
+                    mask=mask,
+                    svd_specs=svd_specs,
+                    estimated_equivalent_params_b=self._estimate_equiv_params_b(mask, svd_specs),
+                    locked_invariants={
+                        "super_experts_locked": super_locked,
+                        "outlier_experts_locked": outlier_locked,
+                        "shared_experts_preserved": shared_count,
+                        "mtp_present_and_preserved": has_mtp,
+                        "vit_present_and_preserved": has_vit,
+                    },
+                    boundary_distillation=distill_res,
+                )
+            )
+            prev_mask = mask
+
+        return reports

@@ -8,10 +8,10 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import torch
 
-from armstrong.cortex.chap_surgery import BrodmannLaminarMask
+from armstrong.cortex.chap_surgery import BrodmannLaminarMask, SvdExpertCompressionSpec
 
 EXPERT_KEY_RE = re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.")
 FUSED_EXPERT_KEY_RE = re.compile(
@@ -47,8 +47,69 @@ class CheckpointSurgicalPacker:
     patches `config.json`, and copies tokenizer/processor assets.
     """
 
-    def __init__(self, mask: BrodmannLaminarMask) -> None:
+    def __init__(
+        self,
+        mask: BrodmannLaminarMask,
+        *,
+        surgery_generation: Optional[int] = None,
+        svd_compressed_experts: Optional[
+            Union[Dict[int, Sequence[Any]], Sequence[Any]]
+        ] = None,
+    ) -> None:
         self.mask = mask
+        self.surgery_generation: int = (
+            int(surgery_generation)
+            if surgery_generation is not None
+            else int(getattr(mask, "surgery_generation", 1))
+        )
+        self._svd_specs_override = svd_compressed_experts
+
+    def _serialize_svd_metadata(self) -> Dict[str, List[Dict[str, Any]]]:
+        raw_source = (
+            self._svd_specs_override
+            if self._svd_specs_override is not None
+            else getattr(self.mask, "svd_compressed_experts", {})
+        )
+        if not raw_source:
+            return {}
+
+        grouped: Dict[int, List[Dict[str, Any]]] = {}
+        items_iter: List[Any] = []
+        if isinstance(raw_source, dict):
+            for _l_idx, specs in raw_source.items():
+                items_iter.extend(specs)
+        else:
+            items_iter.extend(raw_source)
+
+        active_maps: Dict[int, Dict[int, int]] = {
+            l_idx: {orig_e: packed_e for packed_e, orig_e in enumerate(spec.active_experts)}
+            for l_idx, spec in self.mask.layers.items()
+        }
+
+        for item in items_iter:
+            if isinstance(item, SvdExpertCompressionSpec):
+                rec = item.to_dict()
+            elif isinstance(item, dict):
+                rec = dict(item)
+            else:
+                continue
+            l_idx = int(rec["layer_idx"])
+            orig_e = int(rec["expert_id"])
+            remap = active_maps.get(l_idx, {})
+            if orig_e not in remap:
+                continue
+            rec["orig_expert_id"] = orig_e
+            rec["packed_expert_id"] = int(remap[orig_e])
+            grouped.setdefault(l_idx, []).append(rec)
+
+        return {
+            str(l_idx): sorted(
+                recs,
+                key=lambda r: (int(r["packed_expert_id"]), str(r.get("proj_name", ""))),
+            )
+            for l_idx, recs in sorted(grouped.items())
+            if recs
+        }
 
     def pack_state_dict(
         self, state_dict: Dict[str, torch.Tensor]
@@ -151,6 +212,8 @@ class CheckpointSurgicalPacker:
             "layer_num_experts": per_layer_counts,
             "ghost_receptors_file": "ghost_receptors.safetensors",
             "laminar_mask_file": "armstrong_laminar_mask.json",
+            "surgery_generation": int(self.surgery_generation),
+            "svd_compressed_experts": self._serialize_svd_metadata(),
         }
         return cfg
 

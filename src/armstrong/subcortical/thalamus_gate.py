@@ -3,7 +3,7 @@ from __future__ import annotations
 import ast
 import json
 import re
-from typing import Set, Tuple
+from typing import Any, List, Optional, Sequence, Set, Tuple, Union
 
 
 _OPEN_SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b", re.IGNORECASE)
@@ -71,6 +71,49 @@ class ThalamusSensoryGate:
             return set()
         lo, hi = self.skip_layer_range
         return set(range(lo, hi))
+
+    def compute_obs_prefill_skip_mask(
+        self,
+        text: str,
+        token_ids: Optional[Sequence[int]] = None,
+        tokenizer: Optional[Any] = None,
+        *,
+        offset_mapping: Optional[Sequence[Tuple[int, int]]] = None,
+        as_int: bool = False,
+    ) -> Union[List[bool], List[int]]:
+        """
+        Returns an exact per-token mask over `<obs ...>...</obs>` spans where `True` (or `1`
+        when `as_int=True`) marks tokens inside an observation payload eligible for late-layer
+        routed-MoE prefill skipping, and `False` (or `0`) marks cortical reasoning tokens.
+        """
+        safe_text = "" if text is None else str(text)
+        from armstrong.runtime.cognitive_grammar import build_obs_token_mask
+
+        loss_mask = build_obs_token_mask(
+            safe_text,
+            token_ids=token_ids,
+            tokenizer=tokenizer,
+            offset_mapping=offset_mapping,
+        )
+        # build_obs_token_mask marks 0 inside <obs>...</obs> and 1 elsewhere; invert for obs skip mask.
+        if as_int:
+            return [1 if m == 0 else 0 for m in loss_mask]
+        return [m == 0 for m in loss_mask]
+
+    def should_skip_routed_moe_for_span(
+        self,
+        is_obs_token: Union[bool, int],
+        layer_idx: int,
+    ) -> bool:
+        """
+        Returns True iff late-layer prefill skip is enabled, `is_obs_token` is truthy
+        (token belongs to an `<obs ...>...</obs>` span), and `layer_idx` falls within
+        `self.skip_layer_range` (default layers 24..36).
+        """
+        if not self.enable_prefill_skip or not bool(is_obs_token):
+            return False
+        lo, hi = self.skip_layer_range
+        return int(lo) <= int(layer_idx) < int(hi)
 
     def filter_tool_observation(self, tool_name: str, raw_output: str) -> str:
         safe_tool = str(tool_name)

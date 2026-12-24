@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass, field
 import json
 import math
 import re
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Sequence, Tuple
 import sympy as sp
 
 from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
@@ -443,12 +443,16 @@ class DistillationTrajectoryRewriter:
         numeric_rel_tol: float = 1e-6,
         numeric_abs_tol: float = 1e-6,
         strict_reject_unverified: bool = True,
+        format_style: Literal["legacy", "brain_v1"] = "legacy",
     ) -> None:
+        if format_style not in ("legacy", "brain_v1"):
+            raise ValueError(f"Unsupported format_style '{format_style}'. Expected 'legacy' or 'brain_v1'.")
         self.registry = registry
         self.thalamus = thalamus
         self.numeric_rel_tol = float(numeric_rel_tol)
         self.numeric_abs_tol = float(numeric_abs_tol)
         self.strict_reject_unverified = bool(strict_reject_unverified)
+        self.format_style: Literal["legacy", "brain_v1"] = format_style
 
     def _detect_spans(self, text: str) -> List[_SpanMatch]:
         candidates: List[_SpanMatch] = []
@@ -989,15 +993,41 @@ class DistillationTrajectoryRewriter:
             mismatch_reason=reason,
         )
 
-    def rewrite(self, text: str) -> RewrittenTrajectory:
+    @staticmethod
+    def _nocicept_organ_for_tool(tool_name: str) -> Literal["FACT", "CALC", "FORMAL"]:
+        if tool_name == "z3_solve":
+            return "FORMAL"
+        if tool_name == "hipporag_query":
+            return "FACT"
+        return "CALC"
+
+    def rewrite(
+        self,
+        text: str,
+        *,
+        format_style: Optional[Literal["legacy", "brain_v1"]] = None,
+    ) -> RewrittenTrajectory:
+        style = self.format_style if format_style is None else format_style
+        if style not in ("legacy", "brain_v1"):
+            raise ValueError(f"Unsupported format_style '{style}'. Expected 'legacy' or 'brain_v1'.")
+
+        if style == "brain_v1":
+            from armstrong.runtime.cognitive_grammar import (
+                format_call as _format_brain_v1_call,
+                format_cortex_block as _format_brain_v1_cortex_block,
+                format_nocicept as _format_brain_v1_nocicept,
+                format_verify as _format_brain_v1_verify,
+            )
+
         spans = self._detect_spans(text)
         if not spans:
+            final_text = _format_brain_v1_cortex_block(text, mode="S1") if style == "brain_v1" else text
             return RewrittenTrajectory(
                 original_text=text,
-                rewritten_text=text,
+                rewritten_text=final_text,
                 tool_calls=[],
                 all_verified=True,
-                obs_char_spans=extract_obs_char_spans(text),
+                obs_char_spans=extract_obs_char_spans(final_text),
                 rejection_reasons=[],
             )
 
@@ -1028,14 +1058,31 @@ class DistillationTrajectoryRewriter:
             elif not tc.verified:
                 rejection_reasons.append(f"{tc.tool_name} verification failed")
 
-            call_tag = _format_call_tag(tc.tool_name, tc.kwargs)
             obs_tag = self._format_obs_tag(tc.tool_name, tc.verified_output)
-            parts.append(call_tag)
-            parts.append(obs_tag)
+            if style == "brain_v1":
+                organ = self._nocicept_organ_for_tool(tc.tool_name)
+                conf = 0.92 if tc.verified else 0.85
+                nocicept_tag = _format_brain_v1_nocicept(organ, conf)
+                call_tag = _format_brain_v1_call(tc.tool_name, tc.kwargs)
+                verify_status: Literal["PASS", "FAIL"] = "PASS" if tc.verified else "FAIL"
+                verify_tag = _format_brain_v1_verify(verify_status, tc.tool_name)
+                parts.append(nocicept_tag)
+                parts.append(call_tag)
+                parts.append(obs_tag)
+                parts.append(verify_tag)
+            else:
+                call_tag = _format_call_tag(tc.tool_name, tc.kwargs)
+                parts.append(call_tag)
+                parts.append(obs_tag)
             cursor = span.end
 
         parts.append(text[cursor:])
-        rewritten_text = "".join(parts)
+        body_text = "".join(parts)
+        rewritten_text = (
+            _format_brain_v1_cortex_block(body_text, mode="S2")
+            if style == "brain_v1"
+            else body_text
+        )
         obs_char_spans = extract_obs_char_spans(rewritten_text)
         all_verified = all(tc.verified for tc in tool_calls)
 
@@ -1053,10 +1100,11 @@ class DistillationTrajectoryRewriter:
         texts: Sequence[str],
         *,
         drop_rejected: bool = True,
+        format_style: Optional[Literal["legacy", "brain_v1"]] = None,
     ) -> List[RewrittenTrajectory]:
         results: List[RewrittenTrajectory] = []
         for text in texts:
-            traj = self.rewrite(text)
+            traj = self.rewrite(text, format_style=format_style)
             if drop_rejected and not traj.all_verified:
                 continue
             results.append(traj)
