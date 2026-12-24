@@ -181,7 +181,12 @@ class EvolveBlockParser:
         idx = 0
         n = len(lines)
         while idx < n:
-            m_start = _START_MARKER_RE.match(lines[idx].rstrip("\r\n"))
+            stripped_line = lines[idx].rstrip("\r\n")
+            if _END_MARKER_RE.match(stripped_line):
+                raise ValueError(
+                    f"Orphan EVOLVE-BLOCK-END without matching START at line {idx + 1}."
+                )
+            m_start = _START_MARKER_RE.match(stripped_line)
             if m_start is None:
                 idx += 1
                 continue
@@ -287,16 +292,27 @@ class EvolveBlockParser:
         rel_display: str = "evolved_candidate.py",
     ) -> Tuple[bool, bool, List[FirewallViolation]]:
         """Validates Python syntax AND runs the exact Ring-0 AST Anti-Cheat Firewall."""
-        try:
-            ast.parse(source, filename=rel_display)
-            syntax_ok = True
-        except SyntaxError as exc:
+        if not isinstance(source, str) or "\x00" in source:
             return False, False, [
                 FirewallViolation(
                     rel_display,
-                    int(exc.lineno or 1),
+                    1,
                     "SYNTAX_ERROR",
-                    f"SyntaxError: {exc.msg}",
+                    "Source must be a null-byte-free string.",
+                )
+            ]
+        try:
+            ast.parse(source, filename=rel_display)
+            syntax_ok = True
+        except (SyntaxError, ValueError, RecursionError, MemoryError, TypeError) as exc:
+            lineno = int(getattr(exc, "lineno", 1) or 1)
+            msg = str(getattr(exc, "msg", exc))
+            return False, False, [
+                FirewallViolation(
+                    rel_display,
+                    lineno,
+                    "SYNTAX_ERROR",
+                    f"{type(exc).__name__}: {msg}",
                 )
             ]
 
@@ -324,7 +340,42 @@ class EvolveBlockParser:
         Applies ``new_block_body`` strictly inside ``block_id``, enforces verbatim
         preservation of all outside lines, and validates syntax + Ring-0 AST firewall.
         """
-        orig_blocks = cls.parse_source(original_source)
+        if not isinstance(new_block_body, str) or "\x00" in new_block_body:
+            return MutationValidationResult(
+                accepted=False,
+                block_id=block_id,
+                mutated_source=original_source,
+                outside_lines_preserved=True,
+                syntax_valid=False,
+                firewall_passed=False,
+                reason="INVALID_BODY_NULL_OR_NON_STR",
+            )
+
+        for body_line in new_block_body.splitlines():
+            if _START_MARKER_RE.match(body_line) or _END_MARKER_RE.match(body_line):
+                return MutationValidationResult(
+                    accepted=False,
+                    block_id=block_id,
+                    mutated_source=original_source,
+                    outside_lines_preserved=True,
+                    syntax_valid=False,
+                    firewall_passed=False,
+                    reason="FORBIDDEN_MARKER_IN_BODY",
+                )
+
+        try:
+            orig_blocks = cls.parse_source(original_source)
+        except ValueError as exc:
+            return MutationValidationResult(
+                accepted=False,
+                block_id=block_id,
+                mutated_source=original_source,
+                outside_lines_preserved=True,
+                syntax_valid=False,
+                firewall_passed=False,
+                reason=f"MALFORMED_ORIGINAL_MARKERS: {exc}",
+            )
+
         by_id = {b.block_id: b for b in orig_blocks}
         if block_id not in by_id:
             return MutationValidationResult(
@@ -348,7 +399,18 @@ class EvolveBlockParser:
             + clean_body
             + "".join(orig_lines[target.end_line :])
         )
-        enforced = cls.enforce_evolve_blocks(original_source, draft)
+        try:
+            enforced = cls.enforce_evolve_blocks(original_source, draft)
+        except ValueError as exc:
+            return MutationValidationResult(
+                accepted=False,
+                block_id=block_id,
+                mutated_source=original_source,
+                outside_lines_preserved=True,
+                syntax_valid=False,
+                firewall_passed=False,
+                reason=f"MALFORMED_DRAFT_MARKERS: {exc}",
+            )
         outside_ok = cls.outside_lines(original_source) == cls.outside_lines(enforced)
 
         syntax_ok, fw_ok, violations = cls.validate_source_ring1_firewall(
@@ -1203,17 +1265,43 @@ class CerebellarSkillCompounder:
         self.reload_persisted_skills()
 
     def reload_persisted_skills(self) -> int:
-        """Reloads previously compiled skills using ``armstrong.probes.read_jsonl`` and mounts them."""
+        """
+        Reloads previously compiled skills using ``armstrong.probes.read_jsonl`` (with
+        defensive per-line recovery on corrupt/truncated JSONL or invalid UTF-8) and
+        mounts ONLY skills that pass full ``CerebellarSkillCompiler`` AST verification.
+        """
         if not self.skills_path.is_file():
             return 0
-        rows = read_jsonl(self.skills_path)
+        rows: List[Any] = []
+        try:
+            rows = read_jsonl(self.skills_path)
+        except (ValueError, UnicodeDecodeError, OSError):
+            try:
+                raw_text = self.skills_path.read_bytes().decode("utf-8", errors="ignore")
+            except OSError:
+                return 0
+            for raw_line in raw_text.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                rows.append(parsed)
+
         loaded = 0
         for row in rows:
-            name = str(row.get("name", "")).strip()
-            src = str(row.get("source_code", ""))
+            if not isinstance(row, dict):
+                continue
+            raw_name = row.get("name")
+            raw_src = row.get("source_code")
+            if not isinstance(raw_name, str) or not isinstance(raw_src, str):
+                continue
+            name = raw_name.strip()
+            src = raw_src
             if not name or not src:
                 continue
-            self.skills[name] = dict(row)
             if name not in self.registry.list_tools():
                 receipt = self.compiler.compile_and_mount(
                     tool_name=name,
@@ -1223,9 +1311,13 @@ class CerebellarSkillCompounder:
                     numeric_fuzz_arg_ranges=None,
                 )
                 if receipt.accepted:
+                    self.skills[name] = dict(row)
                     loaded += 1
             else:
-                loaded += 1
+                ok_ast, _ = self.compiler._audit_ast(src, name)
+                if ok_ast:
+                    self.skills[name] = dict(row)
+                    loaded += 1
         return loaded
 
     @staticmethod
