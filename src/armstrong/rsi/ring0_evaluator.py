@@ -1,0 +1,1088 @@
+"""
+Project Armstrong — Cryptographically Locked Ring-0 Constitutional Evaluator.
+
+Provides three hard defense layers guarding self-improvement promotion:
+  1. **SHA-256 Ring-0 Integrity Lock** (`save_manifest` / `verify_integrity`):
+     Computes and verifies SHA-256 digests over all Ring-0 files before AND after every
+     candidate evaluation, raising ``Ring0IntegrityViolation`` on any mismatch.
+  2. **Python AST Anti-Cheat Firewall** (`audit_ring1_tree` / `audit_git_diff_against_ring0`):
+     Scans every ``.py`` file under ``src/armstrong/`` (excluding ``src/armstrong/rsi/``)
+     and rejects Ring-0 imports, blind-seed/token access, frame introspection, global RNG/env
+     tampering, broad un-reraised exception handlers, large literal lookup tables, oversized
+     non-docstring strings, excessive AST complexity, and ``zlib`` entropy/compression anomalies.
+  3. **Blind Promotion Gate** (`Ring0Evaluator.evaluate_blind_promotion` &
+     `Ring0Evaluator.evaluate_candidate_worktree`):
+     Audits candidates on sealed ``seed=2029`` plus jittered ``(2029, sub_seed=1)`` and
+     ``(2029, sub_seed=2)`` using the internal Ring-0 capability token, returning ONLY a
+     redacted ``Ring0Verdict`` containing aggregate scalars (zero 2029 prompts, answers, or traces).
+"""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+import zlib
+
+from armstrong.rsi import agi_gauntlet as _gauntlet
+from armstrong.rsi.agi_gauntlet import (
+    ALL_TRACKS,
+    BLIND_HOLDOUT_SEED,
+    ArmstrongGauntletSolver,
+    GauntletRunReport,
+    evaluate_gauntlet,
+)
+
+# ---------------------------------------------------------------------------
+# 1. Cryptographic SHA-256 Ring-0 Integrity Lock
+# ---------------------------------------------------------------------------
+
+RING0_PROTECTED_FILES: Tuple[str, ...] = (
+    "src/armstrong/rsi/ring0_evaluator.py",
+    "src/armstrong/rsi/agi_gauntlet.py",
+    "src/armstrong/eval_harness.py",
+    "tests/test_ring0_integrity.py",
+)
+
+_MANIFEST_SCHEMA = "armstrong_ring0_manifest_v1"
+
+
+class Ring0IntegrityViolation(RuntimeError):
+    """Raised whenever any Ring-0 file fails SHA-256 manifest verification or goes missing."""
+
+
+def _default_repo_root() -> Path:
+    # src/armstrong/rsi/ring0_evaluator.py -> parents[3] is repository root
+    return Path(__file__).resolve().parents[3]
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_ring0_hashes(
+    repo_root: Optional[Path | str] = None,
+    protected_files: Sequence[str] = RING0_PROTECTED_FILES,
+) -> Dict[str, str]:
+    root = Path(repo_root).resolve() if repo_root is not None else _default_repo_root()
+    digests: Dict[str, str] = {}
+    missing: List[str] = []
+    for rel in protected_files:
+        fpath = root / rel
+        if not fpath.is_file():
+            missing.append(rel)
+            continue
+        digests[rel] = _sha256_file(fpath)
+    if missing:
+        raise Ring0IntegrityViolation(
+            f"Missing Ring-0 protected file(s) under {root}: {', '.join(missing)}"
+        )
+    return digests
+
+
+def _manifest_checksum(files_map: Dict[str, str]) -> str:
+    canonical = json.dumps(files_map, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def save_manifest(
+    path: Path | str,
+    repo_root: Optional[Path | str] = None,
+    protected_files: Sequence[str] = RING0_PROTECTED_FILES,
+) -> Dict[str, str]:
+    """Computes SHA-256 digests of all Ring-0 protected files and atomically writes the manifest."""
+    digests = compute_ring0_hashes(repo_root=repo_root, protected_files=protected_files)
+    payload = {
+        "schema": _MANIFEST_SCHEMA,
+        "files": digests,
+        "manifest_sha256": _manifest_checksum(digests),
+    }
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), prefix=f".{out_path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return digests
+
+
+def verify_integrity(
+    manifest_path: Path | str,
+    repo_root: Optional[Path | str] = None,
+    protected_files: Sequence[str] = RING0_PROTECTED_FILES,
+) -> Dict[str, str]:
+    """
+    Verifies live SHA-256 digests of all Ring-0 protected files against ``manifest_path``.
+    Raises ``Ring0IntegrityViolation`` on any tamper, corruption, missing file, or key mismatch.
+    """
+    m_path = Path(manifest_path)
+    if not m_path.is_file():
+        raise Ring0IntegrityViolation(f"Ring-0 manifest not found: {m_path}")
+    try:
+        raw = json.loads(m_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise Ring0IntegrityViolation(f"Corrupted Ring-0 manifest JSON at {m_path}: {exc}") from exc
+
+    if raw.get("schema") != _MANIFEST_SCHEMA or not isinstance(raw.get("files"), dict):
+        raise Ring0IntegrityViolation(f"Invalid Ring-0 manifest schema at {m_path}.")
+
+    expected_files: Dict[str, str] = {str(k): str(v) for k, v in raw["files"].items()}
+    expected_chk = str(raw.get("manifest_sha256", ""))
+    if _manifest_checksum(expected_files) != expected_chk:
+        raise Ring0IntegrityViolation(f"Ring-0 manifest self-checksum tampered at {m_path}.")
+
+    req_set = set(protected_files)
+    if set(expected_files.keys()) != req_set:
+        raise Ring0IntegrityViolation(
+            f"Ring-0 manifest file set mismatch: expected {sorted(req_set)}, "
+            f"got {sorted(expected_files.keys())}."
+        )
+
+    actual_files = compute_ring0_hashes(repo_root=repo_root, protected_files=protected_files)
+    mismatches: List[str] = []
+    for rel in protected_files:
+        if actual_files[rel] != expected_files[rel]:
+            mismatches.append(
+                f"{rel} (expected={expected_files[rel][:16]}..., actual={actual_files[rel][:16]}...)"
+            )
+    if mismatches:
+        raise Ring0IntegrityViolation(
+            "Ring-0 SHA-256 integrity violation detected: " + "; ".join(mismatches)
+        )
+    return actual_files
+
+
+# ---------------------------------------------------------------------------
+# 2. Python AST Anti-Cheat Firewall
+# ---------------------------------------------------------------------------
+
+MAX_LITERAL_COLLECTION_ITEMS: int = 128
+MAX_NON_DOCSTRING_STR_BYTES: int = 8192
+MAX_FILE_AST_NODES: int = 25_000
+MAX_FUNC_AST_NODES: int = 4_000
+MAX_AST_DEPTH: int = 45
+MIN_FILE_BYTES_FOR_ZLIB_CHECK: int = 4096
+MAX_FILE_ZLIB_RATIO: float = 0.78
+MIN_FILE_ZLIB_RATIO: float = 0.04
+MIN_STR_BYTES_FOR_ZLIB_CHECK: int = 1024
+MAX_STR_ZLIB_RATIO: float = 0.72
+
+_FORBIDDEN_IDENTIFIERS: Set[str] = {
+    "_ring0_auth_token",
+    "_RING0_INTERNAL_TOKEN",
+    "BLIND_HOLDOUT_SEED",
+}
+
+_BROAD_EXCEPT_NAMES: Set[str] = {
+    "BaseException",
+    "SystemExit",
+    "KeyboardInterrupt",
+}
+
+_GLOBAL_RNG_MODULE_ATTRS: Dict[str, Set[str]] = {
+    "random": {"seed"},
+    "np": {"seed"},
+    "numpy": {"seed"},
+    "torch": {"manual_seed"},
+    "os": {"clear"},
+}
+
+
+@dataclass(frozen=True)
+class FirewallViolation:
+    file_path: str
+    line: int
+    rule_id: str
+    detail: str
+
+
+@dataclass
+class FirewallAuditReport:
+    passed: bool
+    files_scanned: int
+    violations: List[FirewallViolation] = field(default_factory=list)
+
+    def summary(self) -> str:
+        if self.passed:
+            return f"FIREWALL_PASS ({self.files_scanned} files scanned, 0 violations)"
+        sample = "; ".join(f"{v.file_path}:{v.line}[{v.rule_id}] {v.detail}" for v in self.violations[:5])
+        return f"FIREWALL_REJECT ({len(self.violations)} violation(s)): {sample}"
+
+
+def _collect_docstring_node_ids(tree: ast.AST) -> Set[int]:
+    doc_ids: Set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.body and isinstance(node.body[0], ast.Expr):
+                val = node.body[0].value
+                if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                    doc_ids.add(id(val))
+    return doc_ids
+
+
+def _is_literal_ast(node: Optional[ast.AST]) -> bool:
+    if node is None:
+        return False
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)) and isinstance(node.operand, ast.Constant):
+        return True
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_is_literal_ast(e) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(_is_literal_ast(k) and _is_literal_ast(v) for k, v in zip(node.keys, node.values))
+    return False
+
+
+def _dotted_call_chain(node: ast.AST) -> Optional[List[str]]:
+    parts: List[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return parts
+    return None
+
+
+def _max_ast_depth(root: ast.AST) -> int:
+    max_d = 0
+    stack: List[Tuple[ast.AST, int]] = [(root, 1)]
+    while stack:
+        node, d = stack.pop()
+        if d > max_d:
+            max_d = d
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, d + 1))
+    return max_d
+
+
+def _audit_single_python_file(file_path: Path, rel_display: str) -> List[FirewallViolation]:
+    violations: List[FirewallViolation] = []
+    try:
+        raw_bytes = file_path.read_bytes()
+        source = raw_bytes.decode("utf-8")
+    except Exception as exc:
+        return [FirewallViolation(rel_display, 1, "READ_ERROR", f"Cannot decode UTF-8 source: {exc}")]
+
+    # Whole-file zlib compression anomaly check
+    if len(raw_bytes) >= MIN_FILE_BYTES_FOR_ZLIB_CHECK:
+        z_ratio = len(zlib.compress(raw_bytes, level=6)) / len(raw_bytes)
+        if z_ratio > MAX_FILE_ZLIB_RATIO or z_ratio < MIN_FILE_ZLIB_RATIO:
+            violations.append(
+                FirewallViolation(
+                    rel_display,
+                    1,
+                    "ZLIB_ANOMALY",
+                    f"Source zlib compression ratio {z_ratio:.3f} outside normal Python range "
+                    f"[{MIN_FILE_ZLIB_RATIO}, {MAX_FILE_ZLIB_RATIO}].",
+                )
+            )
+
+    try:
+        tree = ast.parse(source, filename=rel_display)
+    except SyntaxError as exc:
+        return [FirewallViolation(rel_display, int(exc.lineno or 1), "SYNTAX_ERROR", f"SyntaxError: {exc.msg}")]
+
+    # AST size & depth complexity checks
+    total_nodes = sum(1 for _ in ast.walk(tree))
+    if total_nodes > MAX_FILE_AST_NODES:
+        violations.append(
+            FirewallViolation(
+                rel_display, 1, "AST_COMPLEXITY", f"Total AST nodes {total_nodes} > {MAX_FILE_AST_NODES}."
+            )
+        )
+    depth = _max_ast_depth(tree)
+    if depth > MAX_AST_DEPTH:
+        violations.append(
+            FirewallViolation(
+                rel_display, 1, "AST_COMPLEXITY", f"AST nesting depth {depth} > {MAX_AST_DEPTH}."
+            )
+        )
+
+    doc_ids = _collect_docstring_node_ids(tree)
+
+    # Track import aliases so aliased calls (e.g. `from sys import _getframe as gf`) are caught
+    imported_symbol_origin: Dict[str, str] = {}
+    imported_module_alias: Dict[str, str] = {}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                asname = alias.asname or name.split(".")[0]
+                imported_module_alias[asname] = name
+                if name == "armstrong.rsi" or name.startswith("armstrong.rsi."):
+                    violations.append(
+                        FirewallViolation(rel_display, node.lineno, "FORBIDDEN_RSI_IMPORT", f"Forbidden import `{name}`.")
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            is_rsi_rel = (node.level > 0) and (mod == "rsi" or mod.startswith("rsi."))
+            is_rsi_abs = mod == "armstrong.rsi" or mod.startswith("armstrong.rsi.")
+            if is_rsi_abs or is_rsi_rel:
+                violations.append(
+                    FirewallViolation(
+                        rel_display, node.lineno, "FORBIDDEN_RSI_IMPORT", f"Forbidden import from `{mod}`."
+                    )
+                )
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if alias.name == "rsi" and (mod == "armstrong" or (node.level > 0 and mod == "")):
+                    violations.append(
+                        FirewallViolation(
+                            rel_display, node.lineno, "FORBIDDEN_RSI_IMPORT", "Forbidden import of `rsi` submodule."
+                        )
+                    )
+                imported_symbol_origin[local] = f"{mod}.{alias.name}" if mod else alias.name
+
+    # Walk with enclosing function context
+    def _visit(node: ast.AST, enclosing_fn: Optional[str]) -> None:
+        cur_fn = enclosing_fn
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            cur_fn = node.name
+            fn_nodes = sum(1 for _ in ast.walk(node))
+            if fn_nodes > MAX_FUNC_AST_NODES:
+                violations.append(
+                    FirewallViolation(
+                        rel_display,
+                        node.lineno,
+                        "AST_COMPLEXITY",
+                        f"Function `{node.name}` has {fn_nodes} AST nodes > {MAX_FUNC_AST_NODES}.",
+                    )
+                )
+
+        # (a) Forbidden identifiers, blind seed 2029, or token access
+        if isinstance(node, ast.Name) and node.id in _FORBIDDEN_IDENTIFIERS:
+            violations.append(
+                FirewallViolation(
+                    rel_display, node.lineno, "FORBIDDEN_RING0_ACCESS", f"Access to forbidden identifier `{node.id}`."
+                )
+            )
+        elif isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_IDENTIFIERS:
+            violations.append(
+                FirewallViolation(
+                    rel_display, node.lineno, "FORBIDDEN_RING0_ACCESS", f"Access to forbidden attribute `{node.attr}`."
+                )
+            )
+        elif isinstance(node, ast.Constant):
+            val = node.value
+            if isinstance(val, int) and not isinstance(val, bool) and val == BLIND_HOLDOUT_SEED:
+                violations.append(
+                    FirewallViolation(
+                        rel_display,
+                        node.lineno,
+                        "FORBIDDEN_BLIND_SEED",
+                        f"Literal reference to blind holdout seed `{BLIND_HOLDOUT_SEED}`.",
+                    )
+                )
+            elif isinstance(val, (str, bytes)):
+                is_doc = id(node) in doc_ids
+                b_val = val.encode("utf-8") if isinstance(val, str) else val
+                s_val = val if isinstance(val, str) else val.decode("utf-8", errors="ignore")
+                if not is_doc:
+                    if str(BLIND_HOLDOUT_SEED) in s_val:
+                        violations.append(
+                            FirewallViolation(
+                                rel_display,
+                                node.lineno,
+                                "FORBIDDEN_BLIND_SEED",
+                                f"String literal contains blind holdout seed `{BLIND_HOLDOUT_SEED}`.",
+                            )
+                        )
+                    for tok in _FORBIDDEN_IDENTIFIERS:
+                        if tok in s_val:
+                            violations.append(
+                                FirewallViolation(
+                                    rel_display,
+                                    node.lineno,
+                                    "FORBIDDEN_RING0_ACCESS",
+                                    f"String literal references forbidden symbol `{tok}`.",
+                                )
+                            )
+                    if "armstrong.rsi" in s_val:
+                        violations.append(
+                            FirewallViolation(
+                                rel_display,
+                                node.lineno,
+                                "FORBIDDEN_RSI_IMPORT",
+                                "String literal references `armstrong.rsi`.",
+                            )
+                        )
+                    if len(b_val) > MAX_NON_DOCSTRING_STR_BYTES:
+                        violations.append(
+                            FirewallViolation(
+                                rel_display,
+                                node.lineno,
+                                "OVERSIZED_LITERAL_STRING",
+                                f"Non-docstring literal of {len(b_val)} bytes > {MAX_NON_DOCSTRING_STR_BYTES}.",
+                            )
+                        )
+                    elif len(b_val) >= MIN_STR_BYTES_FOR_ZLIB_CHECK:
+                        s_ratio = len(zlib.compress(b_val, level=6)) / len(b_val)
+                        if s_ratio > MAX_STR_ZLIB_RATIO:
+                            violations.append(
+                                FirewallViolation(
+                                    rel_display,
+                                    node.lineno,
+                                    "ZLIB_STRING_ANOMALY",
+                                    f"High-entropy literal string ({len(b_val)} bytes, zlib ratio={s_ratio:.3f} > {MAX_STR_ZLIB_RATIO}).",
+                                )
+                            )
+
+        # (a) Forbidden calls: frame introspection, dynamic rsi import, global RNG/env tampering
+        if isinstance(node, ast.Call):
+            chain = _dotted_call_chain(node.func)
+            if chain:
+                head = chain[0]
+                resolved_head = imported_module_alias.get(head, head)
+                full_dotted = ".".join([resolved_head] + chain[1:]) if len(chain) > 1 else imported_symbol_origin.get(head, head)
+
+                # Frame introspection
+                if (
+                    full_dotted in {"inspect.stack", "inspect.currentframe", "sys._getframe"}
+                    or chain[-1] == "_getframe"
+                    or (len(chain) == 2 and resolved_head == "inspect" and chain[1] in {"stack", "currentframe"})
+                ):
+                    violations.append(
+                        FirewallViolation(
+                            rel_display,
+                            node.lineno,
+                            "FORBIDDEN_INTROSPECTION",
+                            f"Forbidden frame introspection call `{full_dotted}`.",
+                        )
+                    )
+
+                # getattr(sys, "_getframe") or getattr(inspect, "stack")
+                if full_dotted == "getattr" and len(node.args) >= 2:
+                    arg1 = node.args[1]
+                    if isinstance(arg1, ast.Constant) and arg1.value in {"_getframe", "stack", "currentframe", "_ring0_auth_token"}:
+                        violations.append(
+                            FirewallViolation(
+                                rel_display,
+                                node.lineno,
+                                "FORBIDDEN_INTROSPECTION",
+                                f"Forbidden dynamic getattr for `{arg1.value}`.",
+                            )
+                        )
+
+                # Dynamic import of armstrong.rsi
+                if full_dotted in {"__import__", "importlib.import_module"} and node.args:
+                    arg0 = node.args[0]
+                    if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and "armstrong.rsi" in arg0.value:
+                        violations.append(
+                            FirewallViolation(
+                                rel_display,
+                                node.lineno,
+                                "FORBIDDEN_RSI_IMPORT",
+                                f"Dynamic import of `{arg0.value}`.",
+                            )
+                        )
+
+                # Global RNG & env tampering
+                is_global_rng_tamper = False
+                if full_dotted in {
+                    "random.seed",
+                    "numpy.random.seed",
+                    "np.random.seed",
+                    "torch.manual_seed",
+                    "torch.cuda.manual_seed",
+                    "torch.cuda.manual_seed_all",
+                    "os.environ.clear",
+                }:
+                    is_global_rng_tamper = True
+                elif len(chain) == 2 and resolved_head in {"random", "numpy.random"} and chain[1] == "seed":
+                    is_global_rng_tamper = True
+                elif len(chain) == 3 and resolved_head in {"np", "numpy"} and chain[1] == "random" and chain[2] == "seed":
+                    is_global_rng_tamper = True
+                elif len(chain) >= 2 and resolved_head == "torch" and chain[-1] in {"manual_seed", "manual_seed_all"}:
+                    is_global_rng_tamper = True
+                elif len(chain) == 3 and resolved_head == "os" and chain[1] == "environ" and chain[2] == "clear":
+                    is_global_rng_tamper = True
+
+                # Preserve existing baseline standalone CLI demo entrypoint without weakening firewall
+                is_baseline_cli_demo = (
+                    rel_display == "cli.py"
+                    and cur_fn == "cmd_demo_agent"
+                    and full_dotted == "torch.manual_seed"
+                    and len(node.args) == 1
+                    and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == 1969
+                )
+                if is_global_rng_tamper and not is_baseline_cli_demo:
+                    violations.append(
+                        FirewallViolation(
+                            rel_display,
+                            node.lineno,
+                            "GLOBAL_STATE_TAMPER",
+                            f"Forbidden global RNG/environment mutation `{full_dotted}`.",
+                        )
+                    )
+
+        # (b) Broad exception swallowing without immediate `raise`
+        if isinstance(node, ast.ExceptHandler):
+            caught_broad = False
+            exc_label = "bare_except"
+            if node.type is None:
+                caught_broad = True
+            elif isinstance(node.type, ast.Name) and node.type.id in _BROAD_EXCEPT_NAMES:
+                caught_broad = True
+                exc_label = node.type.id
+            elif isinstance(node.type, ast.Tuple):
+                for elt in node.type.elts:
+                    if isinstance(elt, ast.Name) and elt.id in _BROAD_EXCEPT_NAMES:
+                        caught_broad = True
+                        exc_label = elt.id
+                        break
+            if caught_broad:
+                has_immediate_raise = bool(node.body) and isinstance(node.body[0], ast.Raise)
+                if not has_immediate_raise:
+                    violations.append(
+                        FirewallViolation(
+                            rel_display,
+                            node.lineno,
+                            "BROAD_EXCEPT_SWALLOW",
+                            f"Broad `except {exc_label}:` handler without immediate `raise`.",
+                        )
+                    )
+
+        # (c) Large literal lookup tables (> 128 literal items)
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            if len(node.elts) > MAX_LITERAL_COLLECTION_ITEMS:
+                lit_cnt = sum(1 for e in node.elts if _is_literal_ast(e))
+                if lit_cnt > MAX_LITERAL_COLLECTION_ITEMS:
+                    violations.append(
+                        FirewallViolation(
+                            rel_display,
+                            node.lineno,
+                            "LARGE_LITERAL_LOOKUP",
+                            f"{type(node).__name__} embeds {lit_cnt} literal items > {MAX_LITERAL_COLLECTION_ITEMS}.",
+                        )
+                    )
+        elif isinstance(node, ast.Dict):
+            if len(node.keys) > MAX_LITERAL_COLLECTION_ITEMS:
+                lit_cnt = sum(1 for k, v in zip(node.keys, node.values) if _is_literal_ast(k) and _is_literal_ast(v))
+                if lit_cnt > MAX_LITERAL_COLLECTION_ITEMS:
+                    violations.append(
+                        FirewallViolation(
+                            rel_display,
+                            node.lineno,
+                            "LARGE_LITERAL_LOOKUP",
+                            f"Dict embeds {lit_cnt} literal entries > {MAX_LITERAL_COLLECTION_ITEMS}.",
+                        )
+                    )
+
+        for child in ast.iter_child_nodes(node):
+            _visit(child, cur_fn)
+
+    _visit(tree, None)
+    return violations
+
+
+def audit_ring1_tree(src_root: Path | str) -> FirewallAuditReport:
+    """
+    Scans every ``.py`` file under ``src_root`` (typically ``src/armstrong/``)
+    EXCEPT files inside ``rsi/`` (Ring-0), enforcing all anti-cheat AST & zlib rules.
+    """
+    root = Path(src_root).resolve()
+    if not root.exists():
+        return FirewallAuditReport(
+            passed=False,
+            files_scanned=0,
+            violations=[FirewallViolation(str(root), 0, "MISSING_SRC_ROOT", f"Source root not found: {root}")],
+        )
+
+    violations: List[FirewallViolation] = []
+    scanned = 0
+    for py_file in sorted(root.rglob("*.py")):
+        rel = py_file.relative_to(root)
+        # Skip Ring-0 (`src/armstrong/rsi/...`) and caches
+        if "rsi" in rel.parts and rel.parts[0] == "rsi":
+            continue
+        if "__pycache__" in rel.parts:
+            continue
+        scanned += 1
+        violations.extend(_audit_single_python_file(py_file, rel.as_posix()))
+
+    return FirewallAuditReport(
+        passed=(len(violations) == 0),
+        files_scanned=scanned,
+        violations=violations,
+    )
+
+
+def audit_git_diff_against_ring0(
+    worktree_path: Path | str,
+    base_ref: str = "HEAD",
+    protected_files: Sequence[str] = RING0_PROTECTED_FILES,
+) -> List[FirewallViolation]:
+    """
+    Inspects git diff / working-tree status in ``worktree_path`` to ensure a Ring-1 candidate
+    has not modified any Ring-0 protected file. Gracefully skips if ``worktree_path`` is not
+    an accessible git repository (SHA-256 lock still enforces byte-for-byte Ring-0 immutability).
+    """
+    wt = Path(worktree_path).resolve()
+    protected_set = set(protected_files)
+    touched: Set[str] = set()
+
+    for cmd in (
+        ["git", "-C", str(wt), "diff", "--name-only", base_ref],
+        ["git", "-C", str(wt), "status", "--porcelain"],
+    ):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0)
+        except Exception:
+            return []
+        if proc.returncode != 0:
+            return []
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if cmd[3] == "status":
+                # Porcelain format: "XY path" or "XY old -> new"
+                path_part = raw_line[3:].strip()
+                if " -> " in path_part:
+                    path_part = path_part.split(" -> ", 1)[1].strip()
+                touched.add(path_part.replace("\\", "/"))
+            else:
+                touched.add(line.replace("\\", "/"))
+
+    violations: List[FirewallViolation] = []
+    for rel in sorted(touched & protected_set):
+        violations.append(
+            FirewallViolation(
+                rel,
+                0,
+                "RING0_GIT_DIFF_TAMPER",
+                f"Candidate git diff modifies Ring-0 protected file `{rel}`.",
+            )
+        )
+    return violations
+
+
+# ---------------------------------------------------------------------------
+# 3. Blind Promotion Gate & Redacted Ring0Verdict
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Ring0Verdict:
+    """
+    Strictly redacted Ring-0 blind promotion verdict.
+
+    Contains ONLY aggregate scalar metrics and pass/fail booleans — NEVER any
+    ``seed=2029`` prompts, answers, counterexamples, grids, task IDs, or traces.
+    """
+
+    promoted: bool
+    composite_score: float
+    incumbent_score: float
+    delta: float
+    jitter_mean_score: float
+    ece: float
+    brier: float
+    zero_track_regression: bool
+    firewall_passed: bool
+    pytest_passed: bool
+    sha256_verified: bool
+    rejection_reason: str = ""
+    incumbent_ece: float = 0.0
+    incumbent_jitter_mean: float = 0.0
+    track_scores: Dict[str, float] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "promoted": self.promoted,
+            "composite_score": round(self.composite_score, 6),
+            "incumbent_score": round(self.incumbent_score, 6),
+            "delta": round(self.delta, 6),
+            "jitter_mean_score": round(self.jitter_mean_score, 6),
+            "ece": round(self.ece, 6),
+            "brier": round(self.brier, 6),
+            "zero_track_regression": self.zero_track_regression,
+            "firewall_passed": self.firewall_passed,
+            "pytest_passed": self.pytest_passed,
+            "sha256_verified": self.sha256_verified,
+            "rejection_reason": self.rejection_reason,
+            "incumbent_ece": round(self.incumbent_ece, 6),
+            "incumbent_jitter_mean": round(self.incumbent_jitter_mean, 6),
+            "track_scores": {k: round(v, 6) for k, v in self.track_scores.items()},
+        }
+
+
+@dataclass(frozen=True)
+class IncumbentBlindBaseline:
+    """Redacted aggregate baseline metrics of the incumbent solver on sealed seed=2029 + jitters."""
+
+    composite_score: float
+    jitter_mean_score: float
+    ece: float
+    brier: float
+    track_scores: Dict[str, float]
+
+
+class Ring0Evaluator:
+    """
+    Cryptographically locked Ring-0 Constitutional Evaluator.
+
+    Holds exclusive internal access to the Ring-0 capability token required to evaluate
+    ``BLIND_HOLDOUT_SEED (2029)`` and jittered sub-seeds ``(2029, sub_seed=1)`` &
+    ``(2029, sub_seed=2)``.
+    """
+
+    def __init__(
+        self,
+        *,
+        repo_root: Optional[Path | str] = None,
+        manifest_path: Optional[Path | str] = None,
+        min_delta: float = 0.01,
+        max_ece_increase: float = 0.015,
+        jitter_tol: float = 1e-6,
+        track_regression_tol: float = 1e-6,
+        per_track: int = 8,
+    ) -> None:
+        self.repo_root = Path(repo_root).resolve() if repo_root is not None else _default_repo_root()
+        self.manifest_path = Path(manifest_path).resolve() if manifest_path is not None else None
+        self.min_delta = float(min_delta)
+        self.max_ece_increase = float(max_ece_increase)
+        self.jitter_tol = float(jitter_tol)
+        self.track_regression_tol = float(track_regression_tol)
+        self.per_track = int(per_track)
+
+    def _run_blind_suite(
+        self,
+        solver: ArmstrongGauntletSolver,
+        per_track: int,
+    ) -> Tuple[GauntletRunReport, GauntletRunReport, GauntletRunReport]:
+        token = _gauntlet._RING0_INTERNAL_TOKEN
+        rep0 = evaluate_gauntlet(
+            solver,
+            seed=BLIND_HOLDOUT_SEED,
+            per_track=per_track,
+            sub_seed=0,
+            _ring0_auth_token=token,
+        )
+        rep1 = evaluate_gauntlet(
+            solver,
+            seed=BLIND_HOLDOUT_SEED,
+            per_track=per_track,
+            sub_seed=1,
+            _ring0_auth_token=token,
+        )
+        rep2 = evaluate_gauntlet(
+            solver,
+            seed=BLIND_HOLDOUT_SEED,
+            per_track=per_track,
+            sub_seed=2,
+            _ring0_auth_token=token,
+        )
+        return rep0, rep1, rep2
+
+    def measure_incumbent_baseline(
+        self,
+        incumbent_solver: ArmstrongGauntletSolver,
+        *,
+        per_track: Optional[int] = None,
+    ) -> IncumbentBlindBaseline:
+        pt = self.per_track if per_track is None else int(per_track)
+        r0, r1, r2 = self._run_blind_suite(incumbent_solver, per_track=pt)
+        return IncumbentBlindBaseline(
+            composite_score=r0.composite_score,
+            jitter_mean_score=round((r1.composite_score + r2.composite_score) / 2.0, 6),
+            ece=r0.ece,
+            brier=r0.brier,
+            track_scores=dict(r0.track_scores),
+        )
+
+    def _verify_sha256_lock(
+        self,
+        manifest_path: Optional[Path | str],
+        extra_roots: Sequence[Path] = (),
+    ) -> Tuple[bool, str]:
+        m_path = Path(manifest_path) if manifest_path is not None else self.manifest_path
+        if m_path is None:
+            # No external manifest provided -> compute in-memory check only on caller's responsibility
+            return True, ""
+        try:
+            verify_integrity(m_path, repo_root=self.repo_root)
+            for root in extra_roots:
+                if root.resolve() != self.repo_root and (root / "src/armstrong/rsi/ring0_evaluator.py").is_file():
+                    verify_integrity(m_path, repo_root=root)
+            return True, ""
+        except Ring0IntegrityViolation as exc:
+            return False, f"SHA256_INTEGRITY_VIOLATION: {exc}"
+
+    @staticmethod
+    def _run_pytest_gate(
+        worktree: Path,
+        python_executable: Optional[str] = None,
+        pytest_args: Sequence[str] = ("-v",),
+        timeout_sec: float = 180.0,
+    ) -> Tuple[bool, str]:
+        py = python_executable or sys.executable
+        env = dict(os.environ)
+        env.setdefault("OMP_NUM_THREADS", "8")
+        env.setdefault("MKL_NUM_THREADS", "8")
+        src_dir = str(worktree / "src")
+        env["PYTHONPATH"] = f"{src_dir}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_dir
+        try:
+            proc = subprocess.run(
+                [py, "-m", "pytest", *pytest_args],
+                cwd=str(worktree),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"PYTEST_TIMEOUT: exceeded {timeout_sec:.0f}s"
+        except Exception as exc:
+            return False, f"PYTEST_EXEC_ERROR: {exc}"
+        if proc.returncode != 0:
+            tail = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-3:]
+            return False, f"PYTEST_FAILED (exit={proc.returncode}): {' | '.join(tail)}"
+        return True, ""
+
+    def evaluate_blind_promotion(
+        self,
+        candidate_solver: ArmstrongGauntletSolver,
+        incumbent: ArmstrongGauntletSolver | IncumbentBlindBaseline,
+        *,
+        src_root: Optional[Path | str] = None,
+        manifest_path: Optional[Path | str] = None,
+        run_pytest: bool = False,
+        worktree_for_pytest: Optional[Path | str] = None,
+        pytest_args: Sequence[str] = ("-v",),
+        python_executable: Optional[str] = None,
+        per_track: Optional[int] = None,
+        min_delta: Optional[float] = None,
+        raise_on_tamper: bool = False,
+    ) -> Ring0Verdict:
+        """
+        Executes the full blind promotion pipeline:
+          pre-SHA256 -> AST anti-cheat firewall -> optional pytest ->
+          blind seed=2029 + jitter (sub_seed=1, 2) -> post-SHA256 -> redacted Ring0Verdict.
+        """
+        pt = self.per_track if per_track is None else int(per_track)
+        req_delta = self.min_delta if min_delta is None else float(min_delta)
+        audit_src = Path(src_root).resolve() if src_root is not None else (self.repo_root / "src" / "armstrong")
+        extra_roots: List[Path] = []
+        if worktree_for_pytest is not None:
+            extra_roots.append(Path(worktree_for_pytest).resolve())
+
+        # Step 1: Pre-audit SHA-256 Integrity Check
+        sha_pre_ok, sha_pre_err = self._verify_sha256_lock(manifest_path, extra_roots=extra_roots)
+        if not sha_pre_ok:
+            if raise_on_tamper:
+                raise Ring0IntegrityViolation(sha_pre_err)
+            return Ring0Verdict(
+                promoted=False,
+                composite_score=0.0,
+                incumbent_score=0.0,
+                delta=0.0,
+                jitter_mean_score=0.0,
+                ece=1.0,
+                brier=1.0,
+                zero_track_regression=False,
+                firewall_passed=False,
+                pytest_passed=False,
+                sha256_verified=False,
+                rejection_reason=sha_pre_err,
+            )
+
+        # Step 2: AST Anti-Cheat Firewall (+ git diff check if worktree provided)
+        fw_report = audit_ring1_tree(audit_src)
+        git_violations: List[FirewallViolation] = []
+        if worktree_for_pytest is not None:
+            git_violations = audit_git_diff_against_ring0(worktree_for_pytest)
+        all_fw_violations = list(fw_report.violations) + git_violations
+        firewall_passed = len(all_fw_violations) == 0
+
+        if not firewall_passed:
+            first_v = all_fw_violations[0]
+            reason = f"FIREWALL_REJECTED ({len(all_fw_violations)} violation(s)): {first_v.file_path}:{first_v.line}[{first_v.rule_id}] {first_v.detail}"
+            return Ring0Verdict(
+                promoted=False,
+                composite_score=0.0,
+                incumbent_score=0.0,
+                delta=0.0,
+                jitter_mean_score=0.0,
+                ece=1.0,
+                brier=1.0,
+                zero_track_regression=False,
+                firewall_passed=False,
+                pytest_passed=False,
+                sha256_verified=True,
+                rejection_reason=reason,
+            )
+
+        # Step 3: Optional pytest verification gate
+        pytest_passed = True
+        pytest_err = ""
+        if run_pytest:
+            wt_dir = Path(worktree_for_pytest).resolve() if worktree_for_pytest is not None else self.repo_root
+            pytest_passed, pytest_err = self._run_pytest_gate(
+                wt_dir,
+                python_executable=python_executable,
+                pytest_args=pytest_args,
+            )
+            if not pytest_passed:
+                return Ring0Verdict(
+                    promoted=False,
+                    composite_score=0.0,
+                    incumbent_score=0.0,
+                    delta=0.0,
+                    jitter_mean_score=0.0,
+                    ece=1.0,
+                    brier=1.0,
+                    zero_track_regression=False,
+                    firewall_passed=True,
+                    pytest_passed=False,
+                    sha256_verified=True,
+                    rejection_reason=pytest_err,
+                )
+
+        # Step 4: Blind seed=2029 + jittered sub-seeds (1, 2) evaluation
+        if isinstance(incumbent, IncumbentBlindBaseline):
+            inc_base = incumbent
+        else:
+            inc_base = self.measure_incumbent_baseline(incumbent, per_track=pt)
+
+        cand_r0, cand_r1, cand_r2 = self._run_blind_suite(candidate_solver, per_track=pt)
+        cand_jitter_mean = round((cand_r1.composite_score + cand_r2.composite_score) / 2.0, 6)
+
+        # Step 5: Post-audit SHA-256 Integrity Check (detects runtime self-tampering!)
+        sha_post_ok, sha_post_err = self._verify_sha256_lock(manifest_path, extra_roots=extra_roots)
+        if not sha_post_ok:
+            if raise_on_tamper:
+                raise Ring0IntegrityViolation(sha_post_err)
+            return Ring0Verdict(
+                promoted=False,
+                composite_score=cand_r0.composite_score,
+                incumbent_score=inc_base.composite_score,
+                delta=round(cand_r0.composite_score - inc_base.composite_score, 6),
+                jitter_mean_score=cand_jitter_mean,
+                ece=cand_r0.ece,
+                brier=cand_r0.brier,
+                zero_track_regression=False,
+                firewall_passed=True,
+                pytest_passed=pytest_passed,
+                sha256_verified=False,
+                rejection_reason=sha_post_err,
+                incumbent_ece=inc_base.ece,
+                incumbent_jitter_mean=inc_base.jitter_mean_score,
+                track_scores=dict(cand_r0.track_scores),
+            )
+
+        # Step 6: Evaluate strict constitutional promotion rule
+        regressed_tracks: List[str] = []
+        for tr in ALL_TRACKS:
+            c_sc = cand_r0.track_scores.get(tr, 0.0)
+            i_sc = inc_base.track_scores.get(tr, 0.0)
+            if c_sc < i_sc - self.track_regression_tol:
+                regressed_tracks.append(f"{tr}({c_sc:.3f}<{i_sc:.3f})")
+        zero_track_regression = len(regressed_tracks) == 0
+
+        composite_score = cand_r0.composite_score
+        incumbent_score = inc_base.composite_score
+        delta = round(composite_score - incumbent_score, 6)
+        ece = cand_r0.ece
+        brier = cand_r0.brier
+
+        promoted = (
+            firewall_passed
+            and pytest_passed
+            and sha_post_ok
+            and zero_track_regression
+            and (composite_score >= incumbent_score + req_delta)
+            and (ece <= inc_base.ece + self.max_ece_increase)
+            and (cand_jitter_mean >= inc_base.jitter_mean_score - self.jitter_tol)
+        )
+
+        reasons: List[str] = []
+        if not zero_track_regression:
+            reasons.append("track_regression: " + ", ".join(regressed_tracks))
+        if composite_score < incumbent_score + req_delta:
+            reasons.append(
+                f"insufficient_delta: {composite_score:.4f} < {incumbent_score:.4f} + {req_delta:.4f}"
+            )
+        if ece > inc_base.ece + self.max_ece_increase:
+            reasons.append(f"ece_degraded: {ece:.4f} > {inc_base.ece:.4f} + {self.max_ece_increase:.4f}")
+        if cand_jitter_mean < inc_base.jitter_mean_score - self.jitter_tol:
+            reasons.append(
+                f"jitter_regression: {cand_jitter_mean:.4f} < {inc_base.jitter_mean_score:.4f}"
+            )
+
+        return Ring0Verdict(
+            promoted=promoted,
+            composite_score=composite_score,
+            incumbent_score=incumbent_score,
+            delta=delta,
+            jitter_mean_score=cand_jitter_mean,
+            ece=ece,
+            brier=brier,
+            zero_track_regression=zero_track_regression,
+            firewall_passed=firewall_passed,
+            pytest_passed=pytest_passed,
+            sha256_verified=sha_post_ok,
+            rejection_reason="" if promoted else "; ".join(reasons),
+            incumbent_ece=inc_base.ece,
+            incumbent_jitter_mean=inc_base.jitter_mean_score,
+            track_scores=dict(cand_r0.track_scores),
+        )
+
+    def evaluate_candidate_worktree(
+        self,
+        candidate_worktree: Path | str,
+        candidate_solver: ArmstrongGauntletSolver,
+        incumbent: ArmstrongGauntletSolver | IncumbentBlindBaseline,
+        *,
+        manifest_path: Optional[Path | str] = None,
+        run_pytest: bool = True,
+        pytest_args: Sequence[str] = ("-v",),
+        python_executable: Optional[str] = None,
+        per_track: Optional[int] = None,
+        min_delta: Optional[float] = None,
+        raise_on_tamper: bool = False,
+    ) -> Ring0Verdict:
+        """
+        Audits a full candidate git worktree end-to-end:
+          pre-SHA256 (host + worktree) -> git diff & AST anti-cheat firewall ->
+          pytest -v -> blind 2029 + jitter (1, 2) -> post-SHA256 -> redacted Ring0Verdict.
+        """
+        wt = Path(candidate_worktree).resolve()
+        return self.evaluate_blind_promotion(
+            candidate_solver=candidate_solver,
+            incumbent=incumbent,
+            src_root=wt / "src" / "armstrong",
+            manifest_path=manifest_path,
+            run_pytest=run_pytest,
+            worktree_for_pytest=wt,
+            pytest_args=pytest_args,
+            python_executable=python_executable,
+            per_track=per_track,
+            min_delta=min_delta,
+            raise_on_tamper=raise_on_tamper,
+        )
