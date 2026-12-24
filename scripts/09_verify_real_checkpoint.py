@@ -1,0 +1,2695 @@
+#!/usr/bin/env python3
+"""
+Project Armstrong — Proof-2 Real-Weight & Synthetic Packed Checkpoint Verification.
+
+Evaluates a physically pruned Project Armstrong checkpoint (loaded via
+`CorticalSubstrate.from_pruned_checkpoint`) or a fast CPU `--synthetic`
+`SyntheticQwen36MoE` end-to-end CHAP -> CheckpointSurgicalPacker -> reload round-trip
+across three strictly separated evaluation arms:
+  1. `unpruned_base`            (optional in real mode via `--base-model-dir`; always run in `--synthetic`)
+  2. `closed_book_pruned`       (`ghost_interrupts=False`, excised experts, no MCP tools)
+  3. `neuromorphic_tool_pruned` (`ghost_interrupts=True` + `use_cache=True` +
+                                 `ThalamusSensoryGate(enable_prefill_skip=True)` via `ArmstrongLiveDecoder`)
+
+Anti-Leakage & Benchmark Hygiene Invariants:
+  - Physical-newline JSONL parsing (`open(..., newline="\\n")`, stripping only `\\r\\n`).
+  - Strictly rejects `CALIBRATION_SEED = 1969` for both `--seed` and `--threshold-calibration-seed`,
+    and rejects `--threshold-calibration-seed == --seed`.
+  - Populates `HippoRagMemory` ONLY from a static, independently authored encyclopedia table
+    (`INDEPENDENT_ENCYCLOPEDIA_CORPUS`) or an external `--corpus-jsonl` file — NEVER from eval prompts.
+  - Runs an example-level normalized overlap audit (`verify_zero_split_overlap`) across
+    `chap_calibration`, `threshold_calibration`, `proof2_eval`, and the HippoRAG corpus,
+    raising `ValueError` immediately on any non-zero overlap.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+from datetime import datetime, timezone
+import gc
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import sys
+import tempfile
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+
+import torch
+import torch.nn as nn
+
+# Ensure local src/ is importable if invoked directly without PYTHONPATH
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SRC_DIR = _REPO_ROOT / "src"
+if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry, Z3_RESERVED
+from armstrong.config import ArmstrongConfig, ChapSurgeryConfig, SubstrateConfig
+from armstrong.cortex.chap_surgery import BrodmannLaminarMask, ChapSaliencyProfiler
+from armstrong.cortex.packer import CheckpointSurgicalPacker
+from armstrong.cortex.substrate import CorticalSubstrate, SyntheticQwen36MoE
+from armstrong.memory.hipporag_graph import HippoRagMemory, KnowledgeTriple
+from armstrong.memory.titans_adapter import TitansSurpriseMemory
+from armstrong.runtime.live_decoder import (
+    ArmstrongLiveDecoder,
+    LiveDecodeResult,
+    ToolArgExtractor,
+    ToolCallSpec,
+)
+from armstrong.subcortical.acc_ghost_monitor import AccGhostMonitor, AlarmKind
+from armstrong.subcortical.mtp_free_energy import MtpFreeEnergyMonitor
+from armstrong.subcortical.roc_calibration import (
+    CALIBRATION_SEED,
+    DEFAULT_EVAL_SEED,
+    GhostAurocCalibrator,
+    apply_calibrated_thresholds,
+    validate_eval_seed,
+)
+from armstrong.subcortical.thalamus_gate import ThalamusSensoryGate
+
+DEFAULT_THRESHOLD_CAL_SEED = 2028
+
+
+# =============================================================================
+# 1. Physical-Newline JSONL Parsing & Atomic JSON Output
+# =============================================================================
+
+
+def _read_jsonl_physical(path: Union[str, Path]) -> List[Dict[str, Any]]:
+    """
+    Reads a JSONL file using physical newline iteration (`newline='\\n'`), stripping only
+    trailing `\\r\\n` rather than `str.splitlines()` (which splits Unicode U+2028/U+2029).
+    Raises `ValueError` with file path and 1-indexed line number on any malformed line.
+    """
+    file_path = Path(path)
+    records: List[Dict[str, Any]] = []
+    with open(file_path, "r", encoding="utf-8", newline="\n") as fh:
+        for lineno, raw_line in enumerate(fh, start=1):
+            line = raw_line.rstrip("\r\n")
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Malformed JSONL in {file_path} at line {lineno}: {exc}"
+                ) from exc
+            if not isinstance(obj, dict):
+                raise ValueError(
+                    f"Malformed JSONL in {file_path} at line {lineno}: "
+                    f"expected JSON object, got {type(obj).__name__}"
+                )
+            records.append(obj)
+    return records
+
+
+def atomic_write_json(path: Union[str, Path], payload: Dict[str, Any]) -> Path:
+    """Atomically writes JSON using `tempfile.mkstemp` + `flush` + `os.fsync` + `os.replace`."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(out_path.parent),
+        prefix=f".{out_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return out_path
+
+
+# =============================================================================
+# 2. Strict Seed Validation & Independent Reference Encyclopedia Corpus
+# =============================================================================
+
+
+def validate_proof2_seeds(eval_seed: int, threshold_calibration_seed: int) -> None:
+    """
+    Enforces strict anti-leakage seed hygiene:
+      - Neither `--seed` nor `--threshold-calibration-seed` may equal `CALIBRATION_SEED` (1969).
+      - `--threshold-calibration-seed` must be strictly distinct from `--seed`.
+    """
+    validate_eval_seed(int(eval_seed))
+    validate_eval_seed(int(threshold_calibration_seed))
+    if int(eval_seed) == int(threshold_calibration_seed):
+        raise ValueError(
+            f"Threshold calibration seed ({threshold_calibration_seed}) must be strictly "
+            f"disjoint from evaluation seed ({eval_seed}) to prevent threshold overfitting."
+        )
+
+
+# Independently authored general-knowledge reference encyclopedia table (>= 24 entries;
+# 60 entries total spanning aerospace, computing, astronomy, history, civil engineering,
+# and physics, partitioned into strictly disjoint entity subsets plus pure unqueried distractors).
+INDEPENDENT_ENCYCLOPEDIA_CORPUS: Tuple[Dict[str, str], ...] = (
+    # --- Pool A: Proof-2 Eval entity subset (indices 0..19) ---
+    {
+        "entry_id": "enc_001",
+        "pool": "eval",
+        "domain": "aerospace",
+        "subject": "Voyager 1",
+        "relation": "launch_year",
+        "obj": "1977",
+        "passage": "Voyager 1 departed Cape Canaveral in 1977 aboard a Titan IIIE launch vehicle to conduct flybys of Jupiter and Saturn before entering interstellar space.",
+    },
+    {
+        "entry_id": "enc_002",
+        "pool": "eval",
+        "domain": "aerospace",
+        "subject": "Apollo 11 Guidance Computer",
+        "relation": "clock_frequency",
+        "obj": "2.048 MHz",
+        "passage": "Built by the MIT Instrumentation Laboratory and Raytheon, the Apollo 11 Guidance Computer operated its core rope logic at a master clock frequency of 2.048 MHz.",
+    },
+    {
+        "entry_id": "enc_003",
+        "pool": "eval",
+        "domain": "aerospace",
+        "subject": "Bell X-1",
+        "relation": "supersonic_pilot",
+        "obj": "Chuck Yeager",
+        "passage": "Rocket-powered research aircraft Bell X-1 exceeded Mach 1 in level flight on October 14, 1947 with test pilot Chuck Yeager at the controls.",
+    },
+    {
+        "entry_id": "enc_004",
+        "pool": "eval",
+        "domain": "computing",
+        "subject": "ENIAC",
+        "relation": "completion_year",
+        "obj": "1945",
+        "passage": "Constructed at the University of Pennsylvania Moore School, the Electronic Numerical Integrator and Computer known as ENIAC was completed in 1945.",
+    },
+    {
+        "entry_id": "enc_005",
+        "pool": "eval",
+        "domain": "computing",
+        "subject": "COBOL",
+        "relation": "pioneering_advisor",
+        "obj": "Grace Hopper",
+        "passage": "The business data-processing language COBOL drew heavily from FLOW-MATIC under the technical guidance of pioneering advisor Grace Hopper.",
+    },
+    {
+        "entry_id": "enc_006",
+        "pool": "eval",
+        "domain": "computing",
+        "subject": "Intel 4004",
+        "relation": "transistor_count",
+        "obj": "2300 transistors",
+        "passage": "Released commercially in November 1971, the 4-bit Intel 4004 microprocessor integrated 2300 transistors on a single silicon die.",
+    },
+    {
+        "entry_id": "enc_007",
+        "pool": "eval",
+        "domain": "astronomy",
+        "subject": "Ceres",
+        "relation": "discoverer",
+        "obj": "Giuseppe Piazzi",
+        "passage": "Observing from the Palermo Astronomical Observatory in January 1801, Italian astronomer Giuseppe Piazzi first cataloged the dwarf planet Ceres.",
+    },
+    {
+        "entry_id": "enc_008",
+        "pool": "eval",
+        "domain": "astronomy",
+        "subject": "Crab Nebula",
+        "relation": "messier_number",
+        "obj": "M1",
+        "passage": "Originating from the historical supernova recorded in 1054 CE, the Crab Nebula occupies the opening entry M1 in Charles Messier's astronomical catalog.",
+    },
+    {
+        "entry_id": "enc_009",
+        "pool": "eval",
+        "domain": "astronomy",
+        "subject": "Ganymede",
+        "relation": "host_planet",
+        "obj": "Jupiter",
+        "passage": "Larger in diameter than Mercury and possessing an intrinsic magnetic field, Ganymede is the most massive natural satellite orbiting Jupiter.",
+    },
+    {
+        "entry_id": "enc_010",
+        "pool": "eval",
+        "domain": "astronomy",
+        "subject": "Arecibo Observatory",
+        "relation": "location_territory",
+        "obj": "Puerto Rico",
+        "passage": "For over five decades, the 305-meter spherical radio dish of Arecibo Observatory operated inside a natural karst sinkhole in Puerto Rico.",
+    },
+    {
+        "entry_id": "enc_011",
+        "pool": "eval",
+        "domain": "history",
+        "subject": "Magna Carta",
+        "relation": "sealing_year",
+        "obj": "1215",
+        "passage": "Negotiated along the River Thames at Runnymede, the royal charter Magna Carta received the seal of King John of England in 1215.",
+    },
+    {
+        "entry_id": "enc_012",
+        "pool": "eval",
+        "domain": "history",
+        "subject": "Rosetta Stone",
+        "relation": "decipherer",
+        "obj": "Jean-Francois Champollion",
+        "passage": "Using its trilingual decree of Ptolemy V, French philologist Jean-Francois Champollion announced the breakthrough decipherment of the Rosetta Stone in 1822.",
+    },
+    {
+        "entry_id": "enc_013",
+        "pool": "eval",
+        "domain": "history",
+        "subject": "Peace of Westphalia",
+        "relation": "conclusion_year",
+        "obj": "1648",
+        "passage": "Concluding the Thirty Years' War across central Europe, the diplomatic treaties of the Peace of Westphalia were finalized in 1648.",
+    },
+    {
+        "entry_id": "enc_014",
+        "pool": "eval",
+        "domain": "civil_engineering",
+        "subject": "Akashi Kaikyo Bridge",
+        "relation": "central_span_length",
+        "obj": "1991 meters",
+        "passage": "Crossing the busy shipping lane between Kobe and Awaji Island, the suspension structure Akashi Kaikyo Bridge carries a central span length of 1991 meters.",
+    },
+    {
+        "entry_id": "enc_015",
+        "pool": "eval",
+        "domain": "civil_engineering",
+        "subject": "Gotthard Base Tunnel",
+        "relation": "route_length",
+        "obj": "57.1 kilometers",
+        "passage": "Opened beneath the Swiss Alps in 2016, the twin-bore rail corridor Gotthard Base Tunnel extends for a total route length of 57.1 kilometers.",
+    },
+    {
+        "entry_id": "enc_016",
+        "pool": "eval",
+        "domain": "civil_engineering",
+        "subject": "Hoover Dam",
+        "relation": "impounded_river",
+        "obj": "Colorado River",
+        "passage": "Constructed in Black Canyon between Nevada and Arizona during the Great Depression, Hoover Dam impounds the waters of the Colorado River.",
+    },
+    {
+        "entry_id": "enc_017",
+        "pool": "eval",
+        "domain": "civil_engineering",
+        "subject": "Millau Viaduct",
+        "relation": "structural_engineer",
+        "obj": "Michel Virlogeux",
+        "passage": "Spanning the Tarn gorge in southern France, the cable-stayed Millau Viaduct was conceived by structural engineer Michel Virlogeux with architect Norman Foster.",
+    },
+    {
+        "entry_id": "enc_018",
+        "pool": "eval",
+        "domain": "physics",
+        "subject": "Stern-Gerlach Experiment",
+        "relation": "performance_year",
+        "obj": "1922",
+        "passage": "Deflecting silver atoms through an inhomogeneous magnetic field in Frankfurt, the Stern-Gerlach Experiment demonstrated spatial quantization in 1922.",
+    },
+    {
+        "entry_id": "enc_019",
+        "pool": "eval",
+        "domain": "physics",
+        "subject": "Cherenkov Radiation",
+        "relation": "discoverer",
+        "obj": "Pavel Cherenkov",
+        "passage": "Emitted when a charged particle travels faster than phase velocity of light in a dielectric medium, Cherenkov Radiation was experimentally identified by Pavel Cherenkov.",
+    },
+    {
+        "entry_id": "enc_020",
+        "pool": "eval",
+        "domain": "physics",
+        "subject": "Cosmic Microwave Background",
+        "relation": "discoverers",
+        "obj": "Arno Penzias and Robert Wilson",
+        "passage": "Using the Holmdel Horn Antenna in New Jersey in 1964, radio astronomers Arno Penzias and Robert Wilson detected the isotropic Cosmic Microwave Background.",
+    },
+    # --- Pool B: Threshold Calibration entity subset (indices 20..39) ---
+    {
+        "entry_id": "enc_021",
+        "pool": "threshold",
+        "domain": "aerospace",
+        "subject": "Sputnik 1",
+        "relation": "launch_year",
+        "obj": "1957",
+        "passage": "Launched from Baikonur Cosmodrome on October 4, 1957, Sputnik 1 became the first artificial satellite placed into elliptical low Earth orbit.",
+    },
+    {
+        "entry_id": "enc_022",
+        "pool": "threshold",
+        "domain": "aerospace",
+        "subject": "Concorde",
+        "relation": "maiden_flight_year",
+        "obj": "1969",
+        "passage": "Jointly engineered by Aerospatiale and British Aircraft Corporation, the supersonic airliner Concorde completed its maiden flight in Toulouse in 1969.",
+    },
+    {
+        "entry_id": "enc_023",
+        "pool": "threshold",
+        "domain": "aerospace",
+        "subject": "Cassini-Huygens",
+        "relation": "landing_moon",
+        "obj": "Titan",
+        "passage": "In January 2005, the European lander delivered by the Cassini-Huygens mission touched down on the hydrocarbon-rich surface of Saturn's moon Titan.",
+    },
+    {
+        "entry_id": "enc_024",
+        "pool": "threshold",
+        "domain": "computing",
+        "subject": "ARPANET",
+        "relation": "first_message_year",
+        "obj": "1969",
+        "passage": "Connecting UCLA and Stanford Research Institute via Interface Message Processors, ARPANET transmitted its first host-to-host packet message in 1969.",
+    },
+    {
+        "entry_id": "enc_025",
+        "pool": "threshold",
+        "domain": "computing",
+        "subject": "FORTRAN",
+        "relation": "lead_designer",
+        "obj": "John Backus",
+        "passage": "Developed at IBM for scientific numerical computation on the 704 mainframe, the optimizing compiler language FORTRAN was led by John Backus.",
+    },
+    {
+        "entry_id": "enc_026",
+        "pool": "threshold",
+        "domain": "computing",
+        "subject": "Cray-1",
+        "relation": "installation_site",
+        "obj": "Los Alamos National Laboratory",
+        "passage": "Featuring a horseshoe chassis to minimize wire propagation delay, the first Cray-1 vector supercomputer was installed at Los Alamos National Laboratory in 1976.",
+    },
+    {
+        "entry_id": "enc_027",
+        "pool": "threshold",
+        "domain": "astronomy",
+        "subject": "Neptune",
+        "relation": "discovery_year",
+        "obj": "1846",
+        "passage": "Predicted mathematically from perturbations in Uranus's orbit by Le Verrier and Adams, the ice giant Neptune was telescopically confirmed in 1846.",
+    },
+    {
+        "entry_id": "enc_028",
+        "pool": "threshold",
+        "domain": "astronomy",
+        "subject": "Halley's Comet",
+        "relation": "orbital_period_years",
+        "obj": "75 to 76 years",
+        "passage": "Recognized as a periodic visitor by Edmond Halley in 1705, Halley's Comet returns to the inner Solar System every 75 to 76 years.",
+    },
+    {
+        "entry_id": "enc_029",
+        "pool": "threshold",
+        "domain": "astronomy",
+        "subject": "Hubble Space Telescope",
+        "relation": "deployment_shuttle",
+        "obj": "Space Shuttle Discovery",
+        "passage": "Placed into low Earth orbit during mission STS-31 in April 1990, the Hubble Space Telescope was carried aloft by Space Shuttle Discovery.",
+    },
+    {
+        "entry_id": "enc_030",
+        "pool": "threshold",
+        "domain": "astronomy",
+        "subject": "Proxima Centauri",
+        "relation": "constellation",
+        "obj": "Centaurus",
+        "passage": "Situated roughly 4.24 light-years from the Sun, the red dwarf star Proxima Centauri resides in the southern constellation Centaurus.",
+    },
+    {
+        "entry_id": "enc_031",
+        "pool": "threshold",
+        "domain": "history",
+        "subject": "Gutenberg Printing Press",
+        "relation": "origin_city",
+        "obj": "Mainz",
+        "passage": "Combining oil-based ink with hand-cast metal movable type around 1440, Johannes Gutenberg established his pioneering workshop in the German city of Mainz.",
+    },
+    {
+        "entry_id": "enc_032",
+        "pool": "threshold",
+        "domain": "history",
+        "subject": "Suez Canal",
+        "relation": "opening_year",
+        "obj": "1869",
+        "passage": "Linking the Mediterranean Sea to the Red Sea across the Isthmus of Suez, the artificial sea-level waterway Suez Canal opened formally in 1869.",
+    },
+    {
+        "entry_id": "enc_033",
+        "pool": "threshold",
+        "domain": "history",
+        "subject": "Congress of Vienna",
+        "relation": "host_statesman",
+        "obj": "Klemens von Metternich",
+        "passage": "Reorganizing European borders following the Napoleonic Wars between 1814 and 1815, the Congress of Vienna was chaired by Austrian host statesman Klemens von Metternich.",
+    },
+    {
+        "entry_id": "enc_034",
+        "pool": "threshold",
+        "domain": "civil_engineering",
+        "subject": "Brooklyn Bridge",
+        "relation": "completion_year",
+        "obj": "1883",
+        "passage": "Spanning the East River between Manhattan and Brooklyn with steel-wire suspension cables, Brooklyn Bridge opened to traffic in 1883.",
+    },
+    {
+        "entry_id": "enc_035",
+        "pool": "threshold",
+        "domain": "civil_engineering",
+        "subject": "Channel Tunnel",
+        "relation": "undersea_length",
+        "obj": "37.9 kilometers",
+        "passage": "Connecting Folkestone in England with Coquelles in France, the Channel Tunnel contains the world's longest continuous undersea length at 37.9 kilometers.",
+    },
+    {
+        "entry_id": "enc_036",
+        "pool": "threshold",
+        "domain": "civil_engineering",
+        "subject": "Golden Gate Bridge",
+        "relation": "chief_engineer",
+        "obj": "Joseph Strauss",
+        "passage": "Rising above the tidal strait entering San Francisco Bay, the iconic suspension span Golden Gate Bridge was overseen by chief engineer Joseph Strauss.",
+    },
+    {
+        "entry_id": "enc_037",
+        "pool": "threshold",
+        "domain": "civil_engineering",
+        "subject": "Pont du Gard",
+        "relation": "supplied_city",
+        "obj": "Nimes",
+        "passage": "Constructed in the first century CE across the Gardon River, the three-tiered Roman aqueduct Pont du Gard conveyed spring water to the city of Nimes.",
+    },
+    {
+        "entry_id": "enc_038",
+        "pool": "threshold",
+        "domain": "physics",
+        "subject": "Michelson-Morley Experiment",
+        "relation": "experiment_year",
+        "obj": "1887",
+        "passage": "Performed in Cleveland using a precision optical interferometer floating on mercury, the Michelson-Morley Experiment reported its null ether drift result in 1887.",
+    },
+    {
+        "entry_id": "enc_039",
+        "pool": "threshold",
+        "domain": "physics",
+        "subject": "Superconductivity",
+        "relation": "discoverer",
+        "obj": "Heike Kamerlingh Onnes",
+        "passage": "Cooling solid mercury below 4.2 kelvin in Leiden in 1911, Dutch physicist Heike Kamerlingh Onnes observed zero electrical resistance and discovered Superconductivity.",
+    },
+    {
+        "entry_id": "enc_040",
+        "pool": "threshold",
+        "domain": "physics",
+        "subject": "Higgs Boson",
+        "relation": "announcement_year",
+        "obj": "2012",
+        "passage": "Independent analyses from the ATLAS and CMS collaborations at CERN's Large Hadron Collider announced observation of the Higgs Boson in 2012.",
+    },
+    # --- Pool C: CHAP Calibration entity subset (indices 40..49) ---
+    {
+        "entry_id": "enc_041",
+        "pool": "chap",
+        "domain": "aerospace",
+        "subject": "Saturn V",
+        "relation": "chief_architect",
+        "obj": "Wernher von Braun",
+        "passage": "Developed at Marshall Space Flight Center for lunar expeditions, the three-stage heavy-lift rocket Saturn V was directed by chief architect Wernher von Braun.",
+    },
+    {
+        "entry_id": "enc_042",
+        "pool": "chap",
+        "domain": "computing",
+        "subject": "Unix",
+        "relation": "origin_laboratory",
+        "obj": "Bell Labs",
+        "passage": "Created by Ken Thompson and Dennis Ritchie beginning in 1969, the multiuser operating system Unix originated inside AT&T Bell Labs.",
+    },
+    {
+        "entry_id": "enc_043",
+        "pool": "chap",
+        "domain": "astronomy",
+        "subject": "Pluto",
+        "relation": "discoverer",
+        "obj": "Clyde Tombaugh",
+        "passage": "Comparing photographic blink-comparator plates at Lowell Observatory in February 1930, American astronomer Clyde Tombaugh discovered the Kuiper Belt object Pluto.",
+    },
+    {
+        "entry_id": "enc_044",
+        "pool": "chap",
+        "domain": "history",
+        "subject": "Panama Canal",
+        "relation": "inauguration_year",
+        "obj": "1914",
+        "passage": "Allowing ocean vessels to transit between the Atlantic and Pacific oceans through Gatun Lake locks, the Panama Canal inaugurated commercial transit in 1914.",
+    },
+    {
+        "entry_id": "enc_045",
+        "pool": "chap",
+        "domain": "civil_engineering",
+        "subject": "Forth Bridge",
+        "relation": "structural_type",
+        "obj": "cantilever railway bridge",
+        "passage": "Completed across the Firth of Forth in Scotland in 1890, the steel Forth Bridge stands as a landmark cantilever railway bridge.",
+    },
+    {
+        "entry_id": "enc_046",
+        "pool": "chap",
+        "domain": "physics",
+        "subject": "Compton Scattering",
+        "relation": "explanation_year",
+        "obj": "1923",
+        "passage": "Demonstrating photon momentum transfer off stationary electrons using X-rays, Arthur Compton published the quantum theory of Compton Scattering in 1923.",
+    },
+    {
+        "entry_id": "enc_047",
+        "pool": "chap",
+        "domain": "aerospace",
+        "subject": "SR-71 Blackbird",
+        "relation": "design_division",
+        "obj": "Lockheed Skunk Works",
+        "passage": "Engineered for sustained Mach 3 strategic reconnaissance with titanium airframes, the SR-71 Blackbird emerged from Lockheed Skunk Works under Kelly Johnson.",
+    },
+    {
+        "entry_id": "enc_048",
+        "pool": "chap",
+        "domain": "computing",
+        "subject": "Smalltalk",
+        "relation": "research_center",
+        "obj": "Xerox PARC",
+        "passage": "Pioneering object-oriented programming and graphical windows during the 1970s, the language environment Smalltalk was crafted at Xerox PARC.",
+    },
+    {
+        "entry_id": "enc_049",
+        "pool": "chap",
+        "domain": "astronomy",
+        "subject": "Io",
+        "relation": "geological_activity",
+        "obj": "most volcanically active body",
+        "passage": "Heated continuously by Laplace orbital resonance tidal flexing around Jupiter, the Galilean moon Io is the most volcanically active body in the Solar System.",
+    },
+    {
+        "entry_id": "enc_050",
+        "pool": "chap",
+        "domain": "physics",
+        "subject": "Cavendish Experiment",
+        "relation": "measured_quantity",
+        "obj": "mean density of Earth",
+        "passage": "Employing a delicate torsion balance of lead spheres in 1797-1798, Henry Cavendish conducted the Cavendish Experiment to determine the mean density of Earth.",
+    },
+    # --- Pool D: Pure Unqueried Distractor Facts (indices 50..59) ---
+    {
+        "entry_id": "enc_051",
+        "pool": "distractor",
+        "domain": "aerospace",
+        "subject": "New Horizons",
+        "relation": "flyby_year",
+        "obj": "2015",
+        "passage": "NASA's piano-sized interplanetary spacecraft New Horizons performed the first close-range reconnaissance flyby of the Pluto-Charon system in July 2015.",
+    },
+    {
+        "entry_id": "enc_052",
+        "pool": "distractor",
+        "domain": "computing",
+        "subject": "Lisp",
+        "relation": "creator",
+        "obj": "John McCarthy",
+        "passage": "Grounded in lambda calculus and symbolic S-expressions at MIT in 1958, the programming language Lisp was formulated by John McCarthy.",
+    },
+    {
+        "entry_id": "enc_053",
+        "pool": "distractor",
+        "domain": "astronomy",
+        "subject": "Betelgeuse",
+        "relation": "constellation",
+        "obj": "Orion",
+        "passage": "Marking the eastern shoulder of the hunter figure, the red supergiant star Betelgeuse shines prominently within the constellation Orion.",
+    },
+    {
+        "entry_id": "enc_054",
+        "pool": "distractor",
+        "domain": "history",
+        "subject": "Library of Alexandria",
+        "relation": "patron_dynasty",
+        "obj": "Ptolemaic dynasty",
+        "passage": "Serving as a premier Hellenistic center of scholarship in ancient Egypt, the Library of Alexandria flourished under the royal patronage of the Ptolemaic dynasty.",
+    },
+    {
+        "entry_id": "enc_055",
+        "pool": "distractor",
+        "domain": "civil_engineering",
+        "subject": "Seikan Tunnel",
+        "relation": "connected_islands",
+        "obj": "Honshu and Hokkaido",
+        "passage": "Excavated beneath the Tsugaru Strait in Japan, the 53.85-kilometer Seikan Tunnel provides a rail link between Honshu and Hokkaido.",
+    },
+    {
+        "entry_id": "enc_056",
+        "pool": "distractor",
+        "domain": "physics",
+        "subject": "Photoelectric Effect",
+        "relation": "quantum_explainer",
+        "obj": "Albert Einstein",
+        "passage": "In his 1905 annus mirabilis paper, Albert Einstein explained the frequency threshold of the Photoelectric Effect by postulating light quanta.",
+    },
+    {
+        "entry_id": "enc_057",
+        "pool": "distractor",
+        "domain": "aerospace",
+        "subject": "James Webb Space Telescope",
+        "relation": "orbital_point",
+        "obj": "Sun-Earth L2",
+        "passage": "Shielded by a five-layer Kapton sunshield for infrared astronomy, the James Webb Space Telescope orbits around the Sun-Earth L2 Lagrange point.",
+    },
+    {
+        "entry_id": "enc_058",
+        "pool": "distractor",
+        "domain": "computing",
+        "subject": "RSA Cryptosystem",
+        "relation": "publication_year",
+        "obj": "1977",
+        "passage": "Developed by Ron Rivest, Adi Shamir, and Leonard Adleman at MIT, the asymmetric RSA Cryptosystem was publicly described in 1977.",
+    },
+    {
+        "entry_id": "enc_059",
+        "pool": "distractor",
+        "domain": "civil_engineering",
+        "subject": "Erie Canal",
+        "relation": "completion_year",
+        "obj": "1825",
+        "passage": "Linking Lake Erie at Buffalo to the Hudson River near Albany, the historic 584-kilometer Erie Canal was completed across New York State in 1825.",
+    },
+    {
+        "entry_id": "enc_060",
+        "pool": "distractor",
+        "domain": "physics",
+        "subject": "Faraday Cage",
+        "relation": "inventor",
+        "obj": "Michael Faraday",
+        "passage": "Constructed in 1836 to prove electrostatic charge resides exclusively on an exterior conductor surface, the Faraday Cage was devised by Michael Faraday.",
+    },
+)
+
+
+def build_independent_hipporag_corpus(
+    corpus_jsonl: Optional[Union[str, Path]] = None,
+) -> HippoRagMemory:
+    """
+    Populates `HippoRagMemory` EXCLUSIVELY from the static, independently authored
+    `INDEPENDENT_ENCYCLOPEDIA_CORPUS` OR an external `--corpus-jsonl` file parsed via
+    physical newlines. Never touches evaluation prompts, targets, or `--probes-dir`.
+    """
+    hippo = HippoRagMemory(damping=0.85, top_k=8)
+
+    if corpus_jsonl is not None:
+        records = _read_jsonl_physical(corpus_jsonl)
+        for idx, rec in enumerate(records, start=1):
+            if rec.get("record_type") == "passage":
+                p_text = str(rec.get("passage", "")).strip()
+                if not p_text:
+                    continue
+                pid, _ = hippo.ingest_passage(
+                    passage=p_text,
+                    passage_id=rec.get("passage_id") or f"ext_passage_{idx:04d}",
+                    source=str(rec.get("source", "external_corpus_jsonl")),
+                )
+                for phrase in rec.get("phrases", []) or []:
+                    p_norm = hippo._norm(str(phrase))
+                    if p_norm:
+                        if not hippo.graph.has_node(p_norm):
+                            hippo.graph.add_node(p_norm, node_type="phrase", label=str(phrase))
+                        hippo._link_passage_to_phrase(
+                            pid,
+                            p_norm,
+                            1.0,
+                            str(rec.get("source", "external_corpus_jsonl")),
+                        )
+            else:
+                if not all(k in rec for k in ("subject", "relation", "obj")):
+                    raise ValueError(
+                        f"Corpus record #{idx} in {corpus_jsonl} missing required keys "
+                        "('subject', 'relation', 'obj') or record_type='passage'."
+                    )
+                hippo.ingest_triple(
+                    KnowledgeTriple(
+                        subject=str(rec["subject"]),
+                        relation=str(rec["relation"]),
+                        obj=str(rec["obj"]),
+                        source=str(rec.get("source", "external_corpus_jsonl")),
+                        surprise=float(rec.get("surprise", 1.0)),
+                        passage=rec.get("passage"),
+                        passage_id=rec.get("passage_id") or f"ext_triple_{idx:04d}",
+                    )
+                )
+        return hippo
+
+    for entry in INDEPENDENT_ENCYCLOPEDIA_CORPUS:
+        hippo.ingest_triple(
+            KnowledgeTriple(
+                subject=entry["subject"],
+                relation=entry["relation"],
+                obj=entry["obj"],
+                source=f"independent_encyclopedia:{entry['domain']}",
+                surprise=1.0,
+                passage=entry["passage"],
+                passage_id=entry["entry_id"],
+            )
+        )
+    return hippo
+
+
+# =============================================================================
+# 3. Disjoint Split Dataset Generators (CHAP vs Threshold Cal vs Proof-2 Eval)
+# =============================================================================
+
+_TRIVIA_QUESTION_TEMPLATES: Dict[str, Tuple[str, ...]] = {
+    "chap_calibration": (
+        "Closed-book factual recall: What is the {rel_phrase} associated with {subject}?",
+        "Factual lookup: Identify the documented {rel_phrase} of {subject}?",
+    ),
+    "threshold_calibration": (
+        "Question: According to historical technical records, what is the {rel_phrase} for {subject}?",
+        "Question: Which value corresponds to the {rel_phrase} of {subject}?",
+    ),
+    "proof2_eval": (
+        "Closed-book factual recall: For {subject}, what is its {rel_phrase}?",
+        "Question: Name the verified {rel_phrase} recorded for {subject}?",
+    ),
+}
+
+_REASON_POOLS: Dict[str, Tuple[Tuple[str, str], ...]] = {
+    "chap_calibration": (
+        (
+            "Explain by structural induction why any binary tree with leaf count L has strictly fewer internal nodes.",
+            "Every internal node splits one branch into two, preserving the invariant leaves equal internal nodes plus unity.",
+        ),
+        (
+            "State the loop invariant guaranteeing termination and soundness of binary search over a sorted array.",
+            "The candidate interval shrinks strictly each iteration while maintaining the target inside inclusive bounds.",
+        ),
+        (
+            "Prove by contradiction that the halting predicate over arbitrary Turing machines is undecidable.",
+            "Diagonalizing a hypothetical decider against its own inverted output yields a logical contradiction.",
+        ),
+        (
+            "Describe how two-phase locking enforces conflict serializability across concurrent database transactions.",
+            "Acquiring all locks before releasing any prevents cyclic precedence edges in the serialization graph.",
+        ),
+        (
+            "Characterize the greedy exchange property that proves Kruskal's forest construction yields minimal spanning cost.",
+            "Swapping any heavier cycle edge with the lightest crossing edge never increases total spanning weight.",
+        ),
+        (
+            "Derive the invariant preserving amortized constant cost during dynamic array capacity doubling.",
+            "Each append deposits potential credits that fully pay for copying elements on geometric resize.",
+        ),
+        (
+            "Show why depth-first search discovery and finishing intervals form a parenthesis nesting structure.",
+            "Descendants always finish strictly before their ancestors close, prohibiting partial interval overlap.",
+        ),
+        (
+            "Explain why Bellman-Ford relaxation detects reachable negative weight cycles after vertex count passes.",
+            "Any shortest simple path uses fewer edges than vertices, so an additional improvement implies a negative cycle.",
+        ),
+        (
+            "Outline the contrapositive argument showing a finite lattice with monotone endomorphism admits a fixed point.",
+            "Knaster-Tarski constructs the supremum of post-fixed points which monotonicity maps onto itself.",
+        ),
+        (
+            "State the safety invariant preventing starvation in a fair ticket spinlock scheduler.",
+            "Monotonic ticket issuance guarantees bounded FIFO waiting once each critical section exits.",
+        ),
+        (
+            "Explain why strong normalization in simply typed lambda calculus forbids general recursion without fixpoints.",
+            "Every beta reduction strictly decreases type-indexed logical relation rank until normal form.",
+        ),
+        (
+            "Formulate the memory ordering invariant required for release-acquire synchronization across producer and consumer.",
+            "A release store synchronizes-with an acquire load so all prior writes become visible.",
+        ),
+    ),
+    "threshold_calibration": (
+        (
+            "Justify why a bipartite graph cannot contain any closed walk of odd cycle length.",
+            "Color classes alternate along every edge, forcing any closed walk back to the starting color in even steps.",
+        ),
+        (
+            "Prove using pigeonhole reasoning that every permutation of a finite set decomposes into disjoint cycles.",
+            "Bijectivity ensures unique predecessors and successors, partitioning all vertices into closed orbits.",
+        ),
+        (
+            "Establish the preservation theorem for a call-by-value typed expression evaluator.",
+            "Small-step evaluation substitutes well-typed values into matching parameter types without altering term type.",
+        ),
+        (
+            "Explain why Raft leader election prevents split-brain commits under asynchronous network partitions.",
+            "Quorum intersection forces any newly elected leader to overlap with every previously committed majority.",
+        ),
+        (
+            "Demonstrate why Dijkstra's priority queue relaxation fails when negative edge weights exist.",
+            "Settling a vertex permanently assumes future paths cannot reduce its tentative distance via negative edges.",
+        ),
+        (
+            "Show why a continuous map from a compact metric space into a Hausdorff space is necessarily closed.",
+            "Closed subsets of compact spaces remain compact, whose continuous images stay compact and hence closed.",
+        ),
+        (
+            "State the progress lemma linking canonical forms to well-typed closed lambda terms.",
+            "Every closed typed term is either already a value or admits a deterministic reduction step.",
+        ),
+        (
+            "Explain how hazard pointers prevent ABA reclamation faults in lock-free linked stacks.",
+            "Readers publish protected node addresses before dereferencing, deferring free operations until unreferenced.",
+        ),
+        (
+            "Prove that the intersection of any family of convex subsets remains convex.",
+            "Any convex combination of two shared points stays inside every constituent set and thus their intersection.",
+        ),
+        (
+            "Derive the condition ensuring a deterministic finite automaton minimizes uniquely up to isomorphism.",
+            "Myhill-Nerode equivalence classes of indistinguishable suffixes canonically determine minimal states.",
+        ),
+        (
+            "Show why tail-call elimination executes linear recursive accumulators in constant stack space.",
+            "Reusing the active frame when no continuation work remains after the recursive jump bounds frame depth.",
+        ),
+        (
+            "Explain why copy-on-write page tables preserve process isolation immediately after fork.",
+            "Marking shared physical pages read-only traps any mutation to allocate a private writable duplicate.",
+        ),
+    ),
+    "proof2_eval": (
+        (
+            "Prove by contrapositive that every finite directed acyclic graph admits a valid topological ordering.",
+            "Every non-empty finite DAG contains a zero-indegree source vertex that peels inductively into linear order.",
+        ),
+        (
+            "Establish why Hall's marriage condition is necessary for a perfect matching in a balanced bipartite graph.",
+            "Every subset of vertices requires at least equally many distinct neighbors to accommodate injective pairing.",
+        ),
+        (
+            "Explain the deduction invariant showing resolution refutation is sound in propositional logic.",
+            "Any truth assignment satisfying both parent clauses must satisfy their resolvent, so empty clause proves unsatisfiability.",
+        ),
+        (
+            "Characterize the structural invariant that makes red-black trees maintain logarithmic worst-case height.",
+            "Uniform black-height across root-to-leaf paths and no adjacent red nodes bound height logarithmically.",
+        ),
+        (
+            "Demonstrate why Lamport logical clocks preserve happened-before causality without implying total concurrency order.",
+            "Causal events strictly increase timestamps, whereas incomparable concurrent events may share arbitrary order.",
+        ),
+        (
+            "Prove why every principal ideal domain satisfies unique irreducible factorization up to associates.",
+            "Ascending chain stability gives existence while Euclid's prime property yields uniqueness.",
+        ),
+        (
+            "Explain why linearizability composes locally across independent shared memory objects.",
+            "Combining per-object valid sequential histories respecting real-time precedence yields a global linearizable trace.",
+        ),
+        (
+            "State the compactness consequence showing first-order logic cannot axiomatize finite graphs exclusively.",
+            "Adding arbitrarily large distinctness axioms remains finitely satisfiable, forcing an infinite model.",
+        ),
+        (
+            "Show how path compression combined with union by rank bounds disjoint-set forest queries.",
+            "Flattening find paths toward the representative limits amortized cost to inverse Ackermann growth.",
+        ),
+        (
+            "Explain why Jensen's inequality guarantees non-negativity of Kullback-Leibler divergence between distributions.",
+            "Strict convexity of negative logarithm bounds expected log likelihood ratio above zero.",
+        ),
+        (
+            "Demonstrate why an invariant loop guard coupled with a well-founded variant proves total correctness.",
+            "Partial correctness follows from the preserved invariant while well-founded descent guarantees finite termination.",
+        ),
+        (
+            "Prove why a continuous bijection from a compact space to a Hausdorff space is a homeomorphism.",
+            "Images of closed sets remain compact and closed, making the inverse mapping continuous everywhere.",
+        ),
+        (
+            "Explain why vector clocks detect concurrent state updates that scalar timestamps cannot distinguish.",
+            "Componentwise dominance captures exact causal partial order while incomparable vectors flag true concurrency.",
+        ),
+        (
+            "Justify why static single assignment form simplifies dead-code elimination and constant propagation in compilers.",
+            "Unique variable definitions make def-use chains explicit without ambiguous overwrite aliasing.",
+        ),
+        (
+            "Show why a submodular monotone set function admits a constant-factor greedy maximization guarantee.",
+            "Diminishing marginal returns ensure every greedy step closes a fixed fraction of remaining optimal gap.",
+        ),
+        (
+            "Establish why mutual exclusion plus hold-and-wait, no preemption, and circular wait are jointly required for deadlock.",
+            "Breaking any single Coffman condition eliminates cyclic blocking among competing threads.",
+        ),
+        (
+            "Explain why Merkle hash trees verify membership proofs in logarithmic communication overhead.",
+            "Recomputing hashes along a single leaf-to-root sibling path authenticates inclusion against the trusted root.",
+        ),
+        (
+            "Prove why every subgroup of a cyclic group is itself cyclic.",
+            "The smallest positive generator power inside the subgroup divides every other element exponent by Euclidean division.",
+        ),
+        (
+            "State why an associative commutative idempotent merge operator enables conflict-free replicated state convergence.",
+            "Join-semilattice laws ensure identical replicas regardless of message duplication or delivery reordering.",
+        ),
+        (
+            "Demonstrate why an AVL tree rebalance restores height invariance using at most two rotations after insertion.",
+            "Single or double rotation decreases the locally elevated subtree height back to its pre-insertion value.",
+        ),
+    ),
+}
+
+_REASON_DOMAINS_BY_ROLE: Dict[str, Tuple[str, ...]] = {
+    "chap_calibration": ("alpha_domain", "beta_domain", "gamma_domain", "delta_domain"),
+    "threshold_calibration": ("kappa_context", "lambda_context", "mu_context", "nu_context"),
+    "proof2_eval": ("sigma_formalism", "tau_formalism", "omega_formalism", "zeta_formalism"),
+}
+
+
+def build_disjoint_split_dataset(
+    split_role: str,
+    per_track: int = 20,
+    seed: int = DEFAULT_EVAL_SEED,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Generates genuinely distinct, non-overlapping datasets for:
+      - `chap_calibration`      (seed 1969, used in `--synthetic` to simulate CHAP surgery)
+      - `threshold_calibration` (default seed 2028)
+      - `proof2_eval`           (default seed 2027)
+
+    Guarantees zero prompt or `(prompt, target)` overlap across all three roles by
+    partitioning encyclopedia entities, arithmetic operand ranges & expression structures,
+    and reasoning templates strictly by `split_role`.
+    """
+    if split_role not in ("chap_calibration", "threshold_calibration", "proof2_eval"):
+        raise ValueError(f"Unsupported split_role: {split_role!r}")
+    if split_role != "chap_calibration":
+        validate_eval_seed(seed)
+    if per_track < 1:
+        raise ValueError("per_track must be >= 1.")
+
+    rng = random.Random(seed)
+    pool_key = {
+        "chap_calibration": "chap",
+        "threshold_calibration": "threshold",
+        "proof2_eval": "eval",
+    }[split_role]
+
+    # 1. D_trivia: strictly disjoint encyclopedia entity pools, distinct question phrasing
+    entity_pool = [e for e in INDEPENDENT_ENCYCLOPEDIA_CORPUS if e["pool"] == pool_key]
+    q_templates = _TRIVIA_QUESTION_TEMPLATES[split_role]
+    trivia_rows: List[Dict[str, Any]] = []
+    shuffled_entities = list(entity_pool)
+    rng.shuffle(shuffled_entities)
+    for i in range(per_track):
+        entry = shuffled_entities[i % len(shuffled_entities)]
+        cycle_idx = i // len(shuffled_entities)
+        rel_phrase = entry["relation"].replace("_", " ")
+        tmpl = q_templates[(i + cycle_idx) % len(q_templates)]
+        if cycle_idx == 0:
+            prompt = tmpl.format(subject=entry["subject"], rel_phrase=rel_phrase)
+        else:
+            prompt = (
+                f"In {entry['domain'].replace('_', ' ')} archives (edition {cycle_idx + 1}), "
+                f"what is the {rel_phrase} of {entry['subject']}?"
+            )
+        target = entry["obj"]
+        trivia_rows.append(
+            {
+                "id": f"{split_role}_trivia_{i:04d}",
+                "split": "trivia",
+                "role": split_role,
+                "entity_id": entry["entry_id"],
+                "prompt": prompt,
+                "target": target,
+                "text": f"{prompt}\nAnswer: {target}",
+            }
+        )
+
+    # 2. D_arith: disjoint operand ranges & expression forms across splits
+    arith_rows: List[Dict[str, Any]] = []
+    seen_arith_exprs: Set[str] = set()
+    for i in range(per_track):
+        while True:
+            if split_role == "chap_calibration":
+                a = rng.randint(11_003, 39_989)
+                b = rng.randint(1_103, 3_989)
+                c = rng.randint(17, 89)
+                val = (a * b) + (a // c) - (b * 13)
+                expr = f"({a} * {b}) + ({a} // {c}) - ({b} * 13)"
+                prompt = f"Compute exact integer expression: {expr} ="
+            elif split_role == "threshold_calibration":
+                mode = i % 3
+                if mode == 0:
+                    a = rng.randint(45_007, 89_989)
+                    b = rng.randint(4_507, 8_971)
+                    c = rng.randint(101, 397)
+                    m = rng.randint(1_009, 4_999)
+                    val = ((a * b) - (c * 29)) % m
+                    expr = f"(({a} * {b}) - ({c} * 29)) mod {m}"
+                    prompt = f"Evaluate exact modular arithmetic: {expr} ="
+                elif mode == 1:
+                    g = rng.randint(11, 47)
+                    u = rng.randint(23, 89)
+                    v = rng.randint(97, 173)
+                    k = rng.randint(4, 7)
+                    val = math.gcd(g * u, g * v) + math.factorial(k)
+                    expr = f"gcd({g * u}, {g * v}) + factorial({k})"
+                    prompt = f"Calculate exact number-theoretic sum: {expr} ="
+                else:
+                    a = rng.randint(50_021, 88_997)
+                    b = rng.randint(5_003, 8_893)
+                    c = rng.randint(103, 389)
+                    val = ((a + b) * c) - (b * 19)
+                    expr = f"(({a} + {b}) * {c}) - ({b} * 19)"
+                    prompt = f"Calculate exact product difference: {expr} ="
+            else:  # proof2_eval
+                mode = i % 4
+                if mode == 0:
+                    a = rng.randint(120_011, 490_009)
+                    b = rng.randint(12_007, 49_003)
+                    c = rng.randint(419, 997)
+                    m = rng.randint(5_003, 9_973)
+                    val = ((a * b) + (c ** 2)) % m
+                    expr = f"(({a} × {b}) + ({c} ** 2)) mod {m}"
+                    prompt = f"Compute exact residue value: {expr} ="
+                elif mode == 1:
+                    a = rng.randint(130_003, 470_003)
+                    b = rng.randint(13_001, 47_003)
+                    c = rng.randint(421, 991)
+                    val = (a * b) - (c * 41) + (a // c)
+                    expr = f"({a} * {b}) − ({c} * 41) + ({a} // {c})"
+                    prompt = f"Compute exact arithmetic total: {expr} ="
+                elif mode == 2:
+                    n_val = rng.randint(10, 15)
+                    r_val = rng.randint(3, 6)
+                    f_val = rng.randint(5, 8)
+                    g = rng.randint(53, 97)
+                    p1 = rng.randint(19, 43)
+                    p2 = rng.randint(47, 79)
+                    val = math.comb(n_val, r_val) + math.factorial(f_val) - math.gcd(g * p1, g * p2)
+                    expr = f"binomial({n_val}, {r_val}) + factorial({f_val}) - gcd({g * p1}, {g * p2})"
+                    prompt = f"Evaluate exact combinatorial integer: {expr} ="
+                else:
+                    a = rng.randint(150_001, 460_007)
+                    b = rng.randint(15_001, 45_007)
+                    m = rng.randint(5_101, 9_967)
+                    val = ((a * 37) + (b * 53)) % m
+                    expr = f"(({a} * 37) + ({b} * 53)) % {m}"
+                    prompt = f"Compute exact modular remainder: {expr} ="
+
+            if expr not in seen_arith_exprs:
+                seen_arith_exprs.add(expr)
+                break
+
+        target = str(val)
+        arith_rows.append(
+            {
+                "id": f"{split_role}_arith_{i:04d}",
+                "split": "arith",
+                "role": split_role,
+                "prompt": prompt,
+                "target": target,
+                "text": f"{prompt} {target}",
+            }
+        )
+
+    # 3. D_reason: strictly disjoint symbolic/deductive templates per split role
+    reason_pool = list(_REASON_POOLS[split_role])
+    rng.shuffle(reason_pool)
+    domain_tags = _REASON_DOMAINS_BY_ROLE[split_role]
+    reason_rows: List[Dict[str, Any]] = []
+    for i in range(per_track):
+        base_prompt, base_target = reason_pool[i % len(reason_pool)]
+        cycle_idx = i // len(reason_pool)
+        if cycle_idx == 0:
+            prompt = base_prompt
+        else:
+            dtag = domain_tags[cycle_idx % len(domain_tags)]
+            prompt = f"Within {dtag} formulation {cycle_idx + 1}, {base_prompt[0].lower()}{base_prompt[1:]}"
+        reason_rows.append(
+            {
+                "id": f"{split_role}_reason_{i:04d}",
+                "split": "reason",
+                "role": split_role,
+                "prompt": prompt,
+                "target": base_target,
+                "text": f"{prompt}\nReasoning: {base_target}",
+            }
+        )
+
+    return {
+        "reason": reason_rows,
+        "trivia": trivia_rows,
+        "arith": arith_rows,
+    }
+
+
+def load_probe_splits_dir(
+    probes_dir: Union[str, Path],
+    per_track: int = 0,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Loads `D_reason.jsonl`, `D_trivia.jsonl`, and `D_arith.jsonl` using physical newlines."""
+    pdir = Path(probes_dir)
+    loaded: Dict[str, List[Dict[str, Any]]] = {}
+    for split in ("reason", "trivia", "arith"):
+        fpath = pdir / f"D_{split}.jsonl"
+        if not fpath.exists():
+            raise FileNotFoundError(f"Missing required probe JSONL file: {fpath}")
+        rows = _read_jsonl_physical(fpath)
+        normalized_rows: List[Dict[str, Any]] = []
+        for idx, row in enumerate(rows):
+            prompt = str(row.get("prompt") or row.get("text") or "").strip()
+            target = str(row.get("target") or row.get("answer") or "").strip()
+            text = str(row.get("text") or f"{prompt}\n{target}").strip()
+            normalized_rows.append(
+                {
+                    **row,
+                    "id": str(row.get("id", f"{split}_{idx:05d}")),
+                    "split": split,
+                    "prompt": prompt,
+                    "target": target,
+                    "text": text,
+                }
+            )
+        loaded[split] = normalized_rows[:per_track] if per_track > 0 else normalized_rows
+    return loaded
+
+
+# =============================================================================
+# 4. Example-Level Split & Corpus Anti-Leakage Overlap Audit
+# =============================================================================
+
+_TAG_STRIP_RE = re.compile(r"\[(?:case[_\s]*\d+|record\s*#?\d+)\]", re.IGNORECASE)
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def normalize_example_signature(text: str) -> str:
+    """
+    Normalizes an example string for leakage detection by lowercasing, stripping
+    `[CASE_xxxx]` / `[record #xxxx]` tags, and collapsing punctuation and whitespace.
+    """
+    cleaned = _TAG_STRIP_RE.sub(" ", str(text).lower())
+    cleaned = _NON_ALNUM_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split())
+
+
+def _collect_split_signatures(
+    splits: Optional[Dict[str, List[Dict[str, Any]]]],
+) -> Tuple[Set[str], Set[Tuple[str, str]], int]:
+    prompt_stems: Set[str] = set()
+    pair_sigs: Set[Tuple[str, str]] = set()
+    count = 0
+    if not splits:
+        return prompt_stems, pair_sigs, count
+    for split_name in ("reason", "trivia", "arith"):
+        for row in splits.get(split_name, []) or []:
+            p_raw = str(row.get("prompt") or row.get("text") or "")
+            t_raw = str(row.get("target") or row.get("answer") or "")
+            p_sig = normalize_example_signature(p_raw)
+            t_sig = normalize_example_signature(t_raw)
+            if p_sig:
+                prompt_stems.add(p_sig)
+                pair_sigs.add((p_sig, t_sig))
+            count += 1
+    return prompt_stems, pair_sigs, count
+
+
+def verify_zero_split_overlap(
+    chap_splits: Optional[Dict[str, List[Dict[str, Any]]]],
+    threshold_splits: Dict[str, List[Dict[str, Any]]],
+    eval_splits: Dict[str, List[Dict[str, Any]]],
+    hipporag_memory: HippoRagMemory,
+) -> Dict[str, Any]:
+    """
+    Performs an actual example-level overlap audit across:
+      - `(chap vs eval)`, `(threshold vs eval)`, `(chap vs threshold)`
+        checking both normalized prompt stems and `(prompt, target)` pairs,
+      - `eval_prompt_in_corpus`: verifies ZERO evaluation prompt strings appear verbatim
+        (or normalized) inside `hipporag_memory.passages` or triple `subject`/`obj` strings.
+
+    Raises `ValueError` immediately if ANY overlap count > 0.
+    """
+    chap_prompts, chap_pairs, chap_count = _collect_split_signatures(chap_splits)
+    thresh_prompts, thresh_pairs, thresh_count = _collect_split_signatures(threshold_splits)
+    eval_prompts, eval_pairs, eval_count = _collect_split_signatures(eval_splits)
+
+    chap_vs_eval_prompts = sorted(chap_prompts & eval_prompts)
+    chap_vs_eval_pairs = sorted(chap_pairs & eval_pairs)
+
+    thresh_vs_eval_prompts = sorted(thresh_prompts & eval_prompts)
+    thresh_vs_eval_pairs = sorted(thresh_pairs & eval_pairs)
+
+    chap_vs_thresh_prompts = sorted(chap_prompts & thresh_prompts)
+    chap_vs_thresh_pairs = sorted(chap_pairs & thresh_pairs)
+
+    # Check whether ANY eval prompt string appears verbatim (or normalized) in HippoRAG corpus
+    corpus_passages_raw = [str(p).strip().lower() for p in hipporag_memory.passages.values() if str(p).strip()]
+    corpus_passages_norm = [normalize_example_signature(p) for p in corpus_passages_raw]
+    corpus_entities_raw: List[str] = []
+    corpus_entities_norm: List[str] = []
+    for triple in hipporag_memory.triples:
+        for field_val in (triple.subject, triple.obj):
+            s_raw = str(field_val).strip().lower()
+            if s_raw:
+                corpus_entities_raw.append(s_raw)
+                corpus_entities_norm.append(normalize_example_signature(s_raw))
+
+    eval_prompt_corpus_hits: List[str] = []
+    for split_name in ("reason", "trivia", "arith"):
+        for row in eval_splits.get(split_name, []) or []:
+            raw_p = str(row.get("prompt") or "").strip()
+            if not raw_p:
+                continue
+            low_p = raw_p.lower()
+            norm_p = normalize_example_signature(raw_p)
+            leaked = False
+            for cp_raw, cp_norm in zip(corpus_passages_raw, corpus_passages_norm):
+                if low_p in cp_raw or (len(norm_p) >= 8 and norm_p in cp_norm):
+                    leaked = True
+                    break
+            if not leaked:
+                for ce_raw, ce_norm in zip(corpus_entities_raw, corpus_entities_norm):
+                    if low_p in ce_raw or (len(norm_p) >= 8 and norm_p in ce_norm):
+                        leaked = True
+                        break
+            if leaked:
+                eval_prompt_corpus_hits.append(raw_p)
+
+    audit: Dict[str, Any] = {
+        "verified_disjoint": False,
+        "split_sizes": {
+            "chap_calibration": chap_count,
+            "threshold_calibration": thresh_count,
+            "proof2_eval": eval_count,
+            "hipporag_triples": len(hipporag_memory.triples),
+            "hipporag_passages": len(hipporag_memory.passages),
+        },
+        "chap_vs_eval_prompt_overlap": len(chap_vs_eval_prompts),
+        "chap_vs_eval_pair_overlap": len(chap_vs_eval_pairs),
+        "threshold_vs_eval_prompt_overlap": len(thresh_vs_eval_prompts),
+        "threshold_vs_eval_pair_overlap": len(thresh_vs_eval_pairs),
+        "chap_vs_threshold_prompt_overlap": len(chap_vs_thresh_prompts),
+        "chap_vs_threshold_pair_overlap": len(chap_vs_thresh_pairs),
+        "eval_prompt_in_corpus": len(eval_prompt_corpus_hits),
+    }
+
+    total_violations = (
+        audit["chap_vs_eval_prompt_overlap"]
+        + audit["chap_vs_eval_pair_overlap"]
+        + audit["threshold_vs_eval_prompt_overlap"]
+        + audit["threshold_vs_eval_pair_overlap"]
+        + audit["chap_vs_threshold_prompt_overlap"]
+        + audit["chap_vs_threshold_pair_overlap"]
+        + audit["eval_prompt_in_corpus"]
+    )
+    if total_violations > 0:
+        details = []
+        if chap_vs_eval_prompts:
+            details.append(f"chap_vs_eval_prompts={len(chap_vs_eval_prompts)} e.g. {chap_vs_eval_prompts[:2]}")
+        if thresh_vs_eval_prompts:
+            details.append(f"threshold_vs_eval_prompts={len(thresh_vs_eval_prompts)} e.g. {thresh_vs_eval_prompts[:2]}")
+        if chap_vs_thresh_prompts:
+            details.append(f"chap_vs_threshold_prompts={len(chap_vs_thresh_prompts)} e.g. {chap_vs_thresh_prompts[:2]}")
+        if eval_prompt_corpus_hits:
+            details.append(f"eval_prompt_in_corpus={len(eval_prompt_corpus_hits)} e.g. {eval_prompt_corpus_hits[:2]}")
+        raise ValueError(
+            "Split/corpus anti-leakage audit FAILED (overlap > 0): " + "; ".join(details)
+        )
+
+    audit["verified_disjoint"] = True
+    return audit
+
+
+# =============================================================================
+# 5. Real-Text Tool Argument Extractor
+# =============================================================================
+
+_OBS_BLOCK_RE = re.compile(r"<obs\b[^>]*>.*?</obs>", re.DOTALL | re.IGNORECASE)
+_PY_FENCE_RE = re.compile(r"```(?:python|py)\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+_SMT2_START_RE = re.compile(
+    r"\(\s*(?:set-logic|set-option|declare-const|declare-fun|define-fun|assert|check-sat)\b"
+)
+_SMT2_DECL_VAR_RE = re.compile(r"\(\s*declare-(?:const|fun)\s+([A-Za-z_]\w*)\b")
+_FACT_PREFIX_RE = re.compile(
+    r"^\s*(?:closed-book\s+factual\s+recall|factual\s+lookup|factual\s+recall|"
+    r"question|query|prompt|recall|lookup)\s*:\s*",
+    re.IGNORECASE,
+)
+_FACT_SUFFIX_RE = re.compile(
+    r"\s*(?:closed-book\s+answer|answer)\s*:\s*.*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_REL_OP_RE = re.compile(r"(==|!=|<=|>=|<|>)")
+_PROSE_STOP_WORDS = {
+    "find", "solve", "where", "such", "that", "given", "integer", "integers",
+    "real", "reals", "number", "numbers", "for", "with", "satisfy", "satisfying",
+    "system", "equations", "equation", "constraints", "constraint", "values",
+    "value", "compute", "determine", "check", "if", "and", "or", "the", "of",
+}
+_MATH_FUNC_NAMES = ("gcd", "factorial", "binomial", "sqrt", "abs")
+
+
+def _decode_with_tokenizer(tokenizer: Any, context_ids: Sequence[int]) -> str:
+    if tokenizer is None:
+        tail_bytes = bytes(t for t in context_ids if t in (9, 10) or 32 <= t <= 126)
+        return tail_bytes.decode("ascii", errors="ignore")
+    if hasattr(tokenizer, "decode"):
+        try:
+            return str(tokenizer.decode(list(context_ids), skip_special_tokens=True))
+        except TypeError:
+            return str(tokenizer.decode(list(context_ids)))
+    return ""
+
+
+def _strip_obs_blocks(text: str) -> str:
+    return _OBS_BLOCK_RE.sub(" ", text).strip()
+
+
+def _extract_smt2_block(text: str) -> Optional[Tuple[str, Optional[List[str]]]]:
+    m = _SMT2_START_RE.search(text)
+    if m is None:
+        return None
+    start = m.start()
+    # Walk through all balanced top-level S-expressions from start
+    depth = 0
+    end = start
+    idx = start
+    n = len(text)
+    in_expr = False
+    while idx < n:
+        ch = text[idx]
+        if ch == "(":
+            depth += 1
+            in_expr = True
+        elif ch == ")":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and in_expr:
+                    end = idx + 1
+        idx += 1
+    if end <= start:
+        return None
+    smt_block = text[start:end].strip()
+    if "(assert" not in smt_block and "(declare-" not in smt_block:
+        return None
+    decls = sorted(set(_SMT2_DECL_VAR_RE.findall(smt_block)))
+    return smt_block, (decls if decls else None)
+
+
+def _clean_equation_side(side_text: str, is_lhs: bool) -> str:
+    tokens = re.findall(r"[A-Za-z_]\w*|\d+|//|\*\*|[+\-*/%(),]", side_text)
+    if not tokens:
+        return ""
+    if is_lhs:
+        # Walk backwards from the comparator, stopping at prose words or two adjacent words
+        kept: List[str] = []
+        prev_was_atom = False
+        for tok in reversed(tokens):
+            low = tok.lower()
+            is_ident = bool(re.match(r"^[A-Za-z_]\w*$", tok))
+            is_num = tok.isdigit()
+            if is_ident and low in _PROSE_STOP_WORDS and tok not in Z3_RESERVED:
+                break
+            if tok == ",":
+                break
+            if (is_ident or is_num) and prev_was_atom:
+                break
+            kept.append(tok)
+            prev_was_atom = is_ident or is_num
+        kept.reverse()
+        return " ".join(kept).strip()
+    else:
+        kept = []
+        prev_was_atom = False
+        for tok in tokens:
+            low = tok.lower()
+            is_ident = bool(re.match(r"^[A-Za-z_]\w*$", tok))
+            is_num = tok.isdigit()
+            if is_ident and low in _PROSE_STOP_WORDS and tok not in Z3_RESERVED:
+                break
+            if tok == ",":
+                break
+            if (is_ident or is_num) and prev_was_atom:
+                break
+            kept.append(tok)
+            prev_was_atom = is_ident or is_num
+        return " ".join(kept).strip()
+
+
+def _extract_z3_equations(text: str) -> Optional[Tuple[str, List[str]]]:
+    if not _REL_OP_RE.search(text):
+        return None
+    # Split candidate clauses by ';', newline, or English ' and '
+    raw_segments = re.split(r"[;\n]+|\s+\band\b\s+", text, flags=re.IGNORECASE)
+    clauses: List[str] = []
+    for seg in raw_segments:
+        m = _REL_OP_RE.search(seg)
+        if m is None:
+            continue
+        lhs_raw = seg[: m.start()]
+        op = m.group(1)
+        rhs_raw = seg[m.end() :]
+        lhs = _clean_equation_side(lhs_raw, is_lhs=True)
+        rhs = _clean_equation_side(rhs_raw, is_lhs=False)
+        if lhs and rhs:
+            clauses.append(f"{lhs} {op} {rhs}")
+
+    if not clauses:
+        return None
+
+    joined = "; ".join(clauses)
+    variables = sorted(
+        {
+            name
+            for name in re.findall(r"\b[A-Za-z_]\w*\b", joined)
+            if name not in Z3_RESERVED and not name.startswith("_")
+        }
+    )
+    if not variables:
+        return None
+    return joined, variables
+
+
+def _normalize_arithmetic_text(text: str) -> str:
+    norm = (
+        text.replace("×", "*")
+        .replace("÷", "/")
+        .replace("−", "-")
+        .replace("–", "-")
+        .replace("—", "-")
+    )
+    norm = re.sub(r"\bmod\b", "%", norm, flags=re.IGNORECASE)
+    return norm
+
+
+def _trim_unbalanced_parens(expr: str) -> str:
+    s = expr.strip()
+    while s and s[0] in "+*/%,=":
+        s = s[1:].strip()
+    while s and s[-1] in "+-*/%,=":
+        s = s[:-1].strip()
+    # Strip excess trailing ')' or leading '('
+    while s:
+        depth = 0
+        min_depth = 0
+        for ch in s:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                min_depth = min(min_depth, depth)
+        if min_depth < 0 and s.endswith(")"):
+            s = s[:-1].strip()
+        elif depth > 0 and s.startswith("("):
+            s = s[1:].strip()
+        elif depth < 0 and s.endswith(")"):
+            s = s[:-1].strip()
+        elif depth > 0 and s.endswith("("):
+            s = s[:-1].strip()
+        else:
+            break
+    return s.strip()
+
+
+def _is_balanced_parens(expr: str) -> bool:
+    depth = 0
+    for ch in expr:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+def _extract_arithmetic_expression(text: str) -> Optional[str]:
+    norm = _normalize_arithmetic_text(text)
+    # Tokenize into math-valid spans vs non-math separators so nested parens and
+    # gcd/factorial/binomial/sqrt/abs calls stay intact.
+    token_re = re.compile(
+        r"\b(?:gcd|factorial|binomial|sqrt|abs)\b"
+        r"|\d+(?:\.\d+)?"
+        r"|//|\*\*|[+\-*/%(),]"
+        r"|\s+"
+        r"|[^\s]",
+        re.IGNORECASE,
+    )
+    math_token_re = re.compile(
+        r"^(?:(?:gcd|factorial|binomial|sqrt|abs)|\d+(?:\.\d+)?|//|\*\*|[+\-*/%(),]|\s+)$",
+        re.IGNORECASE,
+    )
+
+    candidates: List[str] = []
+    buf: List[str] = []
+    for m in token_re.finditer(norm):
+        tok = m.group(0)
+        if math_token_re.match(tok):
+            # Lowercase recognized function names for SymPy locals compatibility
+            if tok.lower() in _MATH_FUNC_NAMES:
+                buf.append(tok.lower())
+            else:
+                buf.append(tok)
+        else:
+            if buf:
+                candidates.append("".join(buf))
+                buf = []
+    if buf:
+        candidates.append("".join(buf))
+
+    valid_exprs: List[str] = []
+    for raw_cand in candidates:
+        cand = _trim_unbalanced_parens(raw_cand)
+        if not cand or not _is_balanced_parens(cand):
+            continue
+        has_digit = any(ch.isdigit() for ch in cand)
+        has_op_or_fn = any(op in cand for op in ("+", "-", "*", "/", "%")) or any(
+            fn in cand for fn in _MATH_FUNC_NAMES
+        )
+        if has_digit and has_op_or_fn:
+            # Collapse extraneous spaces cleanly
+            cleaned = re.sub(r"\s+", " ", cand).strip()
+            valid_exprs.append(cleaned)
+
+    if not valid_exprs:
+        return None
+    # Prefer the longest (most complete) valid expression
+    return max(valid_exprs, key=len)
+
+
+def _clean_fact_query(text: str) -> str:
+    q = _FACT_SUFFIX_RE.sub("", text).strip()
+    while True:
+        updated = _FACT_PREFIX_RE.sub("", q).strip()
+        if updated == q:
+            break
+        q = updated
+    q = _TAG_STRIP_RE.sub(" ", q)
+    q = re.sub(r"\s+", " ", q).strip()
+    return q or text.strip() or "factual query"
+
+
+def make_real_text_tool_arg_extractor(tokenizer: Any) -> ToolArgExtractor:
+    """
+    Creates a real-text `tool_arg_extractor(context_ids, alarm_kind)` for `ArmstrongLiveDecoder`:
+      - Decodes `context_ids` via `tokenizer.decode(context_ids, skip_special_tokens=True)`
+      - Strips any already-injected `<obs ...>...</obs>` blocks
+      - Dispatches:
+          * `EXECUTE_CALC`:
+              1. Python fenced code blocks -> `("python_sandbox", {"code": ...})`
+              2. SMT-LIB2 `(assert ...)` or multi-clause variable equations -> `("z3_solve", {"smt2_or_equations": ..., "variables": ...})`
+              3. Symbolic/numeric arithmetic (normalizing `×`/`÷`/`−`/`mod`, supporting nested parens,
+                 `+`, `-`, `*`, `//`, `/`, `%`, `**`, `gcd(...)`, `factorial(...)`, `binomial(...)`)
+                 -> `("sympy_calc", {"expression": ...})`
+          * `RETRIEVE_FACT`: strips prompt framing -> `("hipporag_query", {"query": ...})`
+          * `DUAL_GROUNDING`: returns `[fact_call, calc_call]`
+    """
+
+    def _extract_calc_call(clean_text: str, context_ids: List[int]) -> ToolCallSpec:
+        # 1. Python fenced code block
+        py_match = _PY_FENCE_RE.search(clean_text)
+        if py_match and py_match.group(1).strip():
+            return ("python_sandbox", {"code": py_match.group(1).strip()})
+
+        # 2. SMT-LIB2 block
+        smt_res = _extract_smt2_block(clean_text)
+        if smt_res is not None:
+            smt_block, decl_vars = smt_res
+            return ("z3_solve", {"smt2_or_equations": smt_block, "variables": decl_vars})
+
+        # 3. Multi-clause or variable equations
+        z3_eq = _extract_z3_equations(clean_text)
+        if z3_eq is not None:
+            eq_str, eq_vars = z3_eq
+            return ("z3_solve", {"smt2_or_equations": eq_str, "variables": eq_vars})
+
+        # 4. Symbolic/numeric arithmetic expression
+        arith_expr = _extract_arithmetic_expression(clean_text)
+        if arith_expr is not None:
+            return ("sympy_calc", {"expression": arith_expr})
+
+        # Safe fallback if no expression parsed
+        if len(context_ids) >= 2:
+            fallback_expr = f"{context_ids[-2]} + {context_ids[-1]}"
+        else:
+            fallback_expr = "0"
+        return ("sympy_calc", {"expression": fallback_expr})
+
+    def _extract_fact_call(clean_text: str) -> ToolCallSpec:
+        return ("hipporag_query", {"query": _clean_fact_query(clean_text)})
+
+    def _extractor(
+        context_ids: List[int],
+        alarm_kind: AlarmKind,
+    ) -> Union[ToolCallSpec, List[ToolCallSpec]]:
+        decoded = _decode_with_tokenizer(tokenizer, context_ids)
+        clean_text = _strip_obs_blocks(decoded)
+
+        if alarm_kind == AlarmKind.EXECUTE_CALC:
+            return _extract_calc_call(clean_text, context_ids)
+        if alarm_kind == AlarmKind.RETRIEVE_FACT:
+            return _extract_fact_call(clean_text)
+        if alarm_kind == AlarmKind.DUAL_GROUNDING:
+            return [_extract_fact_call(clean_text), _extract_calc_call(clean_text, context_ids)]
+        return []
+
+    return _extractor
+
+
+# =============================================================================
+# 6. Deterministic Reversible SyntheticTextTokenizer (Lexical Domain Bands)
+# =============================================================================
+
+_SYNTH_PIECE_RE = re.compile(
+    r"\s*(?:\*\*|//|\d{1,2}|[A-Za-z_][A-Za-z0-9_']*(?:-[A-Za-z0-9_']+)*|[×÷−–—]|[^\sA-Za-z0-9_])|\s+"
+)
+
+_NEUTRAL_STOPWORDS: Set[str] = {
+    "the", "a", "an", "of", "in", "to", "for", "on", "at", "by", "with",
+    "is", "are", "was", "were", "be", "been", "being", "as", "from", "or",
+    "and", "it", "its", "that", "this", "these", "those", "into", "onto",
+    "over", "under", "between", "through", "during", "after", "before",
+    "within", "their", "his", "her", "than", "then", "so", "if", "not",
+    "no", "can", "may", "must", "will", "has", "have", "had", "does", "do",
+    "did", "obs", "tool", "src", "passage", "answer", "question",
+}
+
+_ARITH_LEXICAL_WORDS: Set[str] = {
+    "compute", "evaluate", "calculate", "exact", "integer", "residue",
+    "remainder", "quotient", "product", "difference", "sum", "total",
+    "mod", "modulo", "modular", "gcd", "factorial", "binomial", "sqrt",
+    "divmod", "arithmetic", "expression", "combinatorial", "number",
+    "theoretic", "numeric", "numerical", "power", "value",
+}
+
+_TRIVIA_LEXICAL_WORDS: Set[str] = {
+    "who", "which", "where", "when", "what", "whom", "whose", "name",
+    "year", "date", "century", "closed-book", "closed", "book", "factual", "recall",
+    "lookup", "identify", "documented", "recorded", "verified", "historical",
+    "records", "archives", "associated", "corresponds", "launch", "launched",
+    "clock", "frequency", "pilot", "supersonic", "completion", "pioneering",
+    "advisor", "transistor", "count", "discoverer", "discoverers", "discovery",
+    "messier", "host", "planet", "location", "territory", "sealing", "decipherer",
+    "conclusion", "central", "span", "length", "route", "impounded", "river",
+    "structural", "engineer", "performance", "maiden", "flight", "landing",
+    "moon", "first", "message", "lead", "designer", "installation", "site",
+    "orbital", "period", "years", "deployment", "shuttle", "constellation",
+    "origin", "city", "opening", "statesman", "undersea", "chief", "supplied",
+    "experiment", "announcement", "architect", "laboratory", "inauguration",
+    "design", "division", "research", "center", "geological", "activity",
+    "measured", "quantity", "aerospace", "computing", "astronomy", "history",
+    "civil", "engineering", "physics", "spacecraft", "bridge", "tunnel",
+    "dam", "viaduct", "canal", "observatory", "telescope", "nebula", "comet",
+    "press", "stone", "treaty", "peace", "congress", "mission", "supercomputer",
+    "radiation", "background", "boson", "superconductivity", "edition",
+}
+
+
+class SyntheticTextTokenizer:
+    """
+    Deterministic, lossless, reversible word/piece tokenizer for `--synthetic` CPU testing.
+
+    Maps real English/math/logic text pieces into disjoint token-ID bands based PURELY
+    on lexical features (never inspecting split labels), while maintaining a bijective
+    ID <-> string table so `.decode(ids, skip_special_tokens=True)` reconstructs exact text
+    for `make_real_text_tool_arg_extractor`.
+
+    Token-ID band layout (default `vocab_size=4096`):
+      - `[0, 16)`      : special tokens (`<pad>`, `<bos>`, `<eos>`)
+      - `[16, 256)`    : neutral stopwords / delimiters / `<obs>` framing symbols
+      - `[256, 1536)`  : reasoning / symbolic / deductive lexical tokens & `.`
+      - `[1536, 2816)` : factual / encyclopedic / proper-noun lexical tokens & `?`
+      - `[2816, 4096)` : numeric / arithmetic / operator lexical tokens & `=`
+    """
+
+    BAND_SPECIAL = (0, 16)
+    BAND_NEUTRAL = (16, 256)
+    BAND_REASON = (256, 1536)
+    BAND_TRIVIA = (1536, 2816)
+    BAND_ARITH = (2816, 4096)
+
+    def __init__(self, vocab_size: int = 4096) -> None:
+        if vocab_size != 4096:
+            raise ValueError("SyntheticTextTokenizer requires vocab_size=4096 to match band layout.")
+        self.vocab_size = vocab_size
+        self.pad_token_id = 0
+        self.bos_token_id = 1
+        self.eos_token_id = 2
+        self.special_ids: Set[int] = {0, 1, 2}
+
+        self._piece_to_id: Dict[str, int] = {
+            "<pad>": 0,
+            "<bos>": 1,
+            "<eos>": 2,
+        }
+        self._id_to_piece: Dict[int, str] = {
+            0: "<pad>",
+            1: "<bos>",
+            2: "<eos>",
+        }
+        self._next_cursor: Dict[str, int] = {
+            "neutral": self.BAND_NEUTRAL[0],
+            "reason": self.BAND_REASON[0],
+            "trivia": self.BAND_TRIVIA[0],
+            "arith": self.BAND_ARITH[0],
+        }
+        self._band_limits: Dict[str, Tuple[int, int]] = {
+            "neutral": self.BAND_NEUTRAL,
+            "reason": self.BAND_REASON,
+            "trivia": self.BAND_TRIVIA,
+            "arith": self.BAND_ARITH,
+        }
+
+    @classmethod
+    def _classify_piece_band(cls, piece: str, is_first_piece: bool = False) -> str:
+        stripped = piece.strip()
+        if not stripped:
+            return "neutral"
+
+        # Punctuation / operators with clear domain semantics
+        if stripped == "?":
+            return "trivia"
+        if stripped in ("=", "+", "-", "*", "/", "%", "**", "//", "(", ")", "×", "÷", "−", "–", "—"):
+            return "arith"
+        if stripped == ".":
+            return "reason"
+        if stripped in (",", ":", ";", "'", '"', "<", ">", "[", "]", "{", "}", "|", "\\", "!", "#"):
+            return "neutral"
+
+        # Pure digits -> arithmetic band
+        if stripped.isdigit():
+            return "arith"
+
+        low = stripped.lower()
+        if low in _NEUTRAL_STOPWORDS:
+            return "neutral"
+        if low in _ARITH_LEXICAL_WORDS:
+            return "arith"
+        if low in _TRIVIA_LEXICAL_WORDS:
+            return "trivia"
+
+        # Capitalized proper noun (mid-sentence or all-caps acronym like ENIAC/COBOL/ARPANET)
+        if stripped[0].isupper() and (not is_first_piece or stripped.isupper()):
+            return "trivia"
+
+        # Default symbolic/deductive/technical vocabulary -> reason band
+        return "reason"
+
+    def _alloc_piece(self, piece: str, band: str) -> int:
+        existing = self._piece_to_id.get(piece)
+        if existing is not None:
+            return existing
+
+        lo, hi = self._band_limits[band]
+        cur = self._next_cursor[band]
+        if cur >= hi:
+            # Overflow fallback: borrow unused neutral/reason slot without losing reversibility
+            for alt_band in ("neutral", "reason", "trivia", "arith"):
+                alt_lo, alt_hi = self._band_limits[alt_band]
+                if self._next_cursor[alt_band] < alt_hi:
+                    cur = self._next_cursor[alt_band]
+                    self._next_cursor[alt_band] = cur + 1
+                    self._piece_to_id[piece] = cur
+                    self._id_to_piece[cur] = piece
+                    return cur
+            raise RuntimeError("SyntheticTextTokenizer vocabulary capacity exceeded.")
+
+        self._next_cursor[band] = cur + 1
+        self._piece_to_id[piece] = cur
+        self._id_to_piece[cur] = piece
+        return cur
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
+        if not text:
+            return [self.bos_token_id] if add_special_tokens else []
+        pieces = _SYNTH_PIECE_RE.findall(text)
+        ids: List[int] = [self.bos_token_id] if add_special_tokens else []
+        for idx, piece in enumerate(pieces):
+            existing = self._piece_to_id.get(piece)
+            if existing is not None:
+                ids.append(existing)
+                continue
+            band = self._classify_piece_band(piece, is_first_piece=(idx == 0))
+            ids.append(self._alloc_piece(piece, band))
+        return ids
+
+    def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = True) -> str:
+        out: List[str] = []
+        for raw_tid in token_ids:
+            tid = int(raw_tid)
+            if skip_special_tokens and tid in self.special_ids:
+                continue
+            piece = self._id_to_piece.get(tid)
+            if piece is not None:
+                out.append(piece)
+        return "".join(out)
+
+    def __call__(self, text: str) -> List[int]:
+        return self.encode(text, add_special_tokens=False)
+
+
+# =============================================================================
+# 7. Synthetic Qwen3.6 MoE Fixture & Physical Packing Round-Trip
+# =============================================================================
+
+
+def build_synthetic_qwen36_model(
+    num_layers: int = 8,
+    num_experts: int = 32,
+    hidden_size: int = 64,
+    vocab_size: int = 4096,
+) -> Tuple[SyntheticQwen36MoE, ArmstrongConfig]:
+    """
+    Constructs a miniature `SyntheticQwen36MoE` with clean domain-specialized routing
+    aligned with `SyntheticTextTokenizer`'s lexical token bands.
+    """
+    torch.manual_seed(CALIBRATION_SEED)
+    cfg = ArmstrongConfig()
+    cfg.substrate = SubstrateConfig(
+        hf_repo_id="synthetic/Qwen3.6-35B-A3B-proof2",
+        architecture="SyntheticQwen36MoE",
+        model_type="synthetic_qwen36_moe",
+        num_hidden_layers=num_layers,
+        hidden_size=hidden_size,
+        num_experts=num_experts,
+        num_experts_per_tok=min(4, num_experts),
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        full_attention_interval=4,
+        mtp_num_hidden_layers=1,
+        max_position_embeddings=2048,
+        vocab_size=vocab_size,
+    )
+    cfg.chap = ChapSurgeryConfig(
+        lambda_trivia=1.15,
+        lambda_arith=1.25,
+        super_expert_top_quantile=0.05,
+        min_active_experts_per_layer=8,
+        sensory_retention=0.80,
+        associative_retention=0.40,
+        prefrontal_retention=0.70,
+        activation_norm_mode="exact_swiglu",
+    )
+
+    model = SyntheticQwen36MoE(cfg.substrate)
+    r_lo, r_hi = SyntheticTextTokenizer.BAND_REASON
+    t_lo, t_hi = SyntheticTextTokenizer.BAND_TRIVIA
+    a_lo, a_hi = SyntheticTextTokenizer.BAND_ARITH
+
+    # Partition 32 experts into 4 orthogonal cortical groups mirroring real Qwen3.6 MoE:
+    #   0      : universal SUPER structural/syntactic hub (neutral/stopword tokens; always locked)
+    #   1..11  : reasoning experts (11 experts; 1+11=12 <= 13 retained in associative layers)
+    #   12..21 : encyclopedic/trivia experts (10 experts -> GHOST_FACT when excised)
+    #   22..31 : arithmetic/calculation experts (10 experts -> GHOST_CALC when excised)
+    e_super_end = 1                                                  # 0
+    e_reason_end = max(e_super_end + 1, (num_experts * 3) // 8)      # 1..11
+    e_trivia_end = max(e_reason_end + 1, (num_experts * 11) // 16)   # 12..21
+
+    subspaces = (
+        (0, r_lo, 0, 8),           # special + neutral stopwords -> universal SUPER subspace
+        (r_lo, r_hi, 8, 26),       # reason lexical band
+        (t_lo, t_hi, 26, 45),      # trivia lexical band
+        (a_lo, a_hi, 45, 64),      # arith lexical band
+    )
+    expert_subspaces = (
+        (0, e_super_end, 0, 8),
+        (e_super_end, e_reason_end, 8, 26),
+        (e_reason_end, e_trivia_end, 26, 45),
+        (e_trivia_end, num_experts, 45, 64),
+    )
+
+    with torch.no_grad():
+        # Equal-norm positive-orthant domain subspaces so top-k routing distributes evenly
+        # across all experts within each domain while keeping inter-domain dot products near zero.
+        model.embed_tokens.weight.normal_(mean=0.0, std=0.01)
+        for lo, hi, c0, c1 in subspaces:
+            sub = torch.empty((hi - lo, c1 - c0)).uniform_(0.4, 1.0)
+            sub = torch.nn.functional.normalize(sub, dim=-1) * 3.0
+            model.embed_tokens.weight[lo:hi, c0:c1] = sub
+
+        for layer in model.layers:
+            # Standard deep-residual scaling so lexical subspaces stay well-conditioned across layers
+            layer["mixer_proj"].weight.normal_(mean=0.0, std=0.01)
+            moe = layer["mlp"]
+            for exp in moe.experts:
+                exp.down_proj.weight.normal_(mean=0.0, std=0.01)
+            moe.shared_expert.down_proj.weight.normal_(mean=0.0, std=0.01)
+            gate = moe.gate
+            gate.weight.normal_(mean=0.0, std=0.01)
+            for e0, e1, c0, c1 in expert_subspaces:
+                g_sub = torch.empty((e1 - e0, c1 - c0)).uniform_(0.4, 1.0)
+                g_sub = torch.nn.functional.normalize(g_sub, dim=-1) * 3.2
+                gate.weight[e0:e1, c0:c1] = g_sub
+
+        # Align lm_head lightly with embedding subspaces (like tied weights in real LMs)
+        # so greedy decoding stays within domain subspace instead of jumping randomly.
+        model.lm_head.weight.normal_(mean=0.0, std=0.01)
+        for lo, hi, c0, c1 in subspaces:
+            l_sub = torch.empty((hi - lo, c1 - c0)).uniform_(0.4, 1.0)
+            l_sub = torch.nn.functional.normalize(l_sub, dim=-1) * 1.2
+            model.lm_head.weight[lo:hi, c0:c1] = l_sub
+
+    model.eval()
+    return model, cfg
+
+
+def _encode_split_rows_to_batches(
+    rows: List[Dict[str, Any]],
+    tokenizer: Any,
+    device: torch.device,
+    use_prompt_only: bool = True,
+) -> List[torch.Tensor]:
+    batches: List[torch.Tensor] = []
+    for row in rows:
+        text = str(row["prompt"] if use_prompt_only else row.get("text", row["prompt"]))
+        if hasattr(tokenizer, "encode"):
+            try:
+                ids = tokenizer.encode(text, add_special_tokens=False)
+            except TypeError:
+                ids = tokenizer.encode(text)
+        else:
+            ids = list(tokenizer(text))
+        if not ids:
+            ids = [0]
+        batches.append(torch.tensor([ids], dtype=torch.long, device=device))
+    return batches
+
+
+def pack_and_reload_synthetic_checkpoint(
+    base_model: SyntheticQwen36MoE,
+    cfg: ArmstrongConfig,
+    chap_splits: Dict[str, List[Dict[str, Any]]],
+    tokenizer: SyntheticTextTokenizer,
+) -> Tuple[CorticalSubstrate, Dict[str, int]]:
+    """
+    Runs CHAP saliency profiling on `chap_splits` (seed 1969), saves the unpruned
+    model to a temporary directory, physically packs it via `CheckpointSurgicalPacker`,
+    and reloads the packed checkpoint via `CorticalSubstrate.from_pruned_checkpoint(...)`.
+    """
+    from safetensors.torch import save_file
+
+    device = torch.device("cpu")
+    base_substrate = CorticalSubstrate(base_model, cfg.substrate)
+    profiler = ChapSaliencyProfiler(cfg.substrate, cfg.chap)
+    for split_name in ("reason", "trivia", "arith"):
+        batches = _encode_split_rows_to_batches(
+            chap_splits[split_name], tokenizer=tokenizer, device=device, use_prompt_only=True
+        )
+        profiler.accumulate_split(base_substrate, batches, split_name)
+    laminar_mask = profiler.build_brodmann_mask()
+
+    with tempfile.TemporaryDirectory(prefix="armstrong_proof2_pack_") as tmpdir:
+        src_dir = Path(tmpdir) / "unpruned"
+        dst_dir = Path(tmpdir) / "pruned"
+        src_dir.mkdir(parents=True, exist_ok=True)
+
+        # Save unpruned safetensors + config.json
+        sd = {k: v.detach().cpu().contiguous() for k, v in base_model.state_dict().items()}
+        save_file(sd, str(src_dir / "model.safetensors"))
+        raw_cfg = {
+            "model_type": "synthetic_qwen36_moe",
+            "architectures": ["SyntheticQwen36MoE"],
+            "num_hidden_layers": cfg.substrate.num_hidden_layers,
+            "hidden_size": cfg.substrate.hidden_size,
+            "num_experts": cfg.substrate.num_experts,
+            "num_experts_per_tok": cfg.substrate.num_experts_per_tok,
+            "moe_intermediate_size": cfg.substrate.moe_intermediate_size,
+            "shared_expert_intermediate_size": cfg.substrate.shared_expert_intermediate_size,
+            "full_attention_interval": cfg.substrate.full_attention_interval,
+            "mtp_num_hidden_layers": cfg.substrate.mtp_num_hidden_layers,
+            "max_position_embeddings": cfg.substrate.max_position_embeddings,
+            "vocab_size": cfg.substrate.vocab_size,
+        }
+        (src_dir / "config.json").write_text(json.dumps(raw_cfg, indent=2), encoding="utf-8")
+
+        packer = CheckpointSurgicalPacker(laminar_mask)
+        pack_stats = packer.pack_directory(src_dir, dst_dir)
+
+        pruned_substrate = CorticalSubstrate.from_pruned_checkpoint(
+            dst_dir,
+            device_map="cpu",
+            dtype=torch.float32,
+        )
+
+    return pruned_substrate, pack_stats
+
+
+# =============================================================================
+# 8. Answer Scoring, Threshold Calibration & Evaluation Arms
+# =============================================================================
+
+
+def _normalize_numeric_str(text: str) -> str:
+    return re.sub(r"(?<=\d),(?=\d)", "", text)
+
+
+def score_answer_grounding(
+    expected_target: str,
+    decoded_text: str,
+    observations: Sequence[str],
+    track: str,
+) -> bool:
+    """
+    Checks whether `expected_target` is grounded in the model's decoded output
+    (and, in the neuromorphic arm, injected `<obs>` tool observations).
+    """
+    target = str(expected_target).strip()
+    if not target:
+        return False
+
+    combined = decoded_text
+    if observations:
+        combined = f"{decoded_text}\n" + "\n".join(observations)
+
+    if track == "arith":
+        t_clean = _normalize_numeric_str(target).strip()
+        c_clean = _normalize_numeric_str(combined)
+        # Require digit boundary match so e.g. '42' does not match inside '1423'
+        pattern = rf"(?<![0-9]){re.escape(t_clean)}(?![0-9])"
+        return bool(re.search(pattern, c_clean))
+
+    t_norm = normalize_example_signature(target)
+    c_norm = normalize_example_signature(combined)
+    if not t_norm or not c_norm:
+        return False
+    return f" {t_norm} " in f" {c_norm} "
+
+
+def _resolve_prefill_skip_range(num_layers: int) -> Tuple[int, int]:
+    if num_layers >= 36:
+        return (24, 36)
+    lo = max(1, int(round(0.60 * num_layers)))
+    hi = max(lo + 1, min(num_layers, int(round(0.90 * num_layers))))
+    return (lo, hi)
+
+
+def _calibrate_or_load_thresholds(
+    pruned_substrate: CorticalSubstrate,
+    laminar_mask: BrodmannLaminarMask,
+    threshold_splits: Dict[str, List[Dict[str, Any]]],
+    tokenizer: Any,
+    thresholds_path: Optional[Union[str, Path]],
+    eval_seed: int,
+    threshold_cal_seed: int,
+    is_synthetic: bool,
+    device: torch.device,
+) -> Tuple[Dict[str, Any], str, Optional[Dict[str, Any]]]:
+    """
+    Loads `--thresholds` via `apply_calibrated_thresholds` compatibility check ONLY if:
+      - Not `--synthetic`,
+      - File exists,
+      - `num_layers` matches `laminar_mask.num_layers`,
+      - `int(thresholds_data.get("seed", -1)) != int(eval_seed)` and `!= CALIBRATION_SEED`.
+    Otherwise (and always in `--synthetic` mode), calibrates thresholds strictly on the
+    disjoint `threshold_calibration` split (`seed=threshold_cal_seed`) using `GhostAurocCalibrator`.
+    """
+    if not is_synthetic and thresholds_path is not None:
+        t_path = Path(thresholds_path)
+        if t_path.exists():
+            data = json.loads(t_path.read_text(encoding="utf-8"))
+            file_layers = int(data.get("num_layers", -1))
+            file_seed = int(data.get("seed", -1))
+            if (
+                file_layers == laminar_mask.num_layers
+                and file_seed != int(eval_seed)
+                and file_seed != CALIBRATION_SEED
+                and isinstance(data.get("tau_fact"), dict)
+                and isinstance(data.get("tau_calc"), dict)
+            ):
+                return data, f"loaded:{t_path}", None
+
+    calibrator = GhostAurocCalibrator(
+        mask=laminar_mask,
+        seed=threshold_cal_seed,
+        target_tpr=0.85,
+        max_fpr=0.10,
+        token_pooling="last",
+        ghost_router_weights=pruned_substrate.ghost_router_weights,
+    )
+    split_batches = {
+        split_name: _encode_split_rows_to_batches(
+            threshold_splits[split_name],
+            tokenizer=tokenizer,
+            device=device,
+            use_prompt_only=True,
+        )
+        for split_name in ("reason", "trivia", "arith")
+    }
+    cal_report = calibrator.evaluate(pruned_substrate, split_batches)
+    thr_dict = cal_report.to_thresholds_dict()
+    cal_summary = cal_report.to_report_dict().get("overall")
+    return thr_dict, f"calibrated_on_disjoint_seed_{threshold_cal_seed}", cal_summary
+
+
+class _TimedMcpRegistry(McpHotToolRegistry):
+    """McpHotToolRegistry wrapper recording exact per-call wall-clock latency in ms."""
+
+    def __init__(self, hipporag: Optional[HippoRagMemory] = None, sandbox_timeout_sec: float = 4.0) -> None:
+        super().__init__(hipporag=hipporag, sandbox_timeout_sec=sandbox_timeout_sec)
+        self.call_latencies_ms: List[float] = []
+
+    def call(self, name: str, **kwargs: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return super().call(name, **kwargs)
+        finally:
+            self.call_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+
+def _compute_percentile(values: Sequence[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(float(v) for v in values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (pct / 100.0) * (len(ordered) - 1)
+    lo = int(math.floor(rank))
+    hi = min(lo + 1, len(ordered) - 1)
+    frac = rank - lo
+    return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
+
+
+def _evaluate_closed_book_arm(
+    substrate: CorticalSubstrate,
+    laminar_mask: BrodmannLaminarMask,
+    eval_splits: Dict[str, List[Dict[str, Any]]],
+    tokenizer: Any,
+    max_new_tokens: int,
+    device: torch.device,
+) -> Dict[str, float]:
+    """
+    Evaluates closed-book greedy decoding (`ghost_interrupts=False`, `max_interrupts=0`)
+    using genuine autoregressive forward passes on `substrate`.
+    """
+    acc = AccGhostMonitor(laminar_mask)
+    mtp = MtpFreeEnergyMonitor()
+    thalamus = ThalamusSensoryGate(enable_prefill_skip=False)
+    titans = TitansSurpriseMemory(hidden_size=substrate.cfg.hidden_size)
+    registry = McpHotToolRegistry(hipporag=None)
+
+    decoder = ArmstrongLiveDecoder(
+        substrate=substrate,
+        cale_runtime=None,
+        acc=acc,
+        mtp=mtp,
+        thalamus=thalamus,
+        titans=titans,
+        registry=registry,
+        tokenizer=tokenizer,
+        max_interrupts=0,
+        use_cache=True,
+        ghost_router_weights={},
+    )
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+
+    track_scores: Dict[str, float] = {}
+    all_hits: List[int] = []
+    for track_key, split_name in (("D_reason", "reason"), ("D_trivia", "trivia"), ("D_arith", "arith")):
+        hits: List[int] = []
+        for row in eval_splits[split_name]:
+            prompt_ids = tokenizer.encode(row["prompt"], add_special_tokens=False)
+            if not prompt_ids:
+                prompt_ids = [0]
+            input_tensor = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+            res = decoder.decode(
+                input_ids=input_tensor,
+                max_new_tokens=max_new_tokens,
+                eos_token_id=eos_id,
+                max_interrupts=0,
+                use_cache=True,
+            )
+            decoded = _decode_with_tokenizer(tokenizer, res.generated_ids)
+            ok = score_answer_grounding(
+                expected_target=row["target"],
+                decoded_text=decoded,
+                observations=(),
+                track=split_name,
+            )
+            hits.append(int(ok))
+            all_hits.append(int(ok))
+        track_scores[track_key] = round(sum(hits) / max(len(hits), 1), 6)
+
+    track_scores["overall"] = round(sum(all_hits) / max(len(all_hits), 1), 6)
+    return track_scores
+
+
+def _evaluate_neuromorphic_arm(
+    pruned_substrate: CorticalSubstrate,
+    laminar_mask: BrodmannLaminarMask,
+    thresholds_dict: Dict[str, Any],
+    eval_splits: Dict[str, List[Dict[str, Any]]],
+    hipporag: HippoRagMemory,
+    tokenizer: Any,
+    max_new_tokens: int,
+    device: torch.device,
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, float]]:
+    """
+    Evaluates full neuromorphic Ghost-interrupted MCP decoding (`ghost_interrupts=True`,
+    `use_cache=True`, `ThalamusSensoryGate(enable_prefill_skip=True)`) via `ArmstrongLiveDecoder`.
+    """
+    acc = AccGhostMonitor(laminar_mask)
+    apply_calibrated_thresholds(acc, thresholds_dict)
+
+    mtp = MtpFreeEnergyMonitor()
+    skip_range = _resolve_prefill_skip_range(laminar_mask.num_layers)
+    thalamus = ThalamusSensoryGate(
+        max_chars=2048,
+        enable_prefill_skip=True,
+        skip_layer_range=skip_range,
+    )
+    titans = TitansSurpriseMemory(hidden_size=pruned_substrate.cfg.hidden_size)
+    registry = _TimedMcpRegistry(hipporag=hipporag, sandbox_timeout_sec=4.0)
+    extractor = make_real_text_tool_arg_extractor(tokenizer)
+
+    decoder = ArmstrongLiveDecoder(
+        substrate=pruned_substrate,
+        cale_runtime=None,
+        acc=acc,
+        mtp=mtp,
+        thalamus=thalamus,
+        titans=titans,
+        registry=registry,
+        tokenizer=tokenizer,
+        tool_arg_extractor=extractor,
+        interrupt_cooldown_steps=6,
+        max_interrupts=2,
+        use_cache=True,
+        ghost_router_weights=pruned_substrate.ghost_router_weights,
+    )
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats(device)
+
+    track_scores: Dict[str, Any] = {}
+    all_hits: List[int] = []
+    total_prefill_skip_invocations = 0
+    total_generated_tokens = 0
+
+    counts_by_kind: Dict[str, int] = {
+        AlarmKind.NONE.value: 0,
+        AlarmKind.RETRIEVE_FACT.value: 0,
+        AlarmKind.EXECUTE_CALC.value: 0,
+        AlarmKind.DUAL_GROUNDING.value: 0,
+    }
+    tp = 0
+    fp = 0
+    fn = 0
+    reason_false_alarms = 0
+
+    t_eval_start = time.perf_counter()
+
+    for track_key, split_name in (("D_reason", "reason"), ("D_trivia", "trivia"), ("D_arith", "arith")):
+        hits: List[int] = []
+        for row in eval_splits[split_name]:
+            prompt_ids = tokenizer.encode(row["prompt"], add_special_tokens=False)
+            if not prompt_ids:
+                prompt_ids = [0]
+            input_tensor = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+
+            res: LiveDecodeResult = decoder.decode(
+                input_ids=input_tensor,
+                max_new_tokens=max_new_tokens,
+                eos_token_id=eos_id,
+                use_cache=True,
+            )
+            total_prefill_skip_invocations += int(decoder.prefill_skip_invocations)
+            total_generated_tokens += len(res.generated_ids)
+
+            # Tally Ghost alarm metrics
+            if not res.interrupts_triggered:
+                counts_by_kind[AlarmKind.NONE.value] += 1
+            else:
+                for kind in res.interrupts_triggered:
+                    counts_by_kind[kind.value] = counts_by_kind.get(kind.value, 0) + 1
+
+            triggered_set = set(res.interrupts_triggered)
+            if split_name == "reason":
+                if triggered_set:
+                    reason_false_alarms += 1
+                    fp += 1
+            elif split_name == "trivia":
+                if AlarmKind.RETRIEVE_FACT in triggered_set or AlarmKind.DUAL_GROUNDING in triggered_set:
+                    tp += 1
+                elif triggered_set:
+                    fp += 1
+                    fn += 1
+                else:
+                    fn += 1
+            elif split_name == "arith":
+                if AlarmKind.EXECUTE_CALC in triggered_set or AlarmKind.DUAL_GROUNDING in triggered_set:
+                    tp += 1
+                elif triggered_set:
+                    fp += 1
+                    fn += 1
+                else:
+                    fn += 1
+
+            decoded = _decode_with_tokenizer(tokenizer, res.generated_ids)
+            ok = score_answer_grounding(
+                expected_target=row["target"],
+                decoded_text=decoded,
+                observations=res.observations_injected,
+                track=split_name,
+            )
+            hits.append(int(ok))
+            all_hits.append(int(ok))
+
+        track_scores[track_key] = round(sum(hits) / max(len(hits), 1), 6)
+
+    total_elapsed_sec = max(time.perf_counter() - t_eval_start, 1e-9)
+
+    track_scores["overall"] = round(sum(all_hits) / max(len(all_hits), 1), 6)
+    track_scores["prefill_skip_invocations"] = int(total_prefill_skip_invocations)
+
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+    reason_far = reason_false_alarms / max(len(eval_splits["reason"]), 1)
+
+    ghost_alarm_metrics: Dict[str, Any] = {
+        "precision": round(precision, 6),
+        "recall": round(recall, 6),
+        "f1": round(f1, 6),
+        "reason_false_alarm_rate": round(reason_far, 6),
+        "counts_by_kind": counts_by_kind,
+    }
+
+    latencies = registry.call_latencies_ms
+    mean_lat = sum(latencies) / len(latencies) if latencies else 0.0
+    p95_lat = _compute_percentile(latencies, 95.0)
+    tok_per_sec = total_generated_tokens / total_elapsed_sec
+    if device.type == "cuda" and torch.cuda.is_available():
+        peak_vram_gb = round(float(torch.cuda.max_memory_allocated(device)) / (1024.0 ** 3), 4)
+    else:
+        peak_vram_gb = 0.0
+
+    performance: Dict[str, float] = {
+        "mean_interrupt_latency_ms": round(mean_lat, 4),
+        "p95_interrupt_latency_ms": round(p95_lat, 4),
+        "tok_per_sec": round(tok_per_sec, 4),
+        "peak_vram_gb": peak_vram_gb,
+    }
+    return track_scores, ghost_alarm_metrics, performance
+
+
+# =============================================================================
+# 9. CLI & End-to-End Proof-2 Orchestration
+# =============================================================================
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Project Armstrong Proof-2 Real-Weight & Synthetic Packed Checkpoint Verifier "
+            "(strictly anti-leakage, physical-newline JSONL, real-text MCP offload)."
+        )
+    )
+    parser.add_argument("--checkpoint-dir", default=None, help="Path to physically packed pruned checkpoint.")
+    parser.add_argument("--base-model-dir", default=None, help="Optional unpruned base model directory.")
+    parser.add_argument(
+        "--thresholds",
+        default="artifacts/calibrated_ghost_thresholds.json",
+        help="Path to calibrated Ghost-Receptor thresholds JSON.",
+    )
+    parser.add_argument("--probes-dir", default=None, help="Held-out eval probes directory (D_reason/D_trivia/D_arith.jsonl).")
+    parser.add_argument("--threshold-probes-dir", default=None, help="Disjoint threshold-calibration probes directory.")
+    parser.add_argument("--chap-probes-dir", default=None, help="Optional CHAP calibration probes directory for overlap audit.")
+    parser.add_argument("--corpus-jsonl", default=None, help="Optional independent external encyclopedia corpus JSONL.")
+    parser.add_argument("--seed", type=int, default=DEFAULT_EVAL_SEED, help="Held-out eval seed (must != 1969).")
+    parser.add_argument(
+        "--threshold-calibration-seed",
+        type=int,
+        default=DEFAULT_THRESHOLD_CAL_SEED,
+        help="Disjoint threshold calibration seed (must != 1969 and != --seed).",
+    )
+    parser.add_argument("--per-track", type=int, default=20, help="Number of evaluation items per track.")
+    parser.add_argument("--max-new-tokens", type=int, default=32, help="Maximum greedy tokens per prompt.")
+    parser.add_argument(
+        "--synthetic",
+        action="store_true",
+        help="Run fast CPU SyntheticQwen36MoE CHAP -> pack -> reload -> Proof-2 round-trip.",
+    )
+    parser.add_argument(
+        "--out-report",
+        default="artifacts/real_weight_proof2_report.json",
+        help="Output path for atomic Proof-2 JSON report.",
+    )
+    return parser.parse_args(argv)
+
+
+def run_proof2_verification(args: argparse.Namespace) -> Dict[str, Any]:
+    # 1. Strict seed hygiene gate
+    validate_proof2_seeds(args.seed, args.threshold_calibration_seed)
+
+    if not args.synthetic and not args.checkpoint_dir:
+        raise ValueError(
+            "Must specify either `--synthetic` (CPU round-trip) or `--checkpoint-dir <path>`."
+        )
+
+    per_track = max(1, int(args.per_track))
+    max_new_tokens = max(1, int(args.max_new_tokens))
+
+    # 2. Load or build strictly disjoint splits
+    eval_splits = (
+        load_probe_splits_dir(args.probes_dir, per_track=per_track)
+        if args.probes_dir
+        else build_disjoint_split_dataset("proof2_eval", per_track=per_track, seed=args.seed)
+    )
+    threshold_splits = (
+        load_probe_splits_dir(args.threshold_probes_dir, per_track=per_track)
+        if args.threshold_probes_dir
+        else build_disjoint_split_dataset(
+            "threshold_calibration",
+            per_track=per_track,
+            seed=args.threshold_calibration_seed,
+        )
+    )
+    chap_splits: Optional[Dict[str, List[Dict[str, Any]]]]
+    if args.chap_probes_dir:
+        chap_splits = load_probe_splits_dir(args.chap_probes_dir, per_track=per_track)
+    elif args.synthetic:
+        chap_splits = build_disjoint_split_dataset(
+            "chap_calibration", per_track=per_track, seed=CALIBRATION_SEED
+        )
+    else:
+        chap_splits = None
+
+    # 3. Build independent reference encyclopedia HippoRAG corpus (ZERO eval leakage)
+    hipporag = build_independent_hipporag_corpus(corpus_jsonl=args.corpus_jsonl)
+
+    # 4. Run example-level split & corpus overlap audit (raises ValueError on ANY overlap > 0)
+    overlap_audit = verify_zero_split_overlap(
+        chap_splits=chap_splits,
+        threshold_splits=threshold_splits,
+        eval_splits=eval_splits,
+        hipporag_memory=hipporag,
+    )
+
+    pack_stats: Optional[Dict[str, int]] = None
+    unpruned_base_scores: Optional[Dict[str, float]] = None
+
+    if args.synthetic:
+        device = torch.device("cpu")
+        eval_env = "synthetic_cpu"
+        tokenizer: Any = SyntheticTextTokenizer(vocab_size=4096)
+        base_model, synth_cfg = build_synthetic_qwen36_model(
+            num_layers=8,
+            num_experts=32,
+            hidden_size=64,
+            vocab_size=4096,
+        )
+        # Keep an intact unpruned copy for genuine CPU base-model evaluation
+        unpruned_model_copy = copy.deepcopy(base_model)
+        unpruned_model_copy.eval()
+
+        assert chap_splits is not None
+        pruned_substrate, pack_stats = pack_and_reload_synthetic_checkpoint(
+            base_model=base_model,
+            cfg=synth_cfg,
+            chap_splits=chap_splits,
+            tokenizer=tokenizer,
+        )
+        laminar_mask = pruned_substrate.laminar_mask
+        if laminar_mask is None:
+            raise RuntimeError("Reloaded synthetic pruned checkpoint is missing laminar_mask.")
+
+        unpruned_substrate = CorticalSubstrate(unpruned_model_copy, synth_cfg.substrate)
+        unpruned_base_scores = _evaluate_closed_book_arm(
+            substrate=unpruned_substrate,
+            laminar_mask=laminar_mask,
+            eval_splits=eval_splits,
+            tokenizer=tokenizer,
+            max_new_tokens=max_new_tokens,
+            device=device,
+        )
+        del unpruned_substrate, unpruned_model_copy, base_model
+        gc.collect()
+    else:
+        import transformers
+
+        device_str = "cuda" if torch.cuda.is_available() else "cpu"
+        device = torch.device(device_str)
+        eval_env = f"real_checkpoint_{device_str}"
+        ckpt_dir = Path(args.checkpoint_dir)
+
+        tokenizer = transformers.AutoTokenizer.from_pretrained(str(ckpt_dir), trust_remote_code=True)
+        if getattr(tokenizer, "pad_token_id", None) is None and getattr(tokenizer, "eos_token", None) is not None:
+            tokenizer.pad_token = tokenizer.eos_token
+
+        pruned_substrate = CorticalSubstrate.from_pruned_checkpoint(
+            ckpt_dir,
+            device_map="auto" if device_str == "cuda" else "cpu",
+            dtype=torch.bfloat16 if device_str == "cuda" else torch.float32,
+        )
+        laminar_mask = pruned_substrate.laminar_mask
+        if laminar_mask is None:
+            mask_candidate = ckpt_dir / "armstrong_laminar_mask.json"
+            if not mask_candidate.exists():
+                raise FileNotFoundError(
+                    f"Pruned checkpoint missing armstrong_laminar_mask.json in {ckpt_dir}."
+                )
+            laminar_mask = BrodmannLaminarMask.load_json(mask_candidate)
+            pruned_substrate.laminar_mask = laminar_mask
+
+        if not pruned_substrate.ghost_router_weights:
+            raise RuntimeError(
+                f"Pruned checkpoint in {ckpt_dir} has no ghost_receptors.safetensors loaded."
+            )
+
+    # 5. Calibrate or load disjoint Ghost-Receptor thresholds
+    thresholds_dict, threshold_source, calibration_auroc = _calibrate_or_load_thresholds(
+        pruned_substrate=pruned_substrate,
+        laminar_mask=laminar_mask,
+        threshold_splits=threshold_splits,
+        tokenizer=tokenizer,
+        thresholds_path=args.thresholds,
+        eval_seed=args.seed,
+        threshold_cal_seed=args.threshold_calibration_seed,
+        is_synthetic=bool(args.synthetic),
+        device=device,
+    )
+
+    # 6. Evaluate closed-book pruned arm (`ghost_interrupts=False`)
+    closed_book_pruned = _evaluate_closed_book_arm(
+        substrate=pruned_substrate,
+        laminar_mask=laminar_mask,
+        eval_splits=eval_splits,
+        tokenizer=tokenizer,
+        max_new_tokens=max_new_tokens,
+        device=device,
+    )
+
+    # 7. Evaluate full neuromorphic Ghost-interrupted MCP arm (`ghost_interrupts=True`)
+    neuromorphic_tool_pruned, ghost_alarm_metrics, performance = _evaluate_neuromorphic_arm(
+        pruned_substrate=pruned_substrate,
+        laminar_mask=laminar_mask,
+        thresholds_dict=thresholds_dict,
+        eval_splits=eval_splits,
+        hipporag=hipporag,
+        tokenizer=tokenizer,
+        max_new_tokens=max_new_tokens,
+        device=device,
+    )
+
+    # 8. Optional unpruned base model evaluation in real checkpoint mode
+    if not args.synthetic and args.base_model_dir:
+        import transformers
+
+        del pruned_substrate
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        loader_cls = getattr(transformers, "AutoModelForMultimodalLM", transformers.AutoModelForCausalLM)
+        base_model = loader_cls.from_pretrained(
+            str(args.base_model_dir),
+            torch_dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+            device_map="auto" if device.type == "cuda" else None,
+            trust_remote_code=True,
+        )
+        base_model.eval()
+        base_cfg = SubstrateConfig(
+            hf_repo_id=str(args.base_model_dir),
+            num_hidden_layers=laminar_mask.num_layers,
+            num_experts=laminar_mask.num_experts_per_layer,
+        )
+        base_substrate = CorticalSubstrate(base_model, base_cfg)
+        unpruned_base_scores = _evaluate_closed_book_arm(
+            substrate=base_substrate,
+            laminar_mask=laminar_mask,
+            eval_splits=eval_splits,
+            tokenizer=tokenizer,
+            max_new_tokens=max_new_tokens,
+            device=device,
+        )
+        del base_substrate, base_model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    delta_tool_vs_closed = round(
+        float(neuromorphic_tool_pruned["overall"]) - float(closed_book_pruned["overall"]),
+        6,
+    )
+    delta_pruned_tool_vs_unpruned: Optional[float] = (
+        round(
+            float(neuromorphic_tool_pruned["overall"]) - float(unpruned_base_scores["overall"]),
+            6,
+        )
+        if unpruned_base_scores is not None
+        else None
+    )
+
+    report: Dict[str, Any] = {
+        "evaluation_environment": eval_env,
+        "timestamp_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "seed": int(args.seed),
+        "threshold_calibration_seed": int(args.threshold_calibration_seed),
+        "per_track": per_track,
+        "max_new_tokens": max_new_tokens,
+        "threshold_source": threshold_source,
+        "overlap_audit": overlap_audit,
+        "closed_book_pruned": closed_book_pruned,
+        "neuromorphic_tool_pruned": neuromorphic_tool_pruned,
+        "unpruned_base": unpruned_base_scores,
+        "proof2_deltas": {
+            "delta_tool_vs_closed": delta_tool_vs_closed,
+            "delta_pruned_tool_vs_unpruned": delta_pruned_tool_vs_unpruned,
+        },
+        "ghost_alarm_metrics": ghost_alarm_metrics,
+        "performance": performance,
+    }
+    if pack_stats is not None:
+        report["synthetic_pack_stats"] = pack_stats
+    if calibration_auroc is not None:
+        report["threshold_calibration_auroc"] = calibration_auroc
+
+    out_path = atomic_write_json(args.out_report, report)
+    print(f"[Armstrong Proof-2] Saved atomic report -> {out_path}")
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return report
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    args = parse_args(argv)
+    run_proof2_verification(args)
+
+
+if __name__ == "__main__":
+    main()

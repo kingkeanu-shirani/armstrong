@@ -276,7 +276,7 @@ class HippoRagMemory:
         written = 0
         saved_passage_ids: set[str] = set()
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 for t in self.triples:
                     rec = asdict(t)
                     if rec.get("passage") is None:
@@ -320,40 +320,42 @@ class HippoRagMemory:
         if not in_path.exists():
             return 0
         loaded = 0
-        for line in in_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            raw = json.loads(line)
-            if raw.get("record_type") == "passage":
-                passage_text = str(raw.get("passage", "")).strip()
-                if passage_text:
-                    src = str(raw.get("source", "verified_episode"))
-                    pid, is_new = self._ensure_passage_node(
-                        passage_text,
-                        passage_id=raw.get("passage_id"),
-                        source=src,
-                    )
-                    for phrase in raw.get("phrases", []) or []:
-                        p_norm = self._norm(str(phrase))
-                        if p_norm:
-                            if not self.graph.has_node(p_norm):
-                                self.graph.add_node(p_norm, node_type="phrase", label=str(phrase))
-                            self._link_passage_to_phrase(pid, p_norm, 1.0, src)
-                    if is_new:
-                        loaded += 1
-                continue
+        with in_path.open("r", encoding="utf-8", newline="\n") as fh:
+            for raw_line in fh:
+                line = raw_line.rstrip("\r\n")
+                if not line.strip():
+                    continue
+                raw = json.loads(line)
+                if raw.get("record_type") == "passage":
+                    passage_text = str(raw.get("passage", "")).strip()
+                    if passage_text:
+                        src = str(raw.get("source", "verified_episode"))
+                        pid, is_new = self._ensure_passage_node(
+                            passage_text,
+                            passage_id=raw.get("passage_id"),
+                            source=src,
+                        )
+                        for phrase in raw.get("phrases", []) or []:
+                            p_norm = self._norm(str(phrase))
+                            if p_norm:
+                                if not self.graph.has_node(p_norm):
+                                    self.graph.add_node(p_norm, node_type="phrase", label=str(phrase))
+                                self._link_passage_to_phrase(pid, p_norm, 1.0, src)
+                        if is_new:
+                            loaded += 1
+                    continue
 
-            triple = KnowledgeTriple(
-                subject=str(raw["subject"]),
-                relation=str(raw["relation"]),
-                obj=str(raw["obj"]),
-                source=str(raw.get("source", "verified_episode")),
-                surprise=float(raw.get("surprise", 1.0)),
-                passage=raw.get("passage"),
-                passage_id=raw.get("passage_id"),
-            )
-            if self.ingest_triple(triple):
-                loaded += 1
+                triple = KnowledgeTriple(
+                    subject=str(raw["subject"]),
+                    relation=str(raw["relation"]),
+                    obj=str(raw["obj"]),
+                    source=str(raw.get("source", "verified_episode")),
+                    surprise=float(raw.get("surprise", 1.0)),
+                    passage=raw.get("passage"),
+                    passage_id=raw.get("passage_id"),
+                )
+                if self.ingest_triple(triple):
+                    loaded += 1
         return loaded
 
     def _compute_ppr_scores(self, query: str) -> Dict[str, float]:

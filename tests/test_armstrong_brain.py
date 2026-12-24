@@ -2820,6 +2820,653 @@ class TestArmstrongBrain(unittest.TestCase):
         self.assertEqual(len(dec_cached._packed_hook_handles), 0)
         self.assertEqual(len(dec_uncached._packed_hook_handles), 0)
 
+    def test_chap_grouped_mm_cpu_algorithmic_parity(self):
+        from transformers import Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
+
+        for dtype, atol in ((torch.float32, 1e-4), (torch.bfloat16, 1e-1)):
+            with self.subTest(dtype=str(dtype)):
+                torch.manual_seed(2027)
+                hf_cfg = Qwen3_5MoeTextConfig(
+                    vocab_size=64,
+                    hidden_size=32,
+                    intermediate_size=48,
+                    moe_intermediate_size=16,
+                    shared_expert_intermediate_size=16,
+                    num_hidden_layers=2,
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                    head_dim=8,
+                    linear_num_key_heads=2,
+                    linear_num_value_heads=2,
+                    linear_key_head_dim=8,
+                    linear_value_head_dim=8,
+                    num_experts=6,
+                    num_experts_per_tok=2,
+                    full_attention_interval=2,
+                    layer_types=["linear_attention", "full_attention"],
+                    tie_word_embeddings=False,
+                )
+                hf_model = Qwen3_5MoeForCausalLM(hf_cfg).to(dtype=dtype).eval()
+                sub_cfg = SubstrateConfig(
+                    hf_repo_id="local/tiny-qwen35-grouped-mm",
+                    num_hidden_layers=2,
+                    hidden_size=32,
+                    num_experts=6,
+                    num_experts_per_tok=2,
+                    moe_intermediate_size=16,
+                    shared_expert_intermediate_size=16,
+                    vocab_size=64,
+                )
+                substrate = CorticalSubstrate(hf_model, sub_cfg)
+
+                # Verify 16-byte alignment gate on aligned vs unaligned fused weights
+                mlp0 = substrate.discover_moe_blocks()[0][1]
+                gu_w, gu_s = ChapSaliencyProfiler._extract_3d_proj_and_scale(
+                    mlp0.experts, "gate_up_proj", ("gate_up_proj_scale_inv", "weight_scale_inv", "scale")
+                )
+                d_w, d_s = ChapSaliencyProfiler._extract_3d_proj_and_scale(
+                    mlp0.experts, "down_proj", ("down_proj_scale_inv", "weight_scale_inv", "scale")
+                )
+                self.assertTrue(
+                    ChapSaliencyProfiler._can_use_grouped_mm_3d(
+                        gu_w, gu_s, d_w, d_s, dtype, 32, force_grouped_mm=True
+                    )
+                )
+                unaligned_gu = torch.randn(6, 24, 32, dtype=torch.bfloat16)
+                unaligned_d = torch.randn(6, 32, 12, dtype=torch.bfloat16)
+                self.assertFalse(
+                    ChapSaliencyProfiler._can_use_grouped_mm_3d(
+                        unaligned_gu, None, unaligned_d, None, torch.bfloat16, 32, force_grouped_mm=True
+                    )
+                )
+
+                # Direct SwiGLU norm helper parity (grouped_mm vs reference loop)
+                h_sample = torch.randn(5, 32, dtype=dtype)
+                idx_sample = torch.tensor([[0, 2], [1, 3], [0, 4], [5, 1], [2, 5]], dtype=torch.long)
+                pad_tok = torch.tensor([False, False, True, False, True], dtype=torch.bool)
+                norms_gmm, meta = ChapSaliencyProfiler._compute_active_expert_swiglu_norms_grouped_mm(
+                    mlp0, h_sample, idx_sample, is_pad_tok=pad_tok
+                )
+                norms_ref = ChapSaliencyProfiler._compute_active_expert_swiglu_norms(
+                    mlp0, h_sample, idx_sample, is_pad_tok=pad_tok, force_grouped_mm=False
+                )
+                self.assertEqual(int(meta["offs"][-1].item()), 10)
+                self.assertTrue(
+                    torch.allclose(norms_gmm, norms_ref, atol=atol, rtol=1e-2 if dtype == torch.bfloat16 else 1e-4)
+                )
+
+                splits = {
+                    "reason": [torch.tensor([[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]], dtype=torch.long)],
+                    "trivia": [torch.tensor([[11, 12, 13, 14, 15], [16, 17, 18, 19, 20]], dtype=torch.long)],
+                    "arith": [torch.tensor([[21, 22, 23, 24, 25], [26, 27, 28, 29, 30]], dtype=torch.long)],
+                }
+                padded_masks = [
+                    torch.tensor([[0.25, 0.25, 1.0, 1.0, 0.0], [0.25, 1.0, 1.0, 0.0, 0.0]], dtype=torch.float32)
+                ]
+
+                for use_pad in (False, True):
+                    prof_ref = ChapSaliencyProfiler(sub_cfg, ArmstrongConfig().chap, force_vectorized=False)
+                    prof_vec = ChapSaliencyProfiler(sub_cfg, ArmstrongConfig().chap, force_vectorized=True)
+                    prof_ref.chap_cfg.min_active_experts_per_layer = 2
+                    prof_vec.chap_cfg.min_active_experts_per_layer = 2
+                    t_masks = padded_masks if use_pad else None
+                    for sp in ("reason", "trivia", "arith"):
+                        prof_ref.accumulate_split(substrate, splits[sp], sp, token_masks=t_masks)
+                        prof_vec.accumulate_split(substrate, splits[sp], sp, token_masks=t_masks)
+
+                    self.assertTrue(torch.allclose(prof_vec.sal_reason, prof_ref.sal_reason, atol=atol, rtol=1e-2))
+                    self.assertTrue(torch.allclose(prof_vec.sal_trivia, prof_ref.sal_trivia, atol=atol, rtol=1e-2))
+                    self.assertTrue(torch.allclose(prof_vec.sal_arith, prof_ref.sal_arith, atol=atol, rtol=1e-2))
+                    for sp in ("reason", "trivia", "arith"):
+                        self.assertTrue(
+                            torch.allclose(prof_vec.hit_counts[sp], prof_ref.hit_counts[sp], atol=1e-6)
+                        )
+                        self.assertAlmostEqual(prof_vec.counts[sp], prof_ref.counts[sp], places=5)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available(),
+        "Requires real CUDA BF16 GPU (H100/5090) for CUDA grouped_mm kernel parity",
+    )
+    def test_cuda_grouped_mm_kernel_parity(self):
+        from transformers import Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
+
+        torch.manual_seed(2027)
+        hf_cfg = Qwen3_5MoeTextConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=48,
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            num_experts=6,
+            num_experts_per_tok=2,
+            full_attention_interval=2,
+            layer_types=["linear_attention", "full_attention"],
+            tie_word_embeddings=False,
+        )
+        hf_model = Qwen3_5MoeForCausalLM(hf_cfg).to(device="cuda", dtype=torch.bfloat16).eval()
+        enabled = CorticalSubstrate._maybe_enable_grouped_mm_experts(hf_model)
+        self.assertIsInstance(enabled, bool)
+
+        sub_cfg = SubstrateConfig(
+            hf_repo_id="local/tiny-qwen35-cuda-grouped-mm",
+            num_hidden_layers=2,
+            hidden_size=32,
+            num_experts=6,
+            num_experts_per_tok=2,
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            vocab_size=64,
+        )
+        substrate = CorticalSubstrate(hf_model, sub_cfg)
+        batch = [torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.long, device="cuda")]
+        prof_ref = ChapSaliencyProfiler(sub_cfg, ArmstrongConfig().chap, force_vectorized=False)
+        prof_vec = ChapSaliencyProfiler(sub_cfg, ArmstrongConfig().chap, force_vectorized=True)
+        prof_ref.accumulate_split(substrate, batch, "reason")
+        prof_vec.accumulate_split(substrate, batch, "reason")
+        self.assertTrue(torch.allclose(prof_vec.sal_reason, prof_ref.sal_reason, atol=1e-1, rtol=2e-2))
+        self.assertTrue(torch.allclose(prof_vec.hit_counts["reason"], prof_ref.hit_counts["reason"], atol=1e-6))
+
+    def test_gpu_vitter_reservoir_last_update_wins_and_quantiles(self):
+        # 1. Forced duplicate slot collisions + non-finite + padded token filtering
+        sub_cfg = SubstrateConfig(
+            num_hidden_layers=2,
+            hidden_size=32,
+            num_experts=4,
+            num_experts_per_tok=2,
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            vocab_size=64,
+        )
+        cap = 4
+        prof = ChapSaliencyProfiler(sub_cfg, ArmstrongConfig().chap, gpu_reservoir_capacity=cap)
+        prof._ensure_gpu_reservoir(torch.device("cpu"))
+        self.assertEqual(tuple(prof._gpu_reason_reservoir.shape), (2, 4, cap + 1))
+
+        # Prefill expert 0 with [10, 20, 30, 40] (valid), skip NaN/Inf/pad
+        init_idx = torch.tensor([[0, 0], [0, 0], [0, 0], [0, 1]], dtype=torch.long)
+        init_norms = torch.tensor(
+            [[10.0, float("nan")], [20.0, float("inf")], [30.0, 40.0], [999.0, float("-inf")]],
+            dtype=torch.float64,
+        )
+        init_w = torch.tensor([1.0, 1.0, 1.0, 0.0], dtype=torch.float64)
+        init_u = torch.zeros(init_idx.numel(), dtype=torch.float64)
+        prof._update_gpu_reason_reservoir_layer(0, init_idx, init_norms, w_1d=init_w, precomputed_u=init_u)
+
+        # Now force 4 more updates to expert 0 that ALL collide on slot 1 (except last on slot 2 -> then slot 1)
+        col_idx = torch.tensor([[0, 0], [0, 0], [0, 0]], dtype=torch.long)
+        col_norms = torch.tensor([[101.0, 202.0], [303.0, float("nan")], [404.0, 505.0]], dtype=torch.float64)
+        col_w = torch.tensor([1.0, 1.0, 1.0], dtype=torch.float64)
+        # With seen=4, stream_idx for valid items = [4, 5, 6, 7, 8] -> denom = [5, 6, 7, 8, 9]
+        # Force slot 1 for items 0,1,2,4 and slot 2 for item 3 (plus dummy u for NaN item)
+        col_u = torch.tensor(
+            [1.0 / 5.0 + 1e-6, 1.0 / 6.0 + 1e-6, 1.0 / 7.0 + 1e-6, 0.5, 2.0 / 8.0 + 1e-6, 1.0 / 9.0 + 1e-6],
+            dtype=torch.float64,
+        )
+        prof._update_gpu_reason_reservoir_layer(0, col_idx, col_norms, w_1d=col_w, precomputed_u=col_u)
+        prof._finalize_gpu_reservoir_to_cpu()
+
+        # Sequential Vitter Algorithm R reference matching the exact same valid stream order
+        ref_buf = [0.0] * cap
+        ref_seen = 0
+        ref_max = 0.0
+        streams = [
+            (init_idx, init_norms, init_w, init_u),
+            (col_idx, col_norms, col_w, col_u),
+        ]
+        for idx_b, norm_b, w_b, u_b in streams:
+            flat_e = idx_b.reshape(-1).tolist()
+            flat_v = norm_b.reshape(-1).tolist()
+            flat_w = w_b.unsqueeze(-1).expand_as(idx_b).reshape(-1).tolist()
+            flat_u = u_b.tolist()
+            for e_i, v_i, w_i, u_i in zip(flat_e, flat_v, flat_w, flat_u):
+                if w_i <= 0.0 or not torch.isfinite(torch.tensor(v_i)).item() or e_i != 0:
+                    continue
+                ref_max = max(ref_max, v_i)
+                if ref_seen < cap:
+                    ref_buf[ref_seen] = v_i
+                else:
+                    slot = int(u_i * (ref_seen + 1))
+                    if 0 <= slot < cap:
+                        ref_buf[slot] = v_i
+                ref_seen += 1
+
+        got_buf = prof._finalized_gpu_reservoir[0, 0].tolist()
+        self.assertEqual(int(prof._finalized_gpu_counts[0, 0].item()), ref_seen)
+        self.assertEqual(got_buf, ref_buf)
+        self.assertEqual(got_buf[1], 505.0)  # Last-update-wins winner on collided slot 1
+        self.assertEqual(got_buf[2], 404.0)
+        self.assertEqual(float(prof.reason_max_norm[0, 0].item()), ref_max)
+        self.assertEqual(int(prof._finalized_gpu_counts[0, 1].item()), 0)
+        self.assertEqual(float(prof.reason_max_norm[0, 1].item()), 0.0)
+
+        # 2. Full R = 2048 capacity, RNG reproducibility, and p99 quantile accuracy over >5,000 samples
+        gen_data = torch.Generator().manual_seed(2027)
+        stream_vals = torch.rand(6000, generator=gen_data, dtype=torch.float64) * 100.0
+        stream_idx = torch.zeros((6000, 1), dtype=torch.long)
+        stream_norms = stream_vals.unsqueeze(-1)
+
+        prof_a = ChapSaliencyProfiler(sub_cfg, ArmstrongConfig().chap)
+        prof_b = ChapSaliencyProfiler(sub_cfg, ArmstrongConfig().chap)
+        self.assertEqual(prof_a.gpu_reservoir_capacity, 2048)
+        for p in (prof_a, prof_b):
+            for start in range(0, 6000, 500):
+                p._update_gpu_reason_reservoir_layer(
+                    0, stream_idx[start : start + 500], stream_norms[start : start + 500]
+                )
+            p._finalize_gpu_reservoir_to_cpu()
+
+        self.assertEqual(tuple(prof_a._gpu_reason_reservoir.shape), (2, 4, 2049))
+        self.assertTrue(torch.equal(prof_a._finalized_gpu_reservoir, prof_b._finalized_gpu_reservoir))
+        self.assertTrue(torch.equal(prof_a._finalized_gpu_counts, prof_b._finalized_gpu_counts))
+        self.assertEqual(int(prof_a._finalized_gpu_counts[0, 0].item()), 6000)
+        self.assertAlmostEqual(
+            float(prof_a.reason_max_norm[0, 0].item()), float(stream_vals.max().item()), places=10
+        )
+        est_p99 = float(prof_a._compute_layer_reason_spike_norms(0)[0].item())
+        true_p99 = float(torch.quantile(stream_vals, 0.99).item())
+        self.assertAlmostEqual(est_p99, true_p99, delta=2.0)
+
+    def test_chap_resumable_checkpoints_exact_equivalence(self):
+        import tempfile
+
+        cfg, substrate = _make_specialized_synthetic_substrate()
+        splits = {
+            "reason": [
+                torch.arange(10 + i * 8, 18 + i * 8).reshape(1, 8) for i in range(4)
+            ],
+            "trivia": [
+                torch.arange(100 + i * 8, 108 + i * 8).reshape(1, 8) for i in range(4)
+            ],
+            "arith": [
+                torch.arange(200 + i * 8, 208 + i * 8).reshape(1, 8) for i in range(4)
+            ],
+        }
+
+        prof_full = ChapSaliencyProfiler(cfg.substrate, cfg.chap, force_vectorized=True)
+        fp = prof_full.compute_config_fingerprint(extra={"test": "resumable"})
+        for sp in ("reason", "trivia", "arith"):
+            prof_full.accumulate_split(substrate, splits[sp], sp)
+        mask_full = prof_full.build_brodmann_mask()
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_path = Path(td) / "chap_resume.pt"
+            prof_part = ChapSaliencyProfiler(cfg.substrate, cfg.chap, force_vectorized=True)
+            # Save checkpoint after batch 2 of `reason`
+            prof_part.accumulate_split(
+                substrate,
+                splits["reason"][:2],
+                "reason",
+                checkpoint_path=ckpt_path,
+                checkpoint_every_batches=2,
+                completed_splits=[],
+                config_fingerprint=fp,
+            )
+            self.assertTrue(ckpt_path.exists())
+
+            prof_resumed = ChapSaliencyProfiler(cfg.substrate, cfg.chap, force_vectorized=True)
+            with self.assertRaises(ValueError):
+                prof_resumed.load_checkpoint(ckpt_path, expected_fingerprint="deadbeef_wrong_fp")
+
+            meta = prof_resumed.load_checkpoint(ckpt_path, expected_fingerprint=fp)
+            self.assertEqual(meta["split"], "reason")
+            self.assertEqual(meta["next_batch_offset"], 2)
+            self.assertEqual(meta["completed_splits"], [])
+            self.assertEqual(meta["config_fingerprint"], fp)
+            self.assertIsNotNone(prof_resumed._gpu_reservoir_rng)
+            self.assertTrue(prof_resumed._gpu_reservoir_active)
+
+            prof_resumed.accumulate_split(
+                substrate,
+                splits["reason"],
+                "reason",
+                start_batch=meta["next_batch_offset"],
+            )
+            for sp in ("trivia", "arith"):
+                prof_resumed.accumulate_split(substrate, splits[sp], sp)
+            mask_resumed = prof_resumed.build_brodmann_mask()
+
+        self.assertTrue(torch.equal(prof_resumed.sal_reason, prof_full.sal_reason))
+        self.assertTrue(torch.equal(prof_resumed.sal_trivia, prof_full.sal_trivia))
+        self.assertTrue(torch.equal(prof_resumed.sal_arith, prof_full.sal_arith))
+        self.assertTrue(torch.equal(prof_resumed.reason_max_norm, prof_full.reason_max_norm))
+        self.assertEqual(prof_resumed.counts, prof_full.counts)
+        for sp in ("reason", "trivia", "arith"):
+            self.assertTrue(torch.equal(prof_resumed.hit_counts[sp], prof_full.hit_counts[sp]))
+        self.assertTrue(torch.equal(prof_resumed._finalized_gpu_counts, prof_full._finalized_gpu_counts))
+        self.assertTrue(
+            torch.equal(prof_resumed._finalized_gpu_reservoir, prof_full._finalized_gpu_reservoir)
+        )
+        self.assertEqual(mask_resumed.summary(), mask_full.summary())
+        for l_idx in range(cfg.substrate.num_hidden_layers):
+            self.assertEqual(
+                mask_resumed.layers[l_idx].active_experts,
+                mask_full.layers[l_idx].active_experts,
+            )
+            self.assertEqual(
+                mask_resumed.layers[l_idx].ghost_fact_experts,
+                mask_full.layers[l_idx].ghost_fact_experts,
+            )
+            self.assertEqual(
+                mask_resumed.layers[l_idx].ghost_calc_experts,
+                mask_full.layers[l_idx].ghost_calc_experts,
+            )
+
+    def test_unicode_physical_newline_jsonl_parsing(self):
+        import importlib.util
+        import json
+        import tempfile
+        from armstrong.probes import read_jsonl
+
+        repo_root = Path(__file__).resolve().parents[1]
+        tricky = (
+            "alpha\u2028beta\u2029gamma\x85delta\x0bepsilon\x0czeta"
+            "\x1ceta\x1dtheta\x1eiota\rkappa\r\nlambda 日本語 Ω 🚀"
+        )
+
+        def _load_script_mod(mod_name: str, rel_path: str):
+            spec = importlib.util.spec_from_file_location(mod_name, repo_root / rel_path)
+            mod = importlib.util.module_from_spec(spec)
+            assert spec.loader is not None
+            spec.loader.exec_module(mod)
+            return mod
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            # 1. armstrong.probes.read_jsonl (and malformed JSON line check)
+            p_probes = tdir / "probes.jsonl"
+            records = [
+                {"id": "r0", "prompt": f"Prompt {tricky}", "target": "T0", "text": f"Prompt {tricky}\nT0"},
+                {"id": "r1", "prompt": "Plain", "target": tricky, "text": f"Plain\n{tricky}"},
+            ]
+            with p_probes.open("w", encoding="utf-8", newline="\n") as fh:
+                for rec in records:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            loaded = read_jsonl(p_probes)
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(loaded[0]["prompt"], f"Prompt {tricky}")
+            self.assertEqual(loaded[1]["target"], tricky)
+
+            p_bad = tdir / "bad.jsonl"
+            p_bad.write_text('{"ok": true}\n{bad json\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, ":2:"):
+                read_jsonl(p_bad)
+
+            # 2. HippoRagMemory.save_jsonl / load_jsonl round-trip
+            p_hippo = tdir / "hippo_unicode.jsonl"
+            mem1 = HippoRagMemory()
+            mem1.ingest_passage(
+                passage=f"Passage with {tricky}",
+                triples=[KnowledgeTriple(f"Subj {tricky}", "notes", f"Obj {tricky}")],
+                passage_id="u_doc",
+            )
+            self.assertEqual(mem1.save_jsonl(p_hippo), 1)
+            mem2 = HippoRagMemory()
+            self.assertEqual(mem2.load_jsonl(p_hippo), 1)
+            self.assertEqual(mem2.get_passage("u_doc"), f"Passage with {tricky}")
+            self.assertEqual(mem2.triples[0].subject, f"Subj {tricky}")
+            self.assertEqual(mem2.triples[0].obj, f"Obj {tricky}")
+
+            # 3. scripts/02_run_chap_profiler.py _load_weighted_batches
+            mod02 = _load_script_mod("chap_profiler_script", "scripts/02_run_chap_profiler.py")
+
+            class _TinyTok:
+                pad_token_id = 0
+                eos_token = "</s>"
+
+                def __call__(self, texts, padding=False, truncation=True, max_length=512,
+                             return_tensors=None, add_special_tokens=True):
+                    if isinstance(texts, str):
+                        return {"input_ids": [1] * min(len(texts), max_length)}
+                    seqs = [[1] * max(1, min(len(t), max_length)) for t in texts]
+                    w = max(len(s) for s in seqs)
+                    ids = [s + [0] * (w - len(s)) for s in seqs]
+                    attn = [[1] * len(s) + [0] * (w - len(s)) for s in seqs]
+                    return {"input_ids": torch.tensor(ids, dtype=torch.long),
+                            "attention_mask": torch.tensor(attn, dtype=torch.long)}
+
+            batches, masks = mod02._load_weighted_batches(p_probes, _TinyTok(), batch_size=2, max_len=128, device="cpu")
+            self.assertEqual(len(batches), 1)
+            self.assertEqual(tuple(batches[0].shape)[0], 2)
+            self.assertEqual(len(masks), 1)
+
+            # 4. scripts/06_measure_ghost_auroc.py _load_or_generate_probe_rows
+            mod06 = _load_script_mod("ghost_auroc_script", "scripts/06_measure_ghost_auroc.py")
+            pdir = tdir / "split_dir"
+            pdir.mkdir()
+            for sp in ("reason", "trivia", "arith"):
+                with (pdir / f"D_{sp}.jsonl").open("w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(json.dumps(records[0], ensure_ascii=False) + "\n")
+            sp_rows = mod06._load_or_generate_probe_rows(str(pdir), count_per_split=10, seed=2027)
+            for sp in ("reason", "trivia", "arith"):
+                self.assertEqual(len(sp_rows[sp]), 1)
+                self.assertEqual(sp_rows[sp][0]["prompt"], f"Prompt {tricky}")
+
+    def test_parallel_shard_packer_determinism_and_hf_dry_run(self):
+        import json
+        import subprocess
+        import sys
+        import tempfile
+        from safetensors.torch import save_file
+
+        repo_root = Path(__file__).resolve().parents[1]
+        cfg, substrate = _make_specialized_synthetic_substrate()
+        profiler = ChapSaliencyProfiler(cfg.substrate, cfg.chap)
+        profiler.accumulate_split(substrate, [torch.arange(10, 42).reshape(2, 16)], "reason")
+        profiler.accumulate_split(substrate, [torch.arange(100, 132).reshape(2, 16)], "trivia")
+        profiler.accumulate_split(substrate, [torch.arange(200, 232).reshape(2, 16)], "arith")
+        mask = profiler.build_brodmann_mask()
+        packer = CheckpointSurgicalPacker(mask)
+
+        full_sd = substrate.model.state_dict()
+        full_sd["layers.5.mlp.experts.gate_up_proj.weight"] = torch.randn(32, 64, 64)
+        full_sd["layers.5.mlp.experts.down_proj.weight_scale_inv"] = torch.randn(32, 1)
+        full_sd["mtp.layers.0.mlp.gate.weight"] = torch.randn(32, 64)
+        full_sd["visual.blocks.0.attn.qkv.weight"] = torch.randn(64, 64)
+
+        keys = sorted(full_sd.keys())
+        n_shards = 4
+        chunks = [keys[i * len(keys) // n_shards : (i + 1) * len(keys) // n_shards] for i in range(n_shards)]
+
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src4"
+            out_w1 = Path(td) / "out_w1"
+            out_w4 = Path(td) / "out_w4"
+            out_cli = Path(td) / "out_cli"
+            mask_path = Path(td) / "mask.json"
+            src_dir.mkdir()
+            mask.save_json(mask_path)
+
+            weight_map = {}
+            for i, ckeys in enumerate(chunks):
+                sname = f"model-{i + 1:05d}-of-{n_shards:05d}.safetensors"
+                save_file({k: full_sd[k] for k in ckeys}, str(src_dir / sname))
+                for k in ckeys:
+                    weight_map[k] = sname
+
+            (src_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {"total_size": 0}, "weight_map": weight_map}),
+                encoding="utf-8",
+            )
+            (src_dir / "config.json").write_text(
+                json.dumps({"text_config": {"num_experts": 32, "num_experts_per_tok": 4}}),
+                encoding="utf-8",
+            )
+
+            rep1 = packer.pack_directory(src_dir, out_w1, num_workers=1, show_progress=False)
+            rep4 = packer.pack_directory(src_dir, out_w4, num_workers=4, show_progress=False)
+            self.assertEqual(rep1["shards_packed"], 4)
+            self.assertEqual(rep4["num_workers"], 4)
+            self.assertEqual(rep1["params_excised"], rep4["params_excised"])
+            self.assertEqual(rep1["total_bytes_after"], rep4["total_bytes_after"])
+
+            cli_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(repo_root / "scripts" / "03_pack_pruned_model.py"),
+                    "--model-dir",
+                    str(src_dir),
+                    "--mask",
+                    str(mask_path),
+                    "--out-dir",
+                    str(out_cli),
+                    "--num-workers",
+                    "4",
+                    "--no-progress",
+                ],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("Surgical Packing Complete", cli_proc.stdout)
+
+            # Exact byte-for-byte determinism across all shards, ghost bank, and index.json
+            check_files = [
+                f"model-{i + 1:05d}-of-{n_shards:05d}.safetensors" for i in range(n_shards)
+            ] + ["ghost_receptors.safetensors", "model.safetensors.index.json", "config.json"]
+            for fname in check_files:
+                b1 = (out_w1 / fname).read_bytes()
+                b4 = (out_w4 / fname).read_bytes()
+                bcli = (out_cli / fname).read_bytes()
+                self.assertEqual(b1, b4, f"Mismatch between num_workers=1 and 4 on {fname}")
+                self.assertEqual(b1, bcli, f"Mismatch between num_workers=1 and CLI on {fname}")
+
+            # Verify scripts/07_push_hf_checkpoint.py --dry-run --enable-hf-transfer emits pure valid JSON
+            dry_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(repo_root / "scripts" / "07_push_hf_checkpoint.py"),
+                    "--checkpoint-dir",
+                    str(out_w4),
+                    "--dry-run",
+                    "--enable-hf-transfer",
+                ],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload = json.loads(dry_proc.stdout)
+            self.assertTrue(payload["dry_run"])
+            self.assertIn("manifest", payload)
+            self.assertIn("transfer_config", payload)
+            self.assertIn("pre_upload_summary", payload)
+            self.assertTrue(payload["manifest"]["valid"])
+            self.assertEqual(payload["manifest"]["shard_count"], 4)
+            self.assertEqual(payload["transfer_config"]["HF_XET_HIGH_PERFORMANCE"], "1")
+            self.assertEqual(payload["pre_upload_summary"]["shard_count"], 4)
+
+    def test_proof2_live_decoder_synthetic_and_anti_leakage(self):
+        import importlib.util
+        import json
+        import subprocess
+        import sys
+        import tempfile
+
+        repo_root = Path(__file__).resolve().parents[1]
+        script09 = repo_root / "scripts" / "09_verify_real_checkpoint.py"
+
+        # 1. Seed hygiene CLI rejection checks
+        for bad_args in (
+            ["--synthetic", "--per-track", "2", "--seed", "1969"],
+            ["--synthetic", "--per-track", "2", "--threshold-calibration-seed", "1969"],
+            ["--synthetic", "--per-track", "2", "--seed", "2027", "--threshold-calibration-seed", "2027"],
+        ):
+            proc = subprocess.run(
+                [sys.executable, str(script09), *bad_args],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"Expected failure for {bad_args}")
+
+        # 2. verify_zero_split_overlap anti-leakage checks
+        spec = importlib.util.spec_from_file_location("verify_real_ckpt", script09)
+        mod09 = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod09)
+
+        clean_mem = HippoRagMemory()
+        clean_mem.ingest_passage("Unrelated background encyclopedia entry about Olympus Mons.")
+        chap_sp = {"reason": [{"prompt": "Prove uniqueness of identity", "target": "e1 = e2"}], "trivia": [], "arith": []}
+        thresh_sp = {"reason": [{"prompt": "Check loop invariant", "target": "ok"}], "trivia": [], "arith": []}
+        eval_sp = {"reason": [{"prompt": "Deduce acyclic induction", "target": "qed"}], "trivia": [], "arith": []}
+        self.assertTrue(mod09.verify_zero_split_overlap(chap_sp, thresh_sp, eval_sp, clean_mem)["verified_disjoint"])
+
+        # Overlap chap vs eval
+        with self.assertRaises(ValueError):
+            mod09.verify_zero_split_overlap(
+                {"reason": [{"prompt": "Deduce acyclic induction", "target": "other"}], "trivia": [], "arith": []},
+                thresh_sp,
+                eval_sp,
+                clean_mem,
+            )
+        # Overlap threshold vs eval
+        with self.assertRaises(ValueError):
+            mod09.verify_zero_split_overlap(
+                chap_sp,
+                {"reason": [{"prompt": "Deduce acyclic induction", "target": "other"}], "trivia": [], "arith": []},
+                eval_sp,
+                clean_mem,
+            )
+        # Eval prompt leaked into HippoRagMemory
+        leaked_mem = HippoRagMemory()
+        leaked_mem.ingest_passage("Reference text containing: Deduce acyclic induction verbatim.")
+        with self.assertRaises(ValueError):
+            mod09.verify_zero_split_overlap(chap_sp, thresh_sp, eval_sp, leaked_mem)
+
+        # 3. End-to-end synthetic Proof-2 CLI run
+        import os
+
+        sub_env = dict(os.environ)
+        sub_env.setdefault("OMP_NUM_THREADS", "1")
+        sub_env.setdefault("MKL_NUM_THREADS", "1")
+        with tempfile.TemporaryDirectory() as td:
+            out_report = Path(td) / "proof2_syn.json"
+            proc_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(script09),
+                    "--synthetic",
+                    "--per-track",
+                    "6",
+                    "--out-report",
+                    str(out_report),
+                ],
+                cwd=str(repo_root),
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(proc_ok.returncode, 0)
+            rep = json.loads(out_report.read_text(encoding="utf-8"))
+            self.assertTrue(rep["overlap_audit"]["verified_disjoint"])
+            self.assertEqual(rep["evaluation_environment"], "synthetic_cpu")
+            self.assertGreater(rep["proof2_deltas"]["delta_tool_vs_closed"], 0.0)
+            for arm_key in ("closed_book_pruned", "neuromorphic_tool_pruned"):
+                for track in ("D_reason", "D_trivia", "D_arith", "overall"):
+                    self.assertIn(track, rep[arm_key])
+                    self.assertGreaterEqual(rep[arm_key][track], 0.0)
+                    self.assertLessEqual(rep[arm_key][track], 1.0)
+            ga = rep["ghost_alarm_metrics"]
+            for k in ("precision", "recall", "f1", "reason_false_alarm_rate"):
+                self.assertGreaterEqual(ga[k], 0.0)
+                self.assertLessEqual(ga[k], 1.0)
+            perf = rep["performance"]
+            self.assertGreaterEqual(perf["mean_interrupt_latency_ms"], 0.0)
+            self.assertGreaterEqual(perf["p95_interrupt_latency_ms"], 0.0)
+            self.assertGreater(perf["tok_per_sec"], 0.0)
+            self.assertEqual(perf["peak_vram_gb"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

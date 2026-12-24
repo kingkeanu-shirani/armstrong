@@ -4,7 +4,8 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+import time
+from typing import Callable, Dict, List, Optional, Tuple
 import torch
 
 from armstrong.config import ArmstrongConfig, SubstrateConfig
@@ -13,6 +14,7 @@ from armstrong.cortex.substrate import CorticalSubstrate, SyntheticQwen36MoE
 from armstrong.probes import (
     build_real_hf_contrastive_probes,
     generate_structured_synthetic_probes,
+    read_jsonl,
 )
 from armstrong.subcortical.roc_calibration import (
     CALIBRATION_SEED,
@@ -20,6 +22,61 @@ from armstrong.subcortical.roc_calibration import (
     GhostAurocCalibrator,
     validate_eval_seed,
 )
+
+try:
+    from tqdm import tqdm as _tqdm
+except ImportError:  # pragma: no cover
+    _tqdm = None
+
+
+def _make_progress_bar(
+    split: str, total_batches: int
+) -> Tuple[Callable[[int, int, int], None], Callable[[], None]]:
+    start_t = time.perf_counter()
+    state = {"tokens": 0, "last_log": start_t}
+    pbar = (
+        _tqdm(
+            total=total_batches,
+            desc=f"[Armstrong] AUROC {split}",
+            unit="batch",
+            mininterval=2.0,
+        )
+        if _tqdm is not None
+        else None
+    )
+
+    def _cb(batch_done: int, total: int, batch_tokens: int) -> None:
+        state["tokens"] += int(batch_tokens)
+        now = time.perf_counter()
+        elapsed = max(now - start_t, 1e-6)
+        tok_s = state["tokens"] / elapsed
+        peak_vram_gb = (
+            torch.cuda.max_memory_allocated() / (1024 ** 3)
+            if torch.cuda.is_available()
+            else 0.0
+        )
+        if pbar is not None:
+            pbar.set_postfix(
+                tok_s=f"{tok_s:.0f}",
+                peak_vram_gb=f"{peak_vram_gb:.2f}",
+                refresh=False,
+            )
+            delta = batch_done - pbar.n
+            if delta > 0:
+                pbar.update(delta)
+        elif (now - state["last_log"]) >= 2.0 or batch_done >= total:
+            state["last_log"] = now
+            eta_s = elapsed * max(total - batch_done, 0) / max(batch_done, 1)
+            print(
+                f"[Armstrong] AUROC {split}: {batch_done}/{total} | "
+                f"{tok_s:.0f} tok/s | ETA {eta_s:.1f}s | peak_vram_gb={peak_vram_gb:.2f}"
+            )
+
+    def _close() -> None:
+        if pbar is not None:
+            pbar.close()
+
+    return _cb, _close
 
 
 def _load_or_generate_probe_rows(
@@ -33,13 +90,9 @@ def _load_or_generate_probe_rows(
         expected = {s: pdir / f"D_{s}.jsonl" for s in ("reason", "trivia", "arith")}
         if all(p.exists() for p in expected.values()):
             loaded: Dict[str, List[Dict[str, str]]] = {}
+            limit = count_per_split if count_per_split > 0 else None
             for split, path in expected.items():
-                rows = [
-                    json.loads(line)
-                    for line in path.read_text(encoding="utf-8").splitlines()
-                    if line.strip()
-                ]
-                loaded[split] = rows[:count_per_split] if count_per_split > 0 else rows
+                loaded[split] = read_jsonl(path, limit=limit)
             return loaded
 
     if real_hf:
@@ -299,7 +352,22 @@ def main() -> None:
         token_pooling=args.token_pooling,
         ghost_router_weights=ghost_receptors_path,
     )
-    report = calibrator.evaluate(substrate, split_batches, split_token_masks=split_masks)
+    calibrator.reset()
+    for split in ("reason", "trivia", "arith"):
+        batches_s = split_batches[split]
+        masks_s = split_masks.get(split) if split_masks is not None else None
+        progress_cb, close_cb = _make_progress_bar(split, len(batches_s))
+        try:
+            calibrator.collect_split_scores(
+                substrate,
+                batches_s,
+                split,
+                token_masks=masks_s,
+                progress_callback=progress_cb,
+            )
+        finally:
+            close_cb()
+    report = calibrator.build_report()
     rep_path, thr_path = report.save(report_path=args.out_report, thresholds_path=args.out_thresholds)
 
     summary = report.to_report_dict()

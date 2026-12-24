@@ -2,12 +2,70 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
+import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Set
 
 from safetensors import safe_open
+
+
+def configure_transfer_environment(enable_hf_transfer: bool = False) -> Dict[str, Any]:
+    """
+    Configures high-bandwidth transfer environment variables for `huggingface_hub` v2.x.
+
+    Sets `HF_XET_HIGH_PERFORMANCE=1` when `enable_hf_transfer=True`, and only sets
+    `HF_HUB_ENABLE_HF_TRANSFER=1` when both requested and the `hf_transfer` package is
+    installed so `huggingface_hub` v2.x will never fail with an ImportError.
+    """
+    hf_transfer_installed = importlib.util.find_spec("hf_transfer") is not None
+    if enable_hf_transfer:
+        os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+        if hf_transfer_installed:
+            os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    return {
+        "enable_hf_transfer_requested": bool(enable_hf_transfer),
+        "hf_transfer_installed": hf_transfer_installed,
+        "HF_XET_HIGH_PERFORMANCE": os.environ.get("HF_XET_HIGH_PERFORMANCE", "0"),
+        "HF_HUB_ENABLE_HF_TRANSFER": os.environ.get("HF_HUB_ENABLE_HF_TRANSFER", "0"),
+    }
+
+
+def build_pre_upload_summary(manifest: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "shard_count": manifest["shard_count"],
+        "model_shards_total_bytes": manifest["model_shards_total_bytes"],
+        "model_shards_total_mb": manifest["model_shards_total_mb"],
+        "ghost_receptors_bytes": manifest["ghost_receptors_bytes"],
+        "ghost_receptors_mb": manifest["ghost_receptors_mb"],
+        "total_files": len(manifest["files_verified"]),
+        "total_bytes": manifest["total_bytes"],
+        "total_mb": manifest["total_mb"],
+        "shard_sizes_bytes": manifest["shard_sizes_bytes"],
+    }
+
+
+def _log_pre_upload_summary(manifest: Dict[str, Any], transfer_config: Dict[str, Any]) -> None:
+    print(
+        f"[Armstrong HF Upload] Pre-upload check: {manifest['shard_count']} model shard(s) "
+        f"({manifest['model_shards_total_mb']:.3f} MB), "
+        f"{manifest['ghost_receptor_file']} ({manifest['ghost_receptors_mb']:.3f} MB), "
+        f"{len(manifest['files_verified'])} total files ({manifest['total_mb']:.3f} MB).",
+        file=sys.stderr,
+    )
+    for shard_name, size_bytes in manifest["shard_sizes_bytes"].items():
+        size_mb = size_bytes / (1024.0 * 1024.0)
+        print(f"  - {shard_name}: {size_mb:.3f} MB ({size_bytes} bytes)", file=sys.stderr)
+    print(
+        f"[Armstrong HF Upload] Transfer config: "
+        f"HF_XET_HIGH_PERFORMANCE={transfer_config['HF_XET_HIGH_PERFORMANCE']}, "
+        f"HF_HUB_ENABLE_HF_TRANSFER={transfer_config['HF_HUB_ENABLE_HF_TRANSFER']} "
+        f"(hf_transfer_installed={transfer_config['hf_transfer_installed']})",
+        file=sys.stderr,
+    )
 
 
 def validate_checkpoint_dir(checkpoint_dir: str | Path) -> Dict[str, Any]:
@@ -194,6 +252,12 @@ def validate_checkpoint_dir(checkpoint_dir: str | Path) -> Dict[str, Any]:
 
     all_files = sorted(p for p in ckpt_path.rglob("*") if p.is_file())
     total_bytes = sum(p.stat().st_size for p in all_files)
+    shard_sizes_bytes = {
+        shard_name: int((ckpt_path / shard_name).stat().st_size)
+        for shard_name in disk_shards
+    }
+    model_shards_total_bytes = int(sum(shard_sizes_bytes.values()))
+    ghost_receptors_bytes = int(ghost_path.stat().st_size)
 
     return {
         "valid": True,
@@ -203,12 +267,18 @@ def validate_checkpoint_dir(checkpoint_dir: str | Path) -> Dict[str, Any]:
         "is_uniform_expert_count": bool(surgery_meta.get("is_uniform_expert_count", False)),
         "model_shards": disk_shards,
         "shard_count": len(disk_shards),
+        "shard_sizes_bytes": shard_sizes_bytes,
+        "model_shards_total_bytes": model_shards_total_bytes,
+        "model_shards_total_mb": round(model_shards_total_bytes / (1024.0 * 1024.0), 3),
         "has_index_json": has_index_json,
         "total_model_tensors": total_model_tensors,
         "ghost_receptor_file": ghost_filename,
         "ghost_receptor_count": len(ghost_keys),
         "ghost_receptor_keys": ghost_keys,
+        "ghost_receptors_bytes": ghost_receptors_bytes,
+        "ghost_receptors_mb": round(ghost_receptors_bytes / (1024.0 * 1024.0), 3),
         "total_bytes": int(total_bytes),
+        "total_mb": round(total_bytes / (1024.0 * 1024.0), 3),
         "files_verified": [str(p.relative_to(ckpt_path)) for p in all_files],
     }
 
@@ -219,11 +289,17 @@ def upload_checkpoint_dir(
     private: bool = True,
     token: str | None = None,
     commit_message: str = "Upload verified Project Armstrong pruned checkpoint",
+    enable_hf_transfer: bool = False,
 ) -> Dict[str, Any]:
     """Validates and uploads a packed checkpoint directory using `huggingface_hub` v2.x `HfApi`."""
+    transfer_config = configure_transfer_environment(enable_hf_transfer=enable_hf_transfer)
+
     from huggingface_hub import HfApi
 
     manifest = validate_checkpoint_dir(checkpoint_dir)
+    pre_upload_summary = build_pre_upload_summary(manifest)
+    _log_pre_upload_summary(manifest, transfer_config)
+
     resolved_token = token or os.environ.get("HF_TOKEN")
     api = HfApi(token=resolved_token)
 
@@ -233,11 +309,20 @@ def upload_checkpoint_dir(
         private=private,
         exist_ok=True,
     )
+    t0 = time.perf_counter()
     commit_info = api.upload_folder(
         repo_id=repo_id,
         folder_path=str(Path(checkpoint_dir)),
         repo_type="model",
         commit_message=commit_message,
+    )
+    elapsed_sec = max(time.perf_counter() - t0, 1e-9)
+    total_mb = manifest["total_bytes"] / (1024.0 * 1024.0)
+    upload_mb_s = total_mb / elapsed_sec
+    print(
+        f"[Armstrong HF Upload] Upload complete in {elapsed_sec:.3f}s "
+        f"({total_mb:.3f} MB @ {upload_mb_s:.3f} MB/s).",
+        file=sys.stderr,
     )
     return {
         "dry_run": False,
@@ -245,6 +330,11 @@ def upload_checkpoint_dir(
         "repo_url": str(repo_url),
         "private": private,
         "commit_url": str(getattr(commit_info, "commit_url", "")),
+        "elapsed_sec": round(elapsed_sec, 6),
+        "total_mb": round(total_mb, 3),
+        "upload_mb_s": round(upload_mb_s, 3),
+        "transfer_config": transfer_config,
+        "pre_upload_summary": pre_upload_summary,
         "manifest": manifest,
     }
 
@@ -272,10 +362,18 @@ def main() -> None:
         action="store_true",
         help="Run full local integrity verification and print manifest JSON without network calls.",
     )
+    parser.add_argument(
+        "--enable-hf-transfer",
+        action="store_true",
+        help="Enable high-bandwidth transfer settings (HF_XET_HIGH_PERFORMANCE=1 and HF_HUB_ENABLE_HF_TRANSFER=1 if installed).",
+    )
     args = parser.parse_args()
 
     if args.dry_run:
+        transfer_config = configure_transfer_environment(enable_hf_transfer=bool(args.enable_hf_transfer))
         manifest = validate_checkpoint_dir(args.checkpoint_dir)
+        pre_upload_summary = build_pre_upload_summary(manifest)
+        _log_pre_upload_summary(manifest, transfer_config)
         print(
             json.dumps(
                 {
@@ -283,6 +381,8 @@ def main() -> None:
                     "repo_id": args.repo_id,
                     "private": bool(args.private),
                     "commit_message": args.commit_message,
+                    "transfer_config": transfer_config,
+                    "pre_upload_summary": pre_upload_summary,
                     "manifest": manifest,
                 },
                 indent=2,
@@ -299,6 +399,7 @@ def main() -> None:
         private=bool(args.private),
         token=args.token,
         commit_message=args.commit_message,
+        enable_hf_transfer=bool(args.enable_hf_transfer),
     )
     print(json.dumps(result, indent=2))
 

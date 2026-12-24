@@ -451,6 +451,43 @@ class CorticalSubstrate:
             torch.cuda.empty_cache()
         return pinned
 
+    @staticmethod
+    def _maybe_enable_grouped_mm_experts(model: nn.Module, allow_cpu: bool = False) -> bool:
+        """
+        Safely enables Hugging Face's vectorized `grouped_mm` routed-expert kernel when
+        supported by PyTorch and compatible with the model's device, dtype, and config.
+        """
+        if not callable(getattr(model, "set_experts_implementation", None)):
+            return False
+        grouped_mm_fn = getattr(F, "grouped_mm", None) or getattr(torch, "_grouped_mm", None)
+        if grouped_mm_fn is None:
+            return False
+
+        model_cfg = getattr(model, "config", None)
+        if getattr(model_cfg, "_experts_implementation", None) == "deepgemm_megamoe":
+            return False
+        text_cfg = getattr(model_cfg, "text_config", None)
+        if getattr(text_cfg, "_experts_implementation", None) == "deepgemm_megamoe":
+            return False
+
+        for name, param in model.named_parameters():
+            if "expert" in name.lower() and "float8" in str(param.dtype):
+                return False
+        for name, buf in model.named_buffers():
+            if "expert" in name.lower() and "float8" in str(buf.dtype):
+                return False
+
+        if not allow_cpu and not any(
+            p.device.type == "cuda" and p.dtype == torch.bfloat16 for p in model.parameters()
+        ):
+            return False
+
+        try:
+            model.set_experts_implementation("grouped_mm")
+            return True
+        except Exception:
+            return False
+
     @classmethod
     def from_pretrained_5090(
         cls,
@@ -486,6 +523,7 @@ class CorticalSubstrate:
         )
         if should_pin_vision:
             cls._pin_vision_modules_to_cpu(model)
+        cls._maybe_enable_grouped_mm_experts(model)
         model.eval()
         return cls(model=model, cfg=cfg)
 
@@ -687,6 +725,7 @@ class CorticalSubstrate:
 
         # 8. Cast floating-point weights to dtype & dispatch to device_map
         _dispatch_model_to_device(model, device_map=device_map, dtype=dtype)
+        cls._maybe_enable_grouped_mm_experts(model)
         model.eval()
 
         # 9. Attach laminar_mask and ghost_router_weights onto CorticalSubstrate

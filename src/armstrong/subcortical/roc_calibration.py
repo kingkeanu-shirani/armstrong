@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import inspect
 import json
 import math
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -572,6 +573,7 @@ class GhostAurocCalibrator:
         batches: List[torch.Tensor],
         split: str,
         token_masks: Optional[List[torch.Tensor]] = None,
+        progress_callback: Optional[Callable[[int, int, int], None]] = None,
     ) -> Dict[int, Dict[str, List[float]]]:
         """Runs forward passes on `batches` and records per-layer `fact` and `calc` ghost mass."""
         if split not in self._scores:
@@ -631,45 +633,74 @@ class GhostAurocCalibrator:
             l_idx: {"fact": [], "calc": []} for l_idx in sorted(self.mask.layers.keys())
         }
 
+        fwd_extra_kwargs: Dict[str, Any] = {}
         try:
-            for b_idx, input_ids in enumerate(batches):
-                captured_outputs.clear()
-                captured_inputs.clear()
-                if input_ids.ndim == 1:
-                    input_ids = input_ids.unsqueeze(0)
-                batch_size, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
+            sig = inspect.signature(substrate.model.forward)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if "use_cache" in params or has_var_kw:
+                fwd_extra_kwargs["use_cache"] = False
+            if "logits_to_keep" in params:
+                fwd_extra_kwargs["logits_to_keep"] = 1
+        except (TypeError, ValueError):
+            fwd_extra_kwargs = {}
 
-                t_mask = token_masks[b_idx] if (token_masks is not None and b_idx < len(token_masks)) else None
-                if t_mask is not None:
-                    if t_mask.ndim == 1:
-                        t_mask = t_mask.unsqueeze(0)
-                    attn_mask = (t_mask > 0).to(dtype=torch.long, device=input_ids.device)
-                    try:
-                        _ = substrate.model(input_ids, attention_mask=attn_mask)
-                    except TypeError:
+        total_batches = len(batches)
+        try:
+            with torch.inference_mode():
+                for b_idx, input_ids in enumerate(batches):
+                    captured_outputs.clear()
+                    captured_inputs.clear()
+                    if input_ids.ndim == 1:
+                        input_ids = input_ids.unsqueeze(0)
+                    batch_size, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
+
+                    t_mask = token_masks[b_idx] if (token_masks is not None and b_idx < len(token_masks)) else None
+                    call_kwargs = dict(fwd_extra_kwargs)
+                    if t_mask is not None:
+                        if t_mask.ndim == 1:
+                            t_mask = t_mask.unsqueeze(0)
+                        attn_mask = (t_mask > 0).to(dtype=torch.long, device=input_ids.device)
+                        call_kwargs["attention_mask"] = attn_mask
+
+                    if call_kwargs:
+                        try:
+                            _ = substrate.model(input_ids, **call_kwargs)
+                        except TypeError:
+                            if "attention_mask" in call_kwargs and fwd_extra_kwargs:
+                                try:
+                                    _ = substrate.model(input_ids, attention_mask=call_kwargs["attention_mask"])
+                                except TypeError:
+                                    _ = substrate.model(input_ids)
+                            else:
+                                _ = substrate.model(input_ids)
+                    else:
                         _ = substrate.model(input_ids)
-                else:
-                    _ = substrate.model(input_ids)
 
-                for l_idx in sorted(self.mask.layers.keys()):
-                    use_packed = layer_uses_packed.get(l_idx, False)
-                    buf = captured_inputs.get(l_idx) if use_packed else captured_outputs.get(l_idx)
-                    if buf is None:
-                        continue
-                    f_vals, c_vals = self._score_batch_tensor(
-                        layer_idx=l_idx,
-                        batch_logits_or_hidden=buf,
-                        batch_size=batch_size,
-                        seq_len=seq_len,
-                        token_mask=t_mask,
-                        use_packed_ghost=use_packed,
-                        acc_helper=acc_helper,
-                    )
-                    self._scores[split][l_idx]["fact"].extend(f_vals)
-                    self._scores[split][l_idx]["calc"].extend(c_vals)
-                    split_added[l_idx]["fact"].extend(f_vals)
-                    split_added[l_idx]["calc"].extend(c_vals)
+                    for l_idx in sorted(self.mask.layers.keys()):
+                        use_packed = layer_uses_packed.get(l_idx, False)
+                        buf = captured_inputs.get(l_idx) if use_packed else captured_outputs.get(l_idx)
+                        if buf is None:
+                            continue
+                        f_vals, c_vals = self._score_batch_tensor(
+                            layer_idx=l_idx,
+                            batch_logits_or_hidden=buf,
+                            batch_size=batch_size,
+                            seq_len=seq_len,
+                            token_mask=t_mask,
+                            use_packed_ghost=use_packed,
+                            acc_helper=acc_helper,
+                        )
+                        self._scores[split][l_idx]["fact"].extend(f_vals)
+                        self._scores[split][l_idx]["calc"].extend(c_vals)
+                        split_added[l_idx]["fact"].extend(f_vals)
+                        split_added[l_idx]["calc"].extend(c_vals)
+
+                    if progress_callback is not None:
+                        progress_callback(b_idx + 1, total_batches, int(input_ids.numel()))
         finally:
+            captured_outputs.clear()
+            captured_inputs.clear()
             for h in handles:
                 h.remove()
 

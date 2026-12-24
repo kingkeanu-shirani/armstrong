@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import random
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterator, List, Optional
 
 GSM8K_CALC_RE = re.compile(r"<<([^>=]+)=([^>]+)>>(?:\s*\2)?")
 BOXED_RE = re.compile(r"\\boxed\{[^{}]*\}")
@@ -246,6 +246,35 @@ def build_real_hf_contrastive_probes(
     return formatted
 
 
+def iter_jsonl(path: str | Path) -> Iterator[Dict[str, Any]]:
+    """
+    Streams JSONL records splitting strictly on physical `\\n` line endings,
+    preserving embedded Unicode separators (e.g. \\u2028, \\u2029, \\x85) inside JSON strings.
+    """
+    in_path = Path(path)
+    with in_path.open("r", encoding="utf-8", newline="\n") as fh:
+        for line_no, raw_line in enumerate(fh, start=1):
+            line = raw_line.rstrip("\r\n")
+            if not line.strip():
+                continue
+            try:
+                yield json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSONL at {path}:{line_no}: {exc}") from exc
+
+
+def read_jsonl(path: str | Path, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Reads up to `limit` JSONL records using physical-newline `iter_jsonl` parsing."""
+    if limit is not None and limit <= 0:
+        return []
+    rows: List[Dict[str, Any]] = []
+    for row in iter_jsonl(path):
+        rows.append(row)
+        if limit is not None and len(rows) >= limit:
+            break
+    return rows
+
+
 def write_probes_jsonl(
     out_dir: str | Path,
     count_per_split: int = 200,
@@ -262,7 +291,7 @@ def write_probes_jsonl(
     paths: Dict[str, Path] = {}
     for split_name, rows in splits.items():
         p = out / f"D_{split_name}.jsonl"
-        with p.open("w", encoding="utf-8") as fh:
+        with p.open("w", encoding="utf-8", newline="\n") as fh:
             for row in rows:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
         paths[split_name] = p

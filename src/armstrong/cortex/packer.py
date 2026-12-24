@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import torch
 
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask
@@ -14,6 +18,10 @@ FUSED_EXPERT_KEY_RE = re.compile(
     r"layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)(?:\.(?:weight|weight_scale_inv|scale))?$"
 )
 ROUTER_KEY_RE = re.compile(r"layers\.(\d+)\.mlp\.gate\.weight$")
+
+
+def default_num_pack_workers() -> int:
+    return min(8, os.cpu_count() or 1)
 
 ANCILLARY_FILENAMES = (
     "tokenizer.json",
@@ -146,7 +154,16 @@ class CheckpointSurgicalPacker:
         }
         return cfg
 
-    def pack_directory(self, model_dir: str | Path, out_dir: str | Path) -> Dict[str, int]:
+    def pack_directory(
+        self,
+        model_dir: str | Path,
+        out_dir: str | Path,
+        num_workers: Optional[int] = None,
+        show_progress: bool = False,
+    ) -> Dict[str, Any]:
+        if num_workers is not None and int(num_workers) < 1:
+            raise ValueError("num_workers must be >= 1")
+
         src = Path(model_dir)
         dst = Path(out_dir)
         if src.resolve() == dst.resolve():
@@ -161,7 +178,15 @@ class CheckpointSurgicalPacker:
         if not shards:
             raise FileNotFoundError(f"No .safetensors shards found in {src}")
 
-        agg_stats = {
+        eff_workers = max(
+            1,
+            min(
+                int(num_workers) if num_workers is not None else default_num_pack_workers(),
+                len(shards),
+            ),
+        )
+
+        agg_stats: Dict[str, Any] = {
             "params_before": 0,
             "params_after": 0,
             "params_excised": 0,
@@ -171,20 +196,90 @@ class CheckpointSurgicalPacker:
         all_ghosts: Dict[str, torch.Tensor] = {}
         new_weight_map: Dict[str, str] = {}
 
-        for shard in shards:
+        def _process_shard(
+            shard_idx: int, shard: Path
+        ) -> Tuple[int, str, Dict[str, str], Dict[str, torch.Tensor], Dict[str, int], int]:
             sd = load_file(str(shard))
             packed_sd, ghosts, st = self.pack_state_dict(sd)
+            shard_weight_map: Dict[str, str] = {}
+            shard_bytes_after = 0
             if packed_sd:
+                packed_sd = dict(sorted(packed_sd.items()))
                 save_file(packed_sd, str(dst / shard.name))
                 for tensor_key, t_val in packed_sd.items():
-                    new_weight_map[tensor_key] = shard.name
-                    agg_stats["total_bytes_after"] += t_val.numel() * t_val.element_size()
+                    shard_weight_map[tensor_key] = shard.name
+                    shard_bytes_after += t_val.numel() * t_val.element_size()
+            del sd
+            del packed_sd
+            return (shard_idx, shard.name, shard_weight_map, ghosts, st, shard_bytes_after)
+
+        pbar = None
+        if show_progress:
+            try:
+                from tqdm import tqdm
+
+                pbar = tqdm(
+                    total=len(shards),
+                    unit="shards",
+                    desc="Packing shards",
+                    mininterval=1.0,
+                )
+            except ImportError:
+                pbar = None
+
+        t0 = time.perf_counter()
+        results_by_idx: Dict[
+            int, Tuple[int, str, Dict[str, str], Dict[str, torch.Tensor], Dict[str, int], int]
+        ] = {}
+        bytes_processed = 0
+        completed_shards = 0
+
+        def _record_progress(shard_bytes: int) -> None:
+            nonlocal bytes_processed, completed_shards
+            bytes_processed += shard_bytes
+            completed_shards += 1
+            cur_elapsed = max(time.perf_counter() - t0, 1e-9)
+            cur_mb_s = (bytes_processed / (1024.0 * 1024.0)) / cur_elapsed
+            if pbar is not None:
+                pbar.set_postfix_str(f"{cur_mb_s:.1f} MB/s", refresh=False)
+                pbar.update(1)
+            elif show_progress:
+                print(
+                    f"[Armstrong] Packed {completed_shards}/{len(shards)} shards ({cur_mb_s:.1f} MB/s)",
+                    file=sys.stderr,
+                )
+
+        try:
+            if eff_workers == 1:
+                for shard_idx, shard in enumerate(shards):
+                    res = _process_shard(shard_idx, shard)
+                    results_by_idx[res[0]] = res
+                    _record_progress(res[5])
+            else:
+                with ThreadPoolExecutor(max_workers=eff_workers) as executor:
+                    futures = [
+                        executor.submit(_process_shard, shard_idx, shard)
+                        for shard_idx, shard in enumerate(shards)
+                    ]
+                    for fut in as_completed(futures):
+                        res = fut.result()
+                        results_by_idx[res[0]] = res
+                        _record_progress(res[5])
+        finally:
+            if pbar is not None:
+                pbar.close()
+
+        # Deterministically merge per-shard outputs in strictly sorted shard_idx order
+        for shard_idx in range(len(shards)):
+            _, _shard_name, shard_weight_map, ghosts, st, shard_bytes_after = results_by_idx[shard_idx]
+            new_weight_map.update(shard_weight_map)
+            agg_stats["total_bytes_after"] += shard_bytes_after
             all_ghosts.update(ghosts)
             for k, v in st.items():
                 agg_stats[k] += v
 
         if all_ghosts:
-            save_file(all_ghosts, str(dst / "ghost_receptors.safetensors"))
+            save_file(dict(sorted(all_ghosts.items())), str(dst / "ghost_receptors.safetensors"))
 
         src_index = src / "model.safetensors.index.json"
         if src_index.exists() or len(shards) > 1:
@@ -207,5 +302,13 @@ class CheckpointSurgicalPacker:
                 shutil.copy2(candidate, dst / fname)
 
         self.mask.save_json(dst / "armstrong_laminar_mask.json")
+
+        elapsed = max(time.perf_counter() - t0, 1e-9)
+        throughput_mb_s = (agg_stats["total_bytes_after"] / (1024.0 * 1024.0)) / elapsed
+        agg_stats["num_workers"] = int(eff_workers)
+        agg_stats["shards_packed"] = int(len(shards))
+        agg_stats["elapsed_sec"] = round(elapsed, 6)
+        agg_stats["throughput_mb_s"] = round(throughput_mb_s, 3)
+
         (dst / "armstrong_pack_report.json").write_text(json.dumps(agg_stats, indent=2), encoding="utf-8")
         return agg_stats
