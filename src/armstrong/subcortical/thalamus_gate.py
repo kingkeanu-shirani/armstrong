@@ -8,6 +8,7 @@ from typing import Any, List, Optional, Sequence, Set, Tuple, Union
 
 _OPEN_SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b", re.IGNORECASE)
 _SAFE_TAG_RE = re.compile(r"<[^<>]+>")
+_OBS_CLOSE_INJECT_RE = re.compile(r"</\s*obs\s*>", re.IGNORECASE)
 _HTML_TRIGGERS = ("<html", "<script", "<style", "<!doctype")
 
 
@@ -116,7 +117,14 @@ class ThalamusSensoryGate:
         return int(lo) <= int(layer_idx) < int(hi)
 
     def filter_tool_observation(self, tool_name: str, raw_output: str) -> str:
-        safe_tool = str(tool_name)
+        safe_tool = (
+            str(tool_name)
+            .replace("\x00", "")
+            .replace("'", "")
+            .replace('"', "")
+            .replace("<", "")
+            .replace(">", "")
+        )
         cleaned = "" if raw_output is None else str(raw_output).replace("\x00", "").strip()
         limit = max(0, int(self.max_chars))
 
@@ -141,6 +149,9 @@ class ThalamusSensoryGate:
                 tail = "\n".join(lines[-10:])
                 cleaned = f"{head}\n  ... [Thalamus compressed {len(lines) - 14} stack lines] ...\n{tail}"
 
+        # Neutralize any embedded </obs> breakout injection before and after length gating
+        cleaned = _OBS_CLOSE_INJECT_RE.sub(r"<\/obs>", cleaned)
+
         if limit == 0:
             cleaned = ""
         elif len(cleaned) > limit:
@@ -160,6 +171,10 @@ class ThalamusSensoryGate:
                 cleaned = cleaned[:limit]
             else:
                 cleaned = cleaned[: limit - 3] + "..."
+
+        # Final post-slice safety guard against accidental </obs> reassembly
+        if _OBS_CLOSE_INJECT_RE.search(cleaned):
+            cleaned = _OBS_CLOSE_INJECT_RE.sub(r"<\/obs>", cleaned)[:limit]
 
         return f"<obs tool='{safe_tool}'>{cleaned}</obs>"
 

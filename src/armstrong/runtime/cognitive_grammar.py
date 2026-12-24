@@ -20,10 +20,8 @@ class GrammarEventKind(str, Enum):
 
 
 _ATTR_RE = re.compile(r"""([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
-_OBS_SPAN_RE = re.compile(
-    r"<obs(?:\s+tool=(?:'[^']*'|\"[^\"]*\")|\s+[^>]*)?>.*?</obs>",
-    re.DOTALL,
-)
+_OBS_CLOSE_RE = re.compile(r"</\s*obs\s*>", re.IGNORECASE)
+_CALL_CLOSE_RE = re.compile(r"</\s*call\s*>", re.IGNORECASE)
 _LEGACY_CALL_HEAD_RE = re.compile(r"<CALL:([A-Za-z_][A-Za-z0-9_]*)\(")
 
 _TOOL_DEFAULT_ARG_KEY: Dict[str, str] = {
@@ -150,7 +148,7 @@ def format_call(tool: str, payload: Union[str, Dict[str, Any]]) -> str:
         body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     else:
         body = str(payload)
-    body = body.replace("</call>", "<\\/call>")
+    body = _CALL_CLOSE_RE.sub(r"<\/call>", body)
     return f'<call tool="{safe_tool}">{body}</call>'
 
 
@@ -166,7 +164,7 @@ def format_legacy_call(tool: str, kwargs: Dict[str, Any]) -> str:
 
 def format_obs(tool: str, content: str) -> str:
     safe_tool = _escape_attr(tool)
-    safe_body = str(content).replace("</obs>", "<\\/obs>").strip()
+    safe_body = _OBS_CLOSE_RE.sub(r"<\/obs>", str(content)).strip()
     return f'<obs tool="{safe_tool}">{safe_body}</obs>'
 
 
@@ -203,26 +201,27 @@ def parse_tool_call_kwargs(tool_name: str, raw_body: str) -> Dict[str, Any]:
             parsed = json.loads(body)
             if isinstance(parsed, dict):
                 return {str(k): v for k, v in parsed.items()}
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
             pass
 
-    try:
-        tree = ast.parse(f"_fn({body})", mode="eval")
-        if isinstance(tree.body, ast.Call) and (tree.body.keywords or tree.body.args):
-            kwargs: Dict[str, Any] = {}
-            all_literal = True
-            for kw in tree.body.keywords:
-                if kw.arg is None:
-                    all_literal = False
-                    break
-                kwargs[kw.arg] = ast.literal_eval(kw.value)
-            if all_literal and kwargs and not tree.body.args:
-                return kwargs
-            if all_literal and len(tree.body.args) == 1 and not kwargs:
-                default_key = _TOOL_DEFAULT_ARG_KEY.get(tool_name, "input")
-                return {default_key: ast.literal_eval(tree.body.args[0])}
-    except (SyntaxError, ValueError, TypeError):
-        pass
+    if "\x00" not in body and len(body) <= 65_536:
+        try:
+            tree = ast.parse(f"_fn({body})", mode="eval")
+            if isinstance(tree.body, ast.Call) and (tree.body.keywords or tree.body.args):
+                kwargs: Dict[str, Any] = {}
+                all_literal = True
+                for kw in tree.body.keywords:
+                    if kw.arg is None:
+                        all_literal = False
+                        break
+                    kwargs[kw.arg] = ast.literal_eval(kw.value)
+                if all_literal and kwargs and not tree.body.args:
+                    return kwargs
+                if all_literal and len(tree.body.args) == 1 and not kwargs:
+                    default_key = _TOOL_DEFAULT_ARG_KEY.get(tool_name, "input")
+                    return {default_key: ast.literal_eval(tree.body.args[0])}
+        except (SyntaxError, ValueError, TypeError, RecursionError, MemoryError):
+            pass
 
     default_key = _TOOL_DEFAULT_ARG_KEY.get(tool_name, "input")
     return {default_key: body}
@@ -538,11 +537,38 @@ def parse_cognitive_grammar(text: str) -> List[GrammarEvent]:
 def extract_obs_char_spans(text: str) -> List[Tuple[int, int]]:
     """
     Returns `(start, end)` character spans (inclusive start, exclusive end) for every
-    `<obs ...>...</obs>` block in `text`.
+    `<obs ...>...</obs>` block in `text` using a linear-time quote-aware O(n) scanner
+    (immune to ReDoS on repeated unclosed `<obs` tags and handles `>` inside quoted attrs).
     """
     if not text:
         return []
-    return [(m.start(), m.end()) for m in _OBS_SPAN_RE.finditer(text)]
+    spans: List[Tuple[int, int]] = []
+    n = len(text)
+    pos = 0
+    close_tok = "</obs>"
+    close_len = len(close_tok)
+
+    while pos < n:
+        start = text.find("<obs", pos)
+        if start == -1:
+            break
+        after_head = start + 4
+        if after_head >= n:
+            break
+        nxt = text[after_head]
+        if nxt not in (" ", "\t", "\n", "\r", ">"):
+            pos = after_head
+            continue
+        gt_idx = _find_tag_close_gt(text, after_head)
+        if gt_idx == -1:
+            break
+        close_pos = text.find(close_tok, gt_idx + 1)
+        if close_pos == -1:
+            break
+        end = close_pos + close_len
+        spans.append((start, end))
+        pos = end
+    return spans
 
 
 def _spans_overlap(a_start: int, a_end: int, spans: Sequence[Tuple[int, int]]) -> bool:

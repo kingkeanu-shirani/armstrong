@@ -20,7 +20,10 @@ Z3_CALLABLE_COMBINATORS = {"And", "Or", "Not", "Xor", "Distinct", "Implies", "If
 Z3_MAX_INPUT_CHARS = 65_536
 Z3_MAX_CLAUSES = 256
 Z3_MAX_POW_EXP = 64
+Z3_MAX_INT_BITS = 2048
+Z3_MAX_BV_WIDTH = 256
 SANDBOX_MAX_OUTPUT_CHARS = 65_536
+SANDBOX_MAX_CAPTURE_BYTES = 131_072
 _FORMAL_ALLOWED_DOMAINS = frozenset({"int", "real", "bool", "bv32", "bv64"})
 _FORMAL_CALLABLE_HELPERS = frozenset({
     "And", "Or", "Not", "Xor", "Distinct", "Implies", "If",
@@ -42,7 +45,16 @@ _LEAN4_FORBIDDEN_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("implemented_by", re.compile(r"\bimplemented_by\b")),
     ("extern", re.compile(r"\bextern\b")),
     ("partial def", re.compile(r"\bpartial\s+def\b")),
-    ("custom axiom", re.compile(r"(?:^|[;\n])\s*(?:(?:private|protected|noncomputable)\s+)*axiom\b")),
+    ("unsafe decl", re.compile(r"\bunsafe\s+(?:def|theorem|lemma|axiom|opaque|instance|structure|inductive)\b")),
+    ("native_decide", re.compile(r"\bnative_decide\b")),
+    ("ofReduceBool", re.compile(r"\bofReduceBool\b")),
+    ("trustCompiler", re.compile(r"\btrustCompiler\b")),
+    (
+        "custom axiom",
+        re.compile(
+            r"(?:^|[;\n])\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|unsafe|local|scoped)\s+)*axiom\b"
+        ),
+    ),
 )
 _LEAN4_DECL_RE = re.compile(
     r"(?:^|\n)\s*(?:(?:private|protected|noncomputable)\s+)*(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)\b"
@@ -122,6 +134,8 @@ def _validate_z3_clause_ast(clause: str, allowed_names: Set[str]) -> Tuple[bool,
             if node.keywords:
                 return False, "keyword arguments are not permitted in Z3 clauses"
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            if isinstance(node.left, ast.BinOp) and isinstance(node.left.op, ast.Pow):
+                return False, "nested exponentiation is not permitted in Z3 clauses"
             exp_val = None
             if isinstance(node.right, ast.Constant) and isinstance(node.right.value, (int, float)):
                 exp_val = node.right.value
@@ -134,6 +148,9 @@ def _validate_z3_clause_ast(clause: str, allowed_names: Set[str]) -> Tuple[bool,
                 exp_val = -node.right.operand.value
             if exp_val is None or abs(float(exp_val)) > Z3_MAX_POW_EXP:
                 return False, f"exponent must be a small constant <= {Z3_MAX_POW_EXP}"
+            if isinstance(node.left, ast.Constant) and isinstance(node.left.value, int) and not isinstance(node.left.value, bool):
+                if abs(node.left.value) > 1 and exp_val > 0 and int(exp_val) * abs(node.left.value).bit_length() > Z3_MAX_INT_BITS:
+                    return False, f"constant power bit-length exceeds safe limit ({Z3_MAX_INT_BITS})"
 
         for child in ast.iter_child_nodes(node):
             stack.append((child, depth + 1))
@@ -343,8 +360,16 @@ def _eval_formal_ast_to_z3(
         if isinstance(node.op, ast.BitXor):
             return left ^ right
         if isinstance(node.op, ast.LShift):
+            if isinstance(right, int) and not isinstance(right, bool):
+                if right < 0 or right > Z3_MAX_INT_BITS:
+                    raise ValueError(f"shift count {right} exceeds safe limit ({Z3_MAX_INT_BITS})")
+                if isinstance(left, int) and not isinstance(left, bool) and left != 0:
+                    if abs(left).bit_length() + right > Z3_MAX_INT_BITS:
+                        raise ValueError(f"bit-shift result exceeds safe bit-length ({Z3_MAX_INT_BITS})")
             return left << right
         if isinstance(node.op, ast.RShift):
+            if isinstance(right, int) and not isinstance(right, bool) and (right < 0 or right > Z3_MAX_INT_BITS):
+                raise ValueError(f"right-shift count {right} exceeds safe limit ({Z3_MAX_INT_BITS})")
             return left >> right
         if isinstance(node.op, ast.Pow):
             exp_val: Optional[int] = None
@@ -360,6 +385,9 @@ def _eval_formal_ast_to_z3(
                 exp_val = -int(node.right.operand.value)
             if exp_val is None or abs(exp_val) > Z3_MAX_POW_EXP:
                 raise ValueError(f"exponent must be an integer constant with |e| <= {Z3_MAX_POW_EXP}")
+            if isinstance(left, int) and not isinstance(left, bool) and abs(left) > 1 and exp_val > 0:
+                if exp_val * abs(left).bit_length() > Z3_MAX_INT_BITS:
+                    raise ValueError(f"integer power bit-length exceeds safe limit ({Z3_MAX_INT_BITS})")
             if z3_mod.is_bv(left):
                 if exp_val < 0:
                     raise ValueError("negative exponent not supported for BitVec")
@@ -479,19 +507,31 @@ def _eval_formal_ast_to_z3(
         if fn_name == "ZeroExt":
             if len(args) != 2:
                 raise ValueError("ZeroExt expects 2 arguments")
-            bits = int(node.args[0].value) if isinstance(node.args[0], ast.Constant) else 0
+            if not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, int) and not isinstance(node.args[0].value, bool)):
+                raise ValueError("ZeroExt bit-width must be an integer constant")
+            bits = int(node.args[0].value)
+            if bits < 0 or bits > Z3_MAX_BV_WIDTH or (z3_mod.is_bv(args[1]) and args[1].size() + bits > Z3_MAX_BV_WIDTH):
+                raise ValueError(f"ZeroExt bit-width {bits} exceeds safe limit ({Z3_MAX_BV_WIDTH})")
             return z3_mod.ZeroExt(bits, args[1])
         if fn_name == "SignExt":
             if len(args) != 2:
                 raise ValueError("SignExt expects 2 arguments")
-            bits = int(node.args[0].value) if isinstance(node.args[0], ast.Constant) else 0
+            if not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, int) and not isinstance(node.args[0].value, bool)):
+                raise ValueError("SignExt bit-width must be an integer constant")
+            bits = int(node.args[0].value)
+            if bits < 0 or bits > Z3_MAX_BV_WIDTH or (z3_mod.is_bv(args[1]) and args[1].size() + bits > Z3_MAX_BV_WIDTH):
+                raise ValueError(f"SignExt bit-width {bits} exceeds safe limit ({Z3_MAX_BV_WIDTH})")
             return z3_mod.SignExt(bits, args[1])
         if fn_name == "BV2Int":
             return z3_mod.BV2Int(*args)
         if fn_name == "Int2BV":
             if len(args) != 2:
                 raise ValueError("Int2BV expects 2 arguments")
-            bits = int(node.args[1].value) if isinstance(node.args[1], ast.Constant) else 32
+            if not (isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, int) and not isinstance(node.args[1].value, bool)):
+                raise ValueError("Int2BV bit-width must be an integer constant")
+            bits = int(node.args[1].value)
+            if bits < 1 or bits > Z3_MAX_BV_WIDTH:
+                raise ValueError(f"Int2BV bit-width {bits} exceeds safe limit ({Z3_MAX_BV_WIDTH})")
             return z3_mod.Int2BV(args[0], bits)
 
     raise ValueError(f"unsupported AST construct `{type(node).__name__}`")
@@ -584,6 +624,8 @@ class McpHotToolRegistry:
         )
 
         def _python_sandbox(code: str) -> str:
+            import os as _os
+
             if not isinstance(code, str):
                 return "SANDBOX_ERROR: code must be a string."
             if "\x00" in code:
@@ -593,31 +635,50 @@ class McpHotToolRegistry:
             with tempfile.TemporaryDirectory(prefix="armstrong_sbx_") as tmpdir:
                 runner_path = Path(tmpdir) / "_runner.py"
                 script_path = Path(tmpdir) / "verify.py"
+                stdout_path = Path(tmpdir) / "_stdout.log"
+                stderr_path = Path(tmpdir) / "_stderr.log"
                 runner_path.write_text(
                     SANDBOX_RUNNER_TEMPLATE.format(cpu_soft=cpu_soft, cpu_hard=cpu_hard),
                     encoding="utf-8",
                 )
                 script_path.write_text(code, encoding="utf-8")
                 clean_env = {"PATH": "/usr/bin:/bin", "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
-                try:
-                    proc = subprocess.run(
+                with stdout_path.open("wb") as out_fh, stderr_path.open("wb") as err_fh:
+                    proc = subprocess.Popen(
                         [sys.executable, "-I", "-B", str(runner_path), str(script_path)],
                         cwd=tmpdir,
                         env=clean_env,
-                        capture_output=True,
-                        text=True,
-                        timeout=self.sandbox_timeout_sec,
+                        stdout=out_fh,
+                        stderr=err_fh,
+                        start_new_session=True,
                     )
-                except subprocess.TimeoutExpired:
-                    return f"SANDBOX_TIMEOUT: exceeded {self.sandbox_timeout_sec:.1f}s limit."
+                    try:
+                        proc.wait(timeout=self.sandbox_timeout_sec)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            _os.killpg(proc.pid, signal.SIGKILL)
+                        except OSError:
+                            proc.kill()
+                        try:
+                            proc.wait(timeout=1.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        return f"SANDBOX_TIMEOUT: exceeded {self.sandbox_timeout_sec:.1f}s limit."
+
                 if proc.returncode == -signal.SIGXCPU:
                     return f"SANDBOX_TIMEOUT: exceeded CPU limit ({cpu_soft}s)."
-                out = proc.stdout.strip()
-                err = proc.stderr.strip()
-                if len(out) > SANDBOX_MAX_OUTPUT_CHARS:
-                    out = out[:SANDBOX_MAX_OUTPUT_CHARS] + "... [TRUNCATED]"
-                if len(err) > SANDBOX_MAX_OUTPUT_CHARS:
-                    err = err[:SANDBOX_MAX_OUTPUT_CHARS] + "... [TRUNCATED]"
+
+                def _read_bounded(p: Path) -> str:
+                    size = p.stat().st_size if p.exists() else 0
+                    with p.open("rb") as fh:
+                        raw = fh.read(SANDBOX_MAX_CAPTURE_BYTES)
+                    txt = raw.decode("utf-8", errors="replace").strip()
+                    if size > SANDBOX_MAX_CAPTURE_BYTES or len(txt) > SANDBOX_MAX_OUTPUT_CHARS:
+                        return txt[:SANDBOX_MAX_OUTPUT_CHARS] + "... [TRUNCATED]"
+                    return txt
+
+                out = _read_bounded(stdout_path)
+                err = _read_bounded(stderr_path)
                 if proc.returncode != 0:
                     return f"SANDBOX_ERROR (exit={proc.returncode}): {err or out}"
                 return out if out else "SANDBOX_OK (no stdout)"
@@ -938,8 +999,24 @@ class McpHotToolRegistry:
                 if res_pre != z3.sat:
                     return f"FORMAL_FAIL (PRECONDITION_UNKNOWN){suffix}"
 
-            # Gate 2 — Anti-Constant-Stub / Non-Triviality
+            # Gate 2 — Anti-Constant-Stub & Anti-Tautology-Smuggling
             if z3_vars:
+                # Reject boolean tautology/contradiction specs over a non-trivial variable domain
+                if isinstance(spec_val, z3.BoolRef):
+                    s_spec_var = z3.Solver()
+                    s_spec_var.set("timeout", timeout_ms)
+                    s_spec_var.add(*pre_constraints)
+                    s_spec_var.add(*pre_constraints_p)
+                    s_spec_var.add(spec_val != spec_val_p)
+                    if s_spec_var.check() == z3.unsat:
+                        s_dom_var = z3.Solver()
+                        s_dom_var.set("timeout", timeout_ms)
+                        s_dom_var.add(*pre_constraints)
+                        s_dom_var.add(*pre_constraints_p)
+                        s_dom_var.add(z3.Or(*[z3_vars[k] != z3_vars_prime[k] for k in z3_vars]))
+                        if s_dom_var.check() == z3.sat:
+                            return f"FORMAL_FAIL (TAUTOLOGY_SPEC){suffix}"
+
                 s_cand_var = z3.Solver()
                 s_cand_var.set("timeout", timeout_ms)
                 s_cand_var.add(*pre_constraints)

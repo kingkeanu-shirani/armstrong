@@ -188,6 +188,41 @@ def commit_hybrid_cache_inplace(target_cache: Any, committed_cache: Any) -> Any:
     return committed_cache
 
 
+class _SafeRmsSpikeClamp(torch.autograd.Function):
+    """Overflow-proof, NaN/Inf-free RMS spike clamp with safe projected backward Jacobian."""
+
+    @staticmethod
+    def forward(ctx: Any, hidden_states: torch.Tensor, max_rms: float, eps: float) -> torch.Tensor:
+        orig_dtype = hidden_states.dtype
+        hf = hidden_states.float()
+        finite_mask = torch.isfinite(hf)
+        if not finite_mask.all():
+            hf_clean = torch.nan_to_num(hf, nan=0.0, posinf=max_rms, neginf=-max_rms)
+        else:
+            hf_clean = hf
+
+        # Overflow-proof RMS: normalize by per-token abs-max before squaring so |x| >= 1e20 never overflows float32
+        abs_max = hf_clean.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+        scaled = hf_clean / abs_max
+        rms = abs_max * torch.sqrt(scaled.pow(2).mean(dim=-1, keepdim=True) + (eps / (abs_max * abs_max)))
+        scale = torch.clamp(max_rms / rms.clamp_min(eps), max=1.0)
+        out = hf_clean * scale
+        ctx.save_for_backward(finite_mask, scale, hf_clean / rms.clamp_min(eps))
+        ctx.orig_dtype = orig_dtype
+        return out.to(orig_dtype)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> Tuple[torch.Tensor, None, None]:
+        finite_mask, scale, unit_h = ctx.saved_tensors
+        g = torch.nan_to_num(grad_output.float(), nan=0.0, posinf=0.0, neginf=0.0)
+        # Identity pass-through where scale == 1.0; exact unit-RMS projected Jacobian where clamped
+        proj = scale * (g - unit_h * (g * unit_h).mean(dim=-1, keepdim=True))
+        grad_in = torch.where(scale < 1.0, proj, g)
+        grad_in = torch.where(finite_mask, grad_in, torch.zeros_like(grad_in))
+        grad_in = torch.nan_to_num(grad_in, nan=0.0, posinf=0.0, neginf=0.0)
+        return grad_in.to(ctx.orig_dtype), None, None
+
+
 def clamp_swiglu_rms_spikes(
     hidden_states: torch.Tensor,
     *,
@@ -196,15 +231,11 @@ def clamp_swiglu_rms_spikes(
 ) -> torch.Tensor:
     """
     Smoothly clamps extreme SwiGLU/activation RMS spikes without distorting normal
-    representations (``rms <= max_rms`` passes through identically).
+    representations (``rms <= max_rms`` and finite passes through identically in forward
+    and backward, while ``1e6``/``1e18``/``Inf``/``NaN`` spikes remain strictly finite
+    in both outputs and gradients).
     """
-    orig_dtype = hidden_states.dtype
-    hf = hidden_states.float()
-    if not torch.isfinite(hf).all():
-        hf = torch.nan_to_num(hf, nan=0.0, posinf=max_rms, neginf=-max_rms)
-    rms = torch.sqrt(hf.pow(2).mean(dim=-1, keepdim=True) + eps)
-    scale = torch.clamp(max_rms / rms, max=1.0)
-    return (hf * scale).to(orig_dtype)
+    return _SafeRmsSpikeClamp.apply(hidden_states, float(max_rms), float(eps))
 
 
 @dataclass
@@ -595,6 +626,9 @@ class MacroBlockRecurrentDepthEngine(nn.Module):
         loop_start, loop_end = self.layer_range
         prelude_router: List[torch.Tensor] = []
 
+        # Sanitize any extreme/non-finite hidden spike at entry (strict identity for normal activations)
+        hidden_states = clamp_swiglu_rms_spikes(hidden_states, max_rms=self.max_rms)
+
         # 1. Run prelude layers [0 .. loop_start - 1] ONCE on an isolated working cache
         #    so caller's cache is only mutated on final commit.
         live_cache = snapshot_hybrid_cache(working_cache) if (use_cache and working_cache is not None) else None
@@ -602,6 +636,7 @@ class MacroBlockRecurrentDepthEngine(nn.Module):
             hidden_states = self._run_single_layer(
                 idx, layers[idx], hidden_states, step_ctx, live_cache, use_cache, prelude_router
             )
+            hidden_states = clamp_swiglu_rms_spikes(hidden_states, max_rms=self.max_rms)
 
         # Snapshot pre-loop cache: prelude layers are at t+1, recurrent & postlude layers are STILL at t!
         pre_loop_cache_snapshot = snapshot_hybrid_cache(live_cache) if (use_cache and live_cache is not None) else None
@@ -617,12 +652,23 @@ class MacroBlockRecurrentDepthEngine(nn.Module):
         active_v_hooks: List[torch.utils.hooks.RemovableHandle] = []
         current_unroll_box: List[int] = [1]
 
-        # Attach temporary forward hooks on Full-Attention `self_attn.v_proj` modules
+        # Attach temporary forward hooks on Full-Attention `self_attn.v_proj` modules ONLY when
+        # `self_attn` is NOT gradient-checkpointed during training (a transient hook inside a
+        # checkpointed mixer disappears before backward recomputation, triggering CheckpointError;
+        # `full_attn_hidden_anchors` cleanly supplies the Value/Hidden residual outside the checkpoint).
         for fa_idx in self.full_attention_layers:
             fa_layer = layers[fa_idx]
             self_attn = getattr(fa_layer, "self_attn", None)
             v_proj = getattr(self_attn, "v_proj", None) if self_attn is not None else None
-            if v_proj is not None:
+            mixer_is_ckpt = (
+                grad_active
+                and self_attn is not None
+                and (
+                    bool(getattr(self_attn, "_armstrong_mixer_ckpt_wrapped", False))
+                    or bool(getattr(self_attn, "gradient_checkpointing", False))
+                )
+            )
+            if v_proj is not None and not mixer_is_ckpt:
                 def _make_v_hook(target_idx: int):
                     def _hook(_mod: nn.Module, _inp: Tuple[Any, ...], out: torch.Tensor) -> torch.Tensor:
                         r_cur = current_unroll_box[0]
@@ -668,25 +714,25 @@ class MacroBlockRecurrentDepthEngine(nn.Module):
                     h_iter = self._run_single_layer(
                         idx, layers[idx], h_iter, step_ctx, iter_cache, use_cache, iter_router
                     )
+                    # Clamp SwiGLU/RMS spikes after every layer (identity when rms <= max_rms)
+                    h_iter = clamp_swiglu_rms_spikes(h_iter, max_rms=self.max_rms)
+
                     # Anchor Full-Attention layer output as Value/Hidden residual on r=1
                     if idx in self.full_attention_layers:
                         if r == 1:
-                            full_attn_hidden_anchors[idx] = h_iter if grad_active else h_iter.detach()
+                            keep_grad = grad_active and (r > detach_until_r)
+                            full_attn_hidden_anchors[idx] = h_iter if keep_grad else h_iter.detach()
                         else:
                             anchor_h = full_attn_hidden_anchors.get(idx)
                             if anchor_h is not None and anchor_h.shape == h_iter.shape:
                                 # Apply residual mixing on models without v_proj (e.g. SyntheticQwen36MoE)
-                                # and light stabilization on HF full-attention outputs
+                                # or checkpointed mixers, and light stabilization when v_proj hook is active
                                 has_v = idx in v_proj_anchors
                                 lv = self.effective_lambda_v.to(device=h_iter.device, dtype=h_iter.dtype)
                                 mix = (0.25 * lv) if has_v else lv
                                 h_iter = (1.0 - mix) * h_iter + mix * anchor_h.to(
                                     device=h_iter.device, dtype=h_iter.dtype
                                 )
-
-                    # Clamp SwiGLU/RMS spikes at every macro-block boundary
-                    if ((idx - loop_start + 1) % self.macro_block_size == 0) or (idx == loop_end - 1):
-                        h_iter = clamp_swiglu_rms_spikes(h_iter, max_rms=self.max_rms)
 
                 hidden_states = h_iter
                 committed_loop_cache = iter_cache
@@ -714,6 +760,8 @@ class MacroBlockRecurrentDepthEngine(nn.Module):
                 # Truncated BPTT detachment for early unrolls (r <= R - k_trunc, k_trunc <= 3)
                 if grad_active and r <= detach_until_r and r < eff_max_unrolls:
                     hidden_states = hidden_states.detach()
+                    for k_a in list(v_proj_anchors.keys()):
+                        v_proj_anchors[k_a] = v_proj_anchors[k_a].detach()
                     detached_unrolls.append(r)
         finally:
             for handle in active_v_hooks:
@@ -725,6 +773,7 @@ class MacroBlockRecurrentDepthEngine(nn.Module):
             hidden_states = self._run_single_layer(
                 idx, layers[idx], hidden_states, step_ctx, committed_loop_cache, use_cache, postlude_router
             )
+            hidden_states = clamp_swiglu_rms_spikes(hidden_states, max_rms=self.max_rms)
 
         # Commit final cache state back into caller's cache handle if requested
         final_cache = committed_loop_cache

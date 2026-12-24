@@ -200,22 +200,66 @@ def _make_safe_math_namespace() -> SimpleNamespace:
     return SimpleNamespace(**attrs)
 
 
-def _make_safe_sympy_namespace() -> SimpleNamespace:
-    def _safe_sp_factorial(n: Any) -> Any:
-        if isinstance(n, int) and (n < 0 or n > MAX_SKILL_FACTORIAL_ARG):
-            raise ValueError(f"sp.factorial argument {n} outside safe range [0, {MAX_SKILL_FACTORIAL_ARG}].")
-        return sp.factorial(n)
+def _safe_add(a: Any, b: Any) -> Any:
+    if isinstance(a, (str, list, tuple, bytes)) and isinstance(b, (str, list, tuple, bytes)):
+        if len(a) + len(b) > MAX_SKILL_SEQ_LEN:
+            raise ValueError(f"Sequence concatenation exceeds safe limit ({MAX_SKILL_SEQ_LEN}).")
+    return a + b
 
+
+def _safe_repr_short(val: Any, max_len: int = 120) -> str:
+    if isinstance(val, int) and not isinstance(val, bool) and abs(val).bit_length() > 512:
+        return f"<int bits={abs(val).bit_length()}>"
+    try:
+        s = repr(val)
+    except Exception:
+        return f"<{type(val).__name__}>"
+    return s if len(s) <= max_len else s[:max_len] + "..."
+
+
+def _safe_sp_factorial(n: Any) -> Any:
+    if isinstance(n, (int, sp.Integer)) and not isinstance(n, bool):
+        iv = int(n)
+        if iv < 0 or iv > MAX_SKILL_FACTORIAL_ARG:
+            raise ValueError(f"sp.factorial argument {iv} outside safe range [0, {MAX_SKILL_FACTORIAL_ARG}].")
+    return sp.factorial(n)
+
+
+def _safe_sp_binomial(n: Any, k: Any) -> Any:
+    for arg in (n, k):
+        if isinstance(arg, (int, sp.Integer)) and not isinstance(arg, bool):
+            iv = int(arg)
+            if abs(iv) > MAX_SKILL_FACTORIAL_ARG:
+                raise ValueError(f"sp.binomial argument {iv} exceeds safe bound ({MAX_SKILL_FACTORIAL_ARG}).")
+    return sp.binomial(n, k)
+
+
+def _safe_sp_pow(a: Any, b: Any) -> Any:
+    if isinstance(b, (int, float, sp.Integer, sp.Float)) and not isinstance(b, bool):
+        fb = float(b)
+        if not math.isfinite(fb) or abs(fb) > MAX_SKILL_POW_EXP:
+            raise ValueError(f"sp.Pow exponent {b} exceeds safe limit ({MAX_SKILL_POW_EXP}).")
+        if isinstance(a, (int, sp.Integer)) and not isinstance(a, bool):
+            ia = abs(int(a))
+            if ia > 1 and isinstance(b, (int, sp.Integer)) and int(b) > 0:
+                if int(b) * ia.bit_length() > MAX_SKILL_POW_BITS:
+                    raise ValueError(f"sp.Pow bit-length exceeds safe limit ({MAX_SKILL_POW_BITS}).")
+    return sp.Pow(a, b)
+
+
+def _make_safe_sympy_namespace() -> SimpleNamespace:
     attrs: Dict[str, Any] = {}
     for name in ALLOWED_SYMPY_ATTRS:
         if hasattr(sp, name):
             attrs[name] = getattr(sp, name)
     attrs["factorial"] = _safe_sp_factorial
+    attrs["binomial"] = _safe_sp_binomial
+    attrs["Pow"] = _safe_sp_pow
     return SimpleNamespace(**attrs)
 
 
 class _SkillSafetyTransformer(ast.NodeTransformer):
-    """Rewrites Pow/LShift/Mult ops and injects a loop-step budget into compiled skills."""
+    """Rewrites Pow/LShift/Mult/Add (BinOp & AugAssign) and injects loop-step budgets into loops & comprehensions."""
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
         self.generic_visit(node)
@@ -226,16 +270,65 @@ class _SkillSafetyTransformer(ast.NodeTransformer):
         node.body.insert(0, init_budget)
         return node
 
+    def _make_tick_call(self) -> ast.Call:
+        return ast.Call(
+            func=ast.Name(id="_armstrong_tick", ctx=ast.Load()),
+            args=[ast.Name(id="_armstrong_steps", ctx=ast.Load())],
+            keywords=[],
+        )
+
+    def _inject_comprehension_ticks(self, generators: List[ast.comprehension]) -> None:
+        for gen in generators:
+            guard = ast.BoolOp(
+                op=ast.Or(),
+                values=[self._make_tick_call(), ast.Constant(value=True)],
+            )
+            gen.ifs.insert(0, guard)
+
     def visit_For(self, node: ast.For) -> ast.AST:
         self.generic_visit(node)
-        tick_stmt = ast.Expr(
-            value=ast.Call(
-                func=ast.Name(id="_armstrong_tick", ctx=ast.Load()),
-                args=[ast.Name(id="_armstrong_steps", ctx=ast.Load())],
+        node.body.insert(0, ast.Expr(value=self._make_tick_call()))
+        return node
+
+    def visit_ListComp(self, node: ast.ListComp) -> ast.AST:
+        self.generic_visit(node)
+        self._inject_comprehension_ticks(node.generators)
+        return node
+
+    def visit_SetComp(self, node: ast.SetComp) -> ast.AST:
+        self.generic_visit(node)
+        self._inject_comprehension_ticks(node.generators)
+        return node
+
+    def visit_DictComp(self, node: ast.DictComp) -> ast.AST:
+        self.generic_visit(node)
+        self._inject_comprehension_ticks(node.generators)
+        return node
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> ast.AST:
+        self.generic_visit(node)
+        self._inject_comprehension_ticks(node.generators)
+        return node
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> ast.AST:
+        self.generic_visit(node)
+        op_fn: Optional[str] = None
+        if isinstance(node.op, ast.Pow):
+            op_fn = "_armstrong_pow"
+        elif isinstance(node.op, ast.LShift):
+            op_fn = "_armstrong_lshift"
+        elif isinstance(node.op, ast.Mult):
+            op_fn = "_armstrong_mult"
+        elif isinstance(node.op, ast.Add):
+            op_fn = "_armstrong_add"
+        if op_fn is not None and isinstance(node.target, ast.Name):
+            load_target = ast.Name(id=node.target.id, ctx=ast.Load())
+            call = ast.Call(
+                func=ast.Name(id=op_fn, ctx=ast.Load()),
+                args=[load_target, node.value],
                 keywords=[],
             )
-        )
-        node.body.insert(0, tick_stmt)
+            return ast.Assign(targets=[node.target], value=call)
         return node
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
@@ -255,6 +348,12 @@ class _SkillSafetyTransformer(ast.NodeTransformer):
         if isinstance(node.op, ast.Mult):
             return ast.Call(
                 func=ast.Name(id="_armstrong_mult", ctx=ast.Load()),
+                args=[node.left, node.right],
+                keywords=[],
+            )
+        if isinstance(node.op, ast.Add):
+            return ast.Call(
+                func=ast.Name(id="_armstrong_add", ctx=ast.Load()),
                 args=[node.left, node.right],
                 keywords=[],
             )
@@ -405,6 +504,18 @@ class CerebellarSkillCompiler:
                 elif not isinstance(node.func, ast.Attribute):
                     return False, f"Indirect callable `{type(node.func).__name__}` is forbidden."
 
+            if isinstance(node, ast.FormattedValue) and node.format_spec is not None:
+                return False, "Format specifiers in f-strings are forbidden in Cerebellar skills."
+
+            if isinstance(node, ast.AugAssign):
+                val_lit = cls._ast_numeric_literal(node.value)
+                if isinstance(node.op, ast.Pow) and val_lit is not None and abs(float(val_lit)) > MAX_SKILL_POW_EXP:
+                    return False, f"Augmented exponent `{val_lit}` exceeds safe limit ({MAX_SKILL_POW_EXP})."
+                if isinstance(node.op, ast.LShift) and val_lit is not None and (float(val_lit) < 0 or float(val_lit) > MAX_SKILL_POW_EXP):
+                    return False, f"Augmented bit-shift `{val_lit}` exceeds safe limit ({MAX_SKILL_POW_EXP})."
+                if isinstance(node.op, ast.Mult) and val_lit is not None and abs(float(val_lit)) > MAX_SKILL_SEQ_LEN:
+                    return False, f"Augmented repetition factor `{val_lit}` exceeds safe limit ({MAX_SKILL_SEQ_LEN})."
+
             if isinstance(node, ast.BinOp):
                 if isinstance(node.op, ast.Pow):
                     exp_lit = cls._ast_numeric_literal(node.right)
@@ -465,6 +576,7 @@ class CerebellarSkillCompiler:
             "_armstrong_pow": _safe_pow,
             "_armstrong_lshift": _safe_lshift,
             "_armstrong_mult": _safe_mult,
+            "_armstrong_add": _safe_add,
             "_armstrong_tick": _safe_tick,
         }
         sandbox_locals: Dict[str, Any] = {}
@@ -495,9 +607,9 @@ class CerebellarSkillCompiler:
                 except (TypeError, ValueError):
                     return CompilationReceipt(False, tool_name, 0, f"Golden mismatch: got {actual} != {expected}")
                 if not math.isfinite(actual_f) or not math.isclose(actual_f, expected_f, rel_tol=1e-6, abs_tol=1e-6):
-                    return CompilationReceipt(False, tool_name, 0, f"Golden mismatch: got {actual} != {expected}")
+                    return CompilationReceipt(False, tool_name, 0, f"Golden mismatch: got {_safe_repr_short(actual)} != {_safe_repr_short(expected)}")
             elif actual != expected:
-                return CompilationReceipt(False, tool_name, 0, f"Golden mismatch: got {actual} != {expected}")
+                return CompilationReceipt(False, tool_name, 0, f"Golden mismatch: got {_safe_repr_short(actual)} != {_safe_repr_short(expected)}")
 
         # 2. Property-based randomized fuzzing
         trials = 0
@@ -611,8 +723,12 @@ class CerebellarSkillCompiler:
         ok, msg, _ = cls._validate_expr_ast(expr_str)
         if not ok:
             return None, msg
+        bounded_locals = dict(SAFE_SYMPY_LOCALS)
+        bounded_locals["factorial"] = _safe_sp_factorial
+        bounded_locals["binomial"] = _safe_sp_binomial
+        bounded_locals["Pow"] = _safe_sp_pow
         try:
-            parsed = sp.sympify(expr_str.strip(), locals=SAFE_SYMPY_LOCALS)
+            parsed = sp.sympify(expr_str.strip(), locals=bounded_locals)
         except Exception as exc:
             return None, f"SymPy parse error: {exc}"
         if not isinstance(parsed, sp.Basic):
@@ -1073,6 +1189,16 @@ class CerebellarSkillCompiler:
                 for step, _, step_expr in symbolic_entries:
                     out_num = self._coerce_number(step.output)
                     if out_num is None:
+                        raw_out = step.output.strip()
+                        if raw_out:
+                            parsed_out, _ = self._safe_sympify(raw_out)
+                            if parsed_out is None or sp.simplify(parsed_out - step_expr) != 0:
+                                return CompilationReceipt(
+                                    False,
+                                    resolved_name,
+                                    0,
+                                    f"Unverified/spoofed symbolic trace output `{raw_out[:64]}` does not match `{step_expr}`.",
+                                )
                         continue
                     if all(a in step.kwargs for a in arg_names) and sp.simplify(step_expr - target_expr) == 0:
                         kw_vals = {a: self._coerce_number(step.kwargs[a]) for a in arg_names}
