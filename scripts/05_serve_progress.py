@@ -127,6 +127,8 @@ def load_telemetry_state(artifacts_dir: str | Path = DEFAULT_ARTIFACTS_DIR) -> D
             carbon_meta["status"] = "error"
             carbon_meta["error"] = str(exc)
 
+    rsi_telemetry = _load_rsi_telemetry(base_dir, progress_data)
+
     return {
         "ok": True,
         "service": "armstrong-mission-control",
@@ -135,6 +137,144 @@ def load_telemetry_state(artifacts_dir: str | Path = DEFAULT_ARTIFACTS_DIR) -> D
         "progress": progress_data,
         "progress_meta": progress_meta,
         "carbon_sync": carbon_meta,
+        "rsi_telemetry": rsi_telemetry,
+    }
+
+
+def _read_jsonl_safe(path: Path) -> List[Dict[str, Any]]:
+    entries: List[Dict[str, Any]] = []
+    if not path.is_file():
+        return entries
+    try:
+        with path.open("r", encoding="utf-8", newline="\n") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        entries.append(obj)
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        return []
+    return entries
+
+
+def _read_json_dict_safe(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+
+
+def _load_rsi_telemetry(base_dir: Path, progress_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Extracts RSI lineage, MAP-Elites, Ring-0 curve, skills, and campaign clock telemetry."""
+    ledger_path = base_dir / "rsi_ledger.jsonl"
+    clock_path = base_dir / "campaign_clock.json"
+
+    ledger_entries = _read_jsonl_safe(ledger_path)
+    clock_file = _read_json_dict_safe(clock_path)
+    rsi_nested = progress_data.get("rsi") if isinstance(progress_data.get("rsi"), dict) else {}
+    cer_nested = progress_data.get("cerebellum") if isinstance(progress_data.get("cerebellum"), dict) else {}
+
+    raw_lineage = (
+        progress_data.get("rsi_generation_lineage")
+        or progress_data.get("generation_lineage")
+        or rsi_nested.get("generation_lineage")
+        or ledger_entries
+    )
+    generation_lineage: List[Dict[str, Any]] = (
+        [e for e in raw_lineage if isinstance(e, dict)] if isinstance(raw_lineage, list) else []
+    )
+
+    raw_map_elites = (
+        progress_data.get("map_elites")
+        or rsi_nested.get("map_elites")
+        or {}
+    )
+    map_elites: Dict[str, Any] = dict(raw_map_elites) if isinstance(raw_map_elites, dict) else {}
+
+    raw_curve = (
+        progress_data.get("blind_ring0_score_curve")
+        or progress_data.get("ring0_score_curve")
+        or rsi_nested.get("blind_ring0_score_curve")
+        or rsi_nested.get("ring0_score_curve")
+    )
+    blind_ring0_curve: List[Dict[str, Any]] = []
+    if isinstance(raw_curve, list):
+        for idx, pt in enumerate(raw_curve):
+            if isinstance(pt, dict):
+                blind_ring0_curve.append(pt)
+            elif isinstance(pt, (int, float)):
+                blind_ring0_curve.append({"generation": idx, "score": float(pt)})
+    elif generation_lineage:
+        for idx, entry in enumerate(generation_lineage):
+            score_val = (
+                entry.get("blind_ring0_score")
+                if entry.get("blind_ring0_score") is not None
+                else entry.get("ring0_score", entry.get("blind_score"))
+            )
+            if isinstance(score_val, (int, float)):
+                blind_ring0_curve.append(
+                    {
+                        "generation": entry.get("generation", idx),
+                        "score": float(score_val),
+                        "verdict": entry.get("verdict") or entry.get("status") or "",
+                    }
+                )
+
+    raw_skills = (
+        progress_data.get("compiled_cerebellar_skills")
+        or progress_data.get("compiled_skills")
+        or cer_nested.get("compiled_skills")
+        or rsi_nested.get("compiled_skills")
+        or []
+    )
+    compiled_skills: List[Dict[str, Any]] = []
+    if isinstance(raw_skills, list):
+        for item in raw_skills:
+            if isinstance(item, dict):
+                compiled_skills.append(item)
+            else:
+                compiled_skills.append({"name": str(item), "status": "mounted"})
+    elif isinstance(raw_skills, dict):
+        for k, v in raw_skills.items():
+            if isinstance(v, dict):
+                compiled_skills.append({"name": str(k), **v})
+            else:
+                compiled_skills.append({"name": str(k), "status": str(v)})
+
+    raw_clock = (
+        progress_data.get("campaign_clock")
+        or rsi_nested.get("campaign_clock")
+        or clock_file
+        or {}
+    )
+    campaign_clock: Dict[str, Any] = dict(raw_clock) if isinstance(raw_clock, dict) else {}
+
+    has_data = bool(
+        generation_lineage
+        or map_elites
+        or blind_ring0_curve
+        or compiled_skills
+        or campaign_clock
+    )
+    return {
+        "has_data": has_data,
+        "generation_lineage": generation_lineage,
+        "map_elites": map_elites,
+        "blind_ring0_score_curve": blind_ring0_curve,
+        "compiled_cerebellar_skills": compiled_skills,
+        "campaign_clock": campaign_clock,
+        "sources": {
+            "rsi_ledger_jsonl": _file_stat_meta(ledger_path),
+            "campaign_clock_json": _file_stat_meta(clock_path),
+        },
     }
 
 
@@ -352,14 +492,199 @@ def _render_metrics_block(progress: Dict[str, Any]) -> str:
     return f'<div class="metric-grid">{"".join(metrics_cards)}</div>'
 
 
+def _format_duration_human(seconds: Any) -> str:
+    try:
+        total = max(0.0, float(seconds))
+    except (TypeError, ValueError):
+        return str(seconds)
+    hrs = int(total // 3600)
+    mins = int((total % 3600) // 60)
+    secs = int(total % 60)
+    if hrs > 0:
+        return f"{hrs}h {mins:02d}m {secs:02d}s"
+    if mins > 0:
+        return f"{mins}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def _render_ring0_curve_svg(points: List[Dict[str, Any]]) -> str:
+    vals: List[Tuple[str, float]] = []
+    for idx, pt in enumerate(points):
+        score = pt.get("score")
+        if score is None:
+            score = pt.get("blind_ring0_score", pt.get("composite_score"))
+        if isinstance(score, (int, float)):
+            gen_label = str(pt.get("generation", idx))
+            vals.append((gen_label, max(0.0, min(1.0, float(score)))))
+    if not vals:
+        return '<p class="muted">No Blind Ring-0 score points recorded yet.</p>'
+
+    width = 460
+    height = 120
+    pad_x = 24
+    pad_y = 14
+    plot_w = width - 2 * pad_x
+    plot_h = height - 2 * pad_y
+
+    coords: List[Tuple[float, float]] = []
+    n = len(vals)
+    for i, (_lbl, sc) in enumerate(vals):
+        x = pad_x + (plot_w * i / max(n - 1, 1)) if n > 1 else (width / 2.0)
+        y = pad_y + plot_h * (1.0 - sc)
+        coords.append((x, y))
+
+    polyline = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
+    circles = "".join(
+        f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.5" fill="#5cc8ff">'
+        f"<title>Gen {html.escape(lbl)}: {sc:.4f}</title></circle>"
+        for (x, y), (lbl, sc) in zip(coords, vals)
+    )
+    rows = "".join(
+        f"<tr><td class=\"mono\">Gen {html.escape(lbl)}</td>"
+        f"<td class=\"mono\">{sc:.4f}</td></tr>"
+        for lbl, sc in vals
+    )
+    return (
+        f'<svg viewBox="0 0 {width} {height}" style="width:100%;max-height:130px;background:#090e1a;'
+        f'border:1px solid var(--border);border-radius:8px;margin-bottom:10px;" role="img" '
+        f'aria-label="Blind Ring-0 Score Curve">'
+        f'<line x1="{pad_x}" y1="{pad_y}" x2="{width - pad_x}" y2="{pad_y}" stroke="#253457" stroke-dasharray="3,3" />'
+        f'<line x1="{pad_x}" y1="{height - pad_y}" x2="{width - pad_x}" y2="{height - pad_y}" stroke="#253457" />'
+        f'<polyline fill="none" stroke="#5cc8ff" stroke-width="2" points="{polyline}" />'
+        f"{circles}</svg>"
+        f"<table><thead><tr><th>Generation</th><th>Blind Ring-0 Score</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table>"
+    )
+
+
+def _render_rsi_telemetry_section(rsi_telemetry: Dict[str, Any]) -> str:
+    if not isinstance(rsi_telemetry, dict) or not rsi_telemetry.get("has_data"):
+        return ""
+
+    lineage = rsi_telemetry.get("generation_lineage") or []
+    map_elites = rsi_telemetry.get("map_elites") or {}
+    curve = rsi_telemetry.get("blind_ring0_score_curve") or []
+    skills = rsi_telemetry.get("compiled_cerebellar_skills") or []
+    clock = rsi_telemetry.get("campaign_clock") or {}
+
+    blocks: List[str] = []
+
+    if clock:
+        elapsed_raw = clock.get("elapsed_sec", clock.get("elapsed_seconds"))
+        target_raw = clock.get("target_sec", clock.get("target_seconds"))
+        elapsed_disp = (
+            _format_duration_human(elapsed_raw)
+            if elapsed_raw is not None
+            else str(clock.get("elapsed", clock.get("elapsed_hours", "—")))
+        )
+        target_disp = (
+            _format_duration_human(target_raw)
+            if target_raw is not None
+            else str(clock.get("target", clock.get("target_hours", "—")))
+        )
+        pct = clock.get("progress_pct")
+        if pct is None and isinstance(elapsed_raw, (int, float)) and isinstance(target_raw, (int, float)) and target_raw > 0:
+            pct = round(min(100.0, 100.0 * float(elapsed_raw) / float(target_raw)), 1)
+        pct_str = f"{pct}%" if pct is not None else "—"
+        clock_status = clock.get("status", "active")
+        blocks.append(
+            '<div class="card">'
+            '<h2 class="section-title"><span>Campaign Clock Elapsed / Target</span>'
+            f"{_status_badge(clock_status)}</h2>"
+            '<div class="metric-grid">'
+            f'<div class="metric-item"><div class="metric-label">Elapsed</div>'
+            f'<div class="metric-value mono">{html.escape(elapsed_disp)}</div></div>'
+            f'<div class="metric-item"><div class="metric-label">Target</div>'
+            f'<div class="metric-value mono">{html.escape(target_disp)}</div></div>'
+            f'<div class="metric-item"><div class="metric-label">Completion</div>'
+            f'<div class="metric-value mono">{html.escape(pct_str)}</div></div>'
+            "</div></div>"
+        )
+
+    if map_elites:
+        me_cards = "".join(
+            '<div class="metric-item">'
+            f'<div class="metric-label">{html.escape(str(k))}</div>'
+            f'<div class="metric-value mono">{html.escape(json.dumps(v, sort_keys=True) if isinstance(v, (dict, list)) else str(v))}</div>'
+            "</div>"
+            for k, v in map_elites.items()
+        )
+        blocks.append(
+            '<div class="card">'
+            '<h2 class="section-title">MAP-Elites Archive Stats</h2>'
+            f'<div class="metric-grid">{me_cards}</div>'
+            "</div>"
+        )
+
+    if curve:
+        blocks.append(
+            '<div class="card">'
+            '<h2 class="section-title">Blind Ring-0 Score Curve</h2>'
+            f"{_render_ring0_curve_svg(curve)}"
+            "</div>"
+        )
+
+    if lineage:
+        lin_rows: List[str] = []
+        for idx, gen in enumerate(lineage):
+            gen_id = gen.get("generation", gen.get("id", idx))
+            parent = gen.get("parent", gen.get("parent_id", "—"))
+            verdict = gen.get("verdict") or gen.get("status") or "evaluated"
+            score = gen.get("blind_ring0_score", gen.get("ring0_score", gen.get("score", "—")))
+            note = gen.get("summary") or gen.get("mutation") or gen.get("notes") or "—"
+            lin_rows.append(
+                "<tr>"
+                f'<td class="mono">{html.escape(str(gen_id))}</td>'
+                f'<td class="mono">{html.escape(str(parent))}</td>'
+                f"<td>{_status_badge(verdict)}</td>"
+                f'<td class="mono">{html.escape(str(score))}</td>'
+                f"<td>{html.escape(str(note))}</td>"
+                "</tr>"
+            )
+        blocks.append(
+            '<div class="card">'
+            '<h2 class="section-title">RSI Generation Lineage</h2>'
+            "<table><thead><tr><th>Gen</th><th>Parent</th><th>Verdict</th><th>Score</th><th>Summary</th></tr></thead>"
+            f"<tbody>{''.join(lin_rows)}</tbody></table>"
+            "</div>"
+        )
+
+    if skills:
+        skill_rows: List[str] = []
+        for sk in skills:
+            sk_name = sk.get("name") or sk.get("tool_name") or "unnamed_skill"
+            sk_status = sk.get("status") or ("accepted" if sk.get("accepted", True) else "rejected")
+            sk_details: List[str] = []
+            for k in ("fuzz_trials", "fuzz_trials_run", "origin", "description", "steps"):
+                if k in sk and sk[k] not in (None, ""):
+                    sk_details.append(f"{k}: {sk[k]}")
+            skill_rows.append(
+                "<tr>"
+                f'<td class="mono">{html.escape(str(sk_name))}</td>'
+                f"<td>{_status_badge(sk_status)}</td>"
+                f"<td>{html.escape(' · '.join(sk_details) if sk_details else '—')}</td>"
+                "</tr>"
+            )
+        blocks.append(
+            '<div class="card">'
+            '<h2 class="section-title">Compiled Cerebellar Skills</h2>'
+            "<table><thead><tr><th>Skill</th><th>Status</th><th>Details</th></tr></thead>"
+            f"<tbody>{''.join(skill_rows)}</tbody></table>"
+            "</div>"
+        )
+
+    return f'<section class="grid-2">{"".join(blocks)}</section>'
+
+
 def render_dashboard_html(state: Dict[str, Any], refresh_seconds: int = DEFAULT_REFRESH_SECONDS) -> str:
     """Render the Mission Control HTML dashboard from a telemetry state dict."""
     progress = state.get("progress") if isinstance(state.get("progress"), dict) else {}
     progress_meta = state.get("progress_meta") if isinstance(state.get("progress_meta"), dict) else {}
     carbon_sync = state.get("carbon_sync") if isinstance(state.get("carbon_sync"), dict) else {}
+    rsi_telemetry = state.get("rsi_telemetry") if isinstance(state.get("rsi_telemetry"), dict) else {}
 
     project_name = str(progress.get("project") or "Project Armstrong")
-    version = str(progress.get("version") or "v0.2.5")
+    version = str(progress.get("version") or "v0.5.4")
     phase = str(progress.get("phase") or progress.get("milestone") or "Mission Control Telemetry")
     overall_status = str(progress.get("status") or progress_meta.get("status") or "idle")
     updated_at = str(
@@ -682,6 +1007,8 @@ def render_dashboard_html(state: Dict[str, Any], refresh_seconds: int = DEFAULT_
         {_render_entries_table(milestones, "No milestone entries in progress.json.")}
       </div>
     </section>
+
+    {_render_rsi_telemetry_section(rsi_telemetry)}
 
     <section class="card">
       <h2 class="section-title">

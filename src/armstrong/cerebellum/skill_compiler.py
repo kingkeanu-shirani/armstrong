@@ -1271,3 +1271,51 @@ class CerebellarSkillCompiler:
             0,
             "No verifiable symbolic or numeric expressions found in trace to synthesize.",
         )
+
+    def compile_from_brain_v1_trace(
+        self,
+        trace_text: str,
+        min_steps: int = 4,
+        *,
+        tool_name: Optional[str] = None,
+        description: Optional[str] = None,
+        python_fn_source: Optional[str] = None,
+        golden_io_cases: Optional[List[Tuple[Dict[str, Any], Any]]] = None,
+        numeric_fuzz_arg_ranges: Optional[Dict[str, Tuple[float, float]]] = None,
+        invariant_checker: Optional[Callable[[Dict[str, Any], Any], bool]] = None,
+    ) -> CompilationReceipt:
+        """
+        Harvests verified ``>= min_steps`` chains of ``<call>-><obs>-><verify status="PASS"/>``
+        from a ``brain_v1`` transcript via ``cognitive_grammar.extract_verified_skill_traces``
+        and compiles them into an AST-audited, fuzzed Cerebellar MCP skill.
+        """
+        from armstrong.runtime.cognitive_grammar import extract_verified_skill_traces
+
+        chains = extract_verified_skill_traces(trace_text, min_steps=min_steps)
+        if not chains:
+            return CompilationReceipt(
+                False,
+                tool_name or "compiled_skill_none",
+                0,
+                f"No verified brain_v1 skill trace with >= {min_steps} steps found.",
+            )
+
+        ordered_chains = sorted(chains, key=len, reverse=True)
+        last_receipt: Optional[CompilationReceipt] = None
+        for chain in ordered_chains:
+            receipt = self.compile_from_verified_trace(
+                chain,
+                min_steps=min_steps,
+                tool_name=tool_name,
+                description=description,
+                python_fn_source=python_fn_source,
+                golden_io_cases=golden_io_cases,
+                numeric_fuzz_arg_ranges=numeric_fuzz_arg_ranges,
+                invariant_checker=invariant_checker,
+            )
+            if receipt.accepted:
+                return receipt
+            last_receipt = receipt
+
+        assert last_receipt is not None
+        return last_receipt

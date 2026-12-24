@@ -17,6 +17,7 @@ __all__ = [
     "GigpoAdvantageResult",
     "compute_gigpo_advantages",
     "build_token_advantage_tensor",
+    "build_brain_v1_obs_mask",
     "TreeGrpoLoss",
     "configure_qwen35_moe_checkpointing",
 ]
@@ -309,6 +310,60 @@ def build_token_advantage_tensor(
     return adv_tensor
 
 
+def build_brain_v1_obs_mask(
+    texts: Sequence[str],
+    token_id_batches: Union[torch.Tensor, Sequence[Sequence[int]]],
+    tokenizer: Optional[Any] = None,
+    device: Optional[Union[torch.device, str]] = None,
+) -> torch.Tensor:
+    """
+    Constructs a ``[B, T]`` binary ``<obs>...</obs>`` exclusion mask aligned to
+    ``token_id_batches`` using ``cognitive_grammar.build_obs_token_mask``:
+      - ``0`` on every token overlapping any ``<obs ...>...</obs>`` span (and any right padding),
+      - ``1`` on every cortex/policy token.
+    """
+    from armstrong.runtime.cognitive_grammar import build_obs_token_mask
+
+    is_tensor = isinstance(token_id_batches, torch.Tensor)
+    if is_tensor:
+        assert isinstance(token_id_batches, torch.Tensor)
+        if token_id_batches.ndim == 1:
+            rows: List[List[int]] = [token_id_batches.detach().cpu().tolist()]
+        elif token_id_batches.ndim == 2:
+            rows = token_id_batches.detach().cpu().tolist()
+        else:
+            raise ValueError(
+                f"token_id_batches tensor must be 1D or 2D, got {tuple(token_id_batches.shape)}."
+            )
+        inferred_device = token_id_batches.device
+    else:
+        rows = [
+            (r.detach().cpu().tolist() if isinstance(r, torch.Tensor) else [int(x) for x in r])
+            for r in token_id_batches
+        ]
+        inferred_device = torch.device("cpu")
+
+    if len(texts) != len(rows):
+        raise ValueError(
+            f"texts length ({len(texts)}) must match token_id_batches batch size ({len(rows)})."
+        )
+
+    target_device = torch.device(device) if device is not None else inferred_device
+    batch_size = len(rows)
+    seq_len = max((len(r) for r in rows), default=0)
+    mask = torch.zeros((batch_size, seq_len), dtype=torch.long)
+
+    for i, (text, row_ids) in enumerate(zip(texts, rows)):
+        if not row_ids:
+            continue
+        row_mask = build_obs_token_mask(text, token_ids=row_ids, tokenizer=tokenizer)
+        usable = min(len(row_mask), len(row_ids), seq_len)
+        if usable > 0:
+            mask[i, :usable] = torch.tensor(row_mask[:usable], dtype=torch.long)
+
+    return mask.to(device=target_device)
+
+
 class TreeGrpoLoss(nn.Module):
     """
     Search-R1 / Tree-GRPO clipped policy optimization loss with strict ``<obs>...</obs>``
@@ -544,6 +599,43 @@ class TreeGrpoLoss(nn.Module):
             obs_token_mask=obs_token_mask,
             response_mask=response_mask,
             entropies=entropies,
+        )
+
+    def compute_from_brain_v1_logits(
+        self,
+        logits: torch.Tensor,
+        target_ids: torch.Tensor,
+        old_log_probs: torch.Tensor,
+        ref_log_probs: torch.Tensor,
+        advantages: torch.Tensor,
+        texts: Sequence[str],
+        tokenizer: Optional[Any] = None,
+        *,
+        token_id_batches: Optional[Union[torch.Tensor, Sequence[Sequence[int]]]] = None,
+        response_mask: Optional[torch.Tensor] = None,
+        compute_entropy: bool = False,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """
+        Computes Tree-GRPO policy + k3 KL loss directly from raw ``[B, T, V]`` logits and
+        ``brain_v1`` rollout transcripts, automatically masking every ``<obs>...</obs>``
+        token via ``build_brain_v1_obs_mask`` for exact ``0.0`` gradient on observation tokens.
+        """
+        ids_for_mask = target_ids if token_id_batches is None else token_id_batches
+        obs_token_mask = build_brain_v1_obs_mask(
+            texts=texts,
+            token_id_batches=ids_for_mask,
+            tokenizer=tokenizer,
+            device=logits.device,
+        )
+        return self.compute_from_logits(
+            logits=logits,
+            target_ids=target_ids,
+            old_log_probs=old_log_probs,
+            ref_log_probs=ref_log_probs,
+            advantages=advantages,
+            obs_token_mask=obs_token_mask,
+            response_mask=response_mask,
+            compute_entropy=compute_entropy,
         )
 
 

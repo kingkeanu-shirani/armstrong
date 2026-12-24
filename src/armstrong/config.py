@@ -137,6 +137,26 @@ class CerebellumConfig:
 
 
 @dataclass
+class OmegaConfig:
+    """Opt-in Phase-2 Omega frontier extensions (all default False for v0.4.5 backward compatibility)."""
+
+    enable_omega: bool = False
+    enable_cognitive_grammar: bool = False
+    enable_case_dynamic_k: bool = False
+    case_k_min: int = 4
+    case_k_max: int = 8
+    case_eta: float = 0.90
+    enable_recurrent_depth: bool = False
+    recurrent_layer_range: Tuple[int, int] = (24, 36)
+    recurrent_max_steps: int = 3
+    recurrent_halt_kl: float = 0.05
+    enable_ephemeral_ttt: bool = False
+    enable_null_space_plasticity: bool = False
+    enable_conformal_epistemic: bool = False
+    enable_varentropy_deepconf: bool = False
+
+
+@dataclass
 class ArmstrongConfig:
     seed: int = 1969
     substrate: SubstrateConfig = field(default_factory=SubstrateConfig)
@@ -144,6 +164,7 @@ class ArmstrongConfig:
     subcortical: SubcorticalConfig = field(default_factory=SubcorticalConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     cerebellum: CerebellumConfig = field(default_factory=CerebellumConfig)
+    omega: OmegaConfig = field(default_factory=OmegaConfig)
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "ArmstrongConfig":
@@ -159,6 +180,7 @@ class ArmstrongConfig:
         titans_raw = mem_raw.get("titans", {})
         hippo_raw = mem_raw.get("hipporag", {})
         cer_raw = raw.get("cerebellum", {})
+        omega_raw = raw.get("omega", {}) or {}
 
         substrate = SubstrateConfig(
             **{k: v for k, v in sub_raw.items() if k in SubstrateConfig.__dataclass_fields__}
@@ -210,6 +232,23 @@ class ArmstrongConfig:
             fuzz_examples=int(cer_raw.get("fuzz_examples", 40)),
             tool_timeout_sec=float(cer_raw.get("tool_timeout_sec", 4.0)),
         )
+        rec_range = list(omega_raw.get("recurrent_layer_range", [24, 36]))
+        omega = OmegaConfig(
+            enable_omega=bool(omega_raw.get("enable_omega", False)),
+            enable_cognitive_grammar=bool(omega_raw.get("enable_cognitive_grammar", False)),
+            enable_case_dynamic_k=bool(omega_raw.get("enable_case_dynamic_k", False)),
+            case_k_min=int(omega_raw.get("case_k_min", 4)),
+            case_k_max=int(omega_raw.get("case_k_max", 8)),
+            case_eta=float(omega_raw.get("case_eta", 0.90)),
+            enable_recurrent_depth=bool(omega_raw.get("enable_recurrent_depth", False)),
+            recurrent_layer_range=(int(rec_range[0]), int(rec_range[1])),
+            recurrent_max_steps=int(omega_raw.get("recurrent_max_steps", 3)),
+            recurrent_halt_kl=float(omega_raw.get("recurrent_halt_kl", 0.05)),
+            enable_ephemeral_ttt=bool(omega_raw.get("enable_ephemeral_ttt", False)),
+            enable_null_space_plasticity=bool(omega_raw.get("enable_null_space_plasticity", False)),
+            enable_conformal_epistemic=bool(omega_raw.get("enable_conformal_epistemic", False)),
+            enable_varentropy_deepconf=bool(omega_raw.get("enable_varentropy_deepconf", False)),
+        )
         return cls(
             seed=int(raw.get("project", {}).get("seed", 1969)),
             substrate=substrate,
@@ -217,4 +256,5 @@ class ArmstrongConfig:
             subcortical=subcortical,
             memory=memory,
             cerebellum=cerebellum,
+            omega=omega,
         )

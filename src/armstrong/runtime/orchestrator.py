@@ -22,6 +22,47 @@ from armstrong.subcortical.mtp_free_energy import FreeEnergyReading, MtpFreeEner
 from armstrong.subcortical.thalamus_gate import ThalamusSensoryGate
 
 
+def build_omega_solver_hooks(
+    response_cls: Optional[Callable[..., Any]] = None,
+    *,
+    alpha: float = 0.10,
+    z3_timeout_ms: int = 800,
+) -> Dict[str, Callable[..., Any]]:
+    """
+    Returns the surviving Phase-2 Omega solver hook dict for ``ArmstrongGauntletSolver``:
+      - ``arc_solver``: D8 + Color-Bijection Symmetry Perspective Consensus (Track B)
+      - ``env_solver``: Moore-machine FrontierGraph interactive explorer (Track B)
+      - ``abductive_solver``: Symbolic CRT + Z3 abductive inverter (Track D W2)
+      - ``repair_solver``: AST mutation + REX/symbolic multi-func repairer (Track D W2)
+      - ``epistemic_solver``: Split-conformal + HippoRAG falsifiability calibrator (Track D W1)
+
+    Explicitly omits the killed ``W3b_agg_skip`` verification-skipping heuristic.
+    Pass ``response_cls=SolverResponse`` when invoking the AGI gauntlet.
+    """
+    from armstrong.memory.ephemeral_ttt import GridRuleSymmetrySolver
+    from armstrong.runtime.frontier_graph import FrontierGraph
+    from armstrong.runtime.wildcard_mechanisms import build_wildcard_solver_bundle
+
+    arc_hook = GridRuleSymmetrySolver(use_perspective_consensus=True).as_arc_solver(
+        response_cls=response_cls
+    )
+    env_hook = FrontierGraph.as_env_solver(response_cls=response_cls)
+    bundle = build_wildcard_solver_bundle(
+        response_factory=response_cls,
+        alpha=alpha,
+        z3_timeout_ms=z3_timeout_ms,
+    )
+    w1 = bundle["w1_conformal_epistemic"]
+    w2 = bundle["w2_symbolic_abductive_repair"]
+    return {
+        "arc_solver": arc_hook,
+        "env_solver": env_hook,
+        "abductive_solver": w2.solve_abductive_task,
+        "repair_solver": w2.solve_repair_task,
+        "epistemic_solver": w1.solve_epistemic_task,
+    }
+
+
 @dataclass
 class CognitiveTurnTrace:
     alarm: NociceptiveAlarm
@@ -87,8 +128,101 @@ class ArmstrongBrainOrchestrator:
         self._last_compiled_trace_len: int = 0
         self._prev_mtp_logits: Optional[torch.Tensor] = None
 
+        # Optional Phase-2 Omega subsystems (strictly opt-in via cfg.omega)
+        self.case_router: Optional[Any] = None
+        self.recurrent_engine: Optional[Any] = None
+        self.inplace_ttt: Optional[Any] = None
+        self.fast_weight_coord: Optional[Any] = None
+        self.memory_router: Optional[Any] = None
+        self.conformal_calibrator: Optional[Any] = None
+        self.varentropy_gate: Optional[Any] = None
+
+        omega = getattr(cfg, "omega", None)
+        if omega is not None:
+            enable_all = bool(getattr(omega, "enable_omega", False))
+            if enable_all or bool(getattr(omega, "enable_case_dynamic_k", False)):
+                from armstrong.cortex.case_dynamic_k import CaseDynamicKConfig, CaseDynamicKRouter
+
+                self.case_router = CaseDynamicKRouter(
+                    CaseDynamicKConfig(
+                        k_min=int(omega.case_k_min),
+                        k_max=int(omega.case_k_max),
+                        eta_case=float(omega.case_eta),
+                        seed=int(cfg.seed),
+                    )
+                )
+            if enable_all or bool(getattr(omega, "enable_recurrent_depth", False)):
+                from armstrong.cortex.recurrent_depth import MacroBlockRecurrentDepthEngine
+
+                self.recurrent_engine = MacroBlockRecurrentDepthEngine(
+                    model=self.substrate.model,
+                    layer_range=tuple(omega.recurrent_layer_range),
+                    max_unrolls=int(omega.recurrent_max_steps),
+                    tau_halt=float(omega.recurrent_halt_kl),
+                )
+            if enable_all or bool(getattr(omega, "enable_ephemeral_ttt", False)):
+                from armstrong.memory.ephemeral_ttt import (
+                    InPlaceTTTAdapter,
+                    UnifiedFastWeightCoordinator,
+                )
+
+                self.inplace_ttt = InPlaceTTTAdapter(
+                    hidden_size=int(cfg.substrate.hidden_size),
+                    rank=int(cfg.memory.adapter_rank),
+                )
+                self.fast_weight_coord = UnifiedFastWeightCoordinator(
+                    titans=self.titans,
+                    ttt=self.inplace_ttt,
+                )
+            if enable_all or bool(getattr(omega, "enable_null_space_plasticity", False)):
+                from armstrong.sleep.cortical_plasticity import (
+                    HebbianRouterEligibility,
+                    MemoryRoutingController,
+                    NascentStemCellLoRAPool,
+                )
+
+                hebbian = HebbianRouterEligibility(
+                    num_layers=int(laminar_mask.num_layers),
+                    num_experts=int(laminar_mask.num_experts_per_layer),
+                )
+                stem_pool = NascentStemCellLoRAPool(
+                    in_features=int(cfg.substrate.hidden_size),
+                    out_features=int(cfg.substrate.hidden_size),
+                    seed=int(cfg.seed),
+                )
+                self.memory_router = MemoryRoutingController(
+                    hipporag=self.hipporag,
+                    hebbian=hebbian,
+                    stem_cell_pool=stem_pool,
+                    skill_compiler=self.compiler,
+                    acc_monitor=self.acc,
+                    min_workflow_steps=int(cfg.cerebellum.min_verified_steps_to_compile),
+                )
+            if enable_all or bool(getattr(omega, "enable_conformal_epistemic", False)):
+                from armstrong.runtime.wildcard_mechanisms import ConformalEpistemicCalibrator
+
+                self.conformal_calibrator = ConformalEpistemicCalibrator()
+            if enable_all or bool(getattr(omega, "enable_varentropy_deepconf", False)):
+                from armstrong.runtime.wildcard_mechanisms import VarentropyDeepConfGate
+
+                self.varentropy_gate = VarentropyDeepConfGate()
+
         # Wire non-destructive Cale mask + ACC Ghost Receptor hooks onto the substrate
         self.substrate.attach_router_hooks(interceptor=self.mask_runtime.make_router_interceptor())
+
+    def build_omega_solver_hooks(
+        self,
+        response_cls: Optional[Callable[..., Any]] = None,
+        *,
+        alpha: float = 0.10,
+        z3_timeout_ms: int = 800,
+    ) -> Dict[str, Callable[..., Any]]:
+        """Builds the surviving Phase-2 Omega solver hooks bound for gauntlet evaluation."""
+        return build_omega_solver_hooks(
+            response_cls=response_cls,
+            alpha=alpha,
+            z3_timeout_ms=z3_timeout_ms,
+        )
 
     def compile_trace_skill(
         self,
@@ -143,6 +277,12 @@ class ArmstrongBrainOrchestrator:
         alarm = self.acc.evaluate_alarm()
         fe = self.mtp_monitor.measure(logits, self._prev_mtp_logits)
         self._prev_mtp_logits = mtp_logits
+        if self.case_router is not None and hasattr(self.case_router, "set_cognitive_state"):
+            self.case_router.set_cognitive_state(
+                free_energy_regime=fe.regime,
+                ghost_alarm_active=(alarm.kind != AlarmKind.NONE),
+                epistemic_hunger=alarm.epistemic_hunger,
+            )
 
         compiled_tools = [
             name for name, spec in self.registry.get_specs().items() if spec.origin == "cerebellum_compiled"
@@ -190,12 +330,21 @@ class ArmstrongBrainOrchestrator:
 
         titans_wrote = False
         if isinstance(hidden, torch.Tensor):
-            # Bind high-surprise cortical state transitions into Titans fast weights
-            titans_wrote = self.titans.surprise_gated_write(
-                query_state=hidden[:, 0:1, :],
-                verified_target_state=hidden[:, -1:, :],
-                surprise_score=max(fe.variational_surprise, alarm.epistemic_hunger * 3.0),
-            )
+            surprise = max(fe.variational_surprise, alarm.epistemic_hunger * 3.0)
+            if self.fast_weight_coord is not None:
+                coord_res = self.fast_weight_coord.adapt(
+                    hidden[:, 0:1, :],
+                    hidden[:, -1:, :],
+                    surprise_score=surprise,
+                )
+                titans_wrote = bool(coord_res.get("titans_written", False))
+            else:
+                # Bind high-surprise cortical state transitions into Titans fast weights
+                titans_wrote = self.titans.surprise_gated_write(
+                    query_state=hidden[:, 0:1, :],
+                    verified_target_state=hidden[:, -1:, :],
+                    surprise_score=surprise,
+                )
 
         return CognitiveTurnTrace(
             alarm=alarm,

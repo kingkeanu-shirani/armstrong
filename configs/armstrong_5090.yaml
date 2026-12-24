@@ -59,3 +59,19 @@ cerebellum:
   min_verified_steps_to_compile: 4
   fuzz_examples: 40
   tool_timeout_sec: 4.0
+
+omega:
+  enable_omega: false
+  enable_cognitive_grammar: false
+  enable_case_dynamic_k: false
+  case_k_min: 4
+  case_k_max: 8
+  case_eta: 0.90
+  enable_recurrent_depth: false
+  recurrent_layer_range: [24, 36]
+  recurrent_max_steps: 3
+  recurrent_halt_kl: 0.05
+  enable_ephemeral_ttt: false
+  enable_null_space_plasticity: false
+  enable_conformal_epistemic: false
+  enable_varentropy_deepconf: false

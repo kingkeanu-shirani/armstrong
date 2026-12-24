@@ -2,6 +2,13 @@
 from __future__ import annotations
 import argparse
 import json
+from pathlib import Path
+import sys
+
+_SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask
 from armstrong.cortex.packer import CheckpointSurgicalPacker, default_num_pack_workers
 

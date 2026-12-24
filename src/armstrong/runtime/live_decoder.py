@@ -202,6 +202,9 @@ class LiveDecodeResult:
     titans_writes: int
     tree_searches_triggered: int = 0
     compiled_skills: List[str] = field(default_factory=list)
+    endogenous_triggers: int = 0
+    case_mean_active_k: float = 0.0
+    recurrent_mean_steps: float = 1.0
 
 
 class ArmstrongLiveDecoder:
@@ -254,6 +257,10 @@ class ArmstrongLiveDecoder:
         auto_compile_skills: bool = False,
         skill_compiler: Optional[Any] = None,
         min_verified_steps_to_compile: int = 4,
+        enable_cognitive_grammar: bool = False,
+        case_router: Optional[Any] = None,
+        recurrent_engine: Optional[Any] = None,
+        inplace_ttt: Optional[Any] = None,
     ) -> None:
         if interrupt_cooldown_steps < 0:
             raise ValueError("interrupt_cooldown_steps must be non-negative.")
@@ -283,6 +290,11 @@ class ArmstrongLiveDecoder:
         self.auto_compile_skills = bool(auto_compile_skills)
         self.skill_compiler = skill_compiler
         self.min_verified_steps_to_compile = int(min_verified_steps_to_compile)
+        self.enable_cognitive_grammar = bool(enable_cognitive_grammar)
+        self.case_router = case_router
+        self.recurrent_engine = recurrent_engine
+        self.inplace_ttt = inplace_ttt
+        self._recurrent_steps_log: List[int] = []
         self.tree_verifier: InformationGainTreeVerifier = (
             tree_verifier
             if tree_verifier is not None
@@ -337,6 +349,10 @@ class ArmstrongLiveDecoder:
         auto_compile_skills: Optional[bool] = None,
         skill_compiler: Optional[Any] = None,
         min_verified_steps_to_compile: Optional[int] = None,
+        enable_cognitive_grammar: Optional[bool] = None,
+        case_router: Optional[Any] = None,
+        recurrent_engine: Optional[Any] = None,
+        inplace_ttt: Optional[Any] = None,
     ) -> "ArmstrongLiveDecoder":
         """Constructs a live decoder directly from an initialized `ArmstrongBrainOrchestrator`."""
         resolved_auto_compile = (
@@ -349,6 +365,24 @@ class ArmstrongLiveDecoder:
             if min_verified_steps_to_compile is None
             and getattr(getattr(orchestrator, "cfg", None), "cerebellum", None) is not None
             else (4 if min_verified_steps_to_compile is None else int(min_verified_steps_to_compile))
+        )
+        omega_cfg = getattr(getattr(orchestrator, "cfg", None), "omega", None)
+        resolved_grammar = (
+            bool(
+                omega_cfg is not None
+                and (getattr(omega_cfg, "enable_omega", False) or getattr(omega_cfg, "enable_cognitive_grammar", False))
+            )
+            if enable_cognitive_grammar is None
+            else bool(enable_cognitive_grammar)
+        )
+        resolved_case = case_router if case_router is not None else getattr(orchestrator, "case_router", None)
+        resolved_rec = (
+            recurrent_engine if recurrent_engine is not None else getattr(orchestrator, "recurrent_engine", None)
+        )
+        resolved_ttt = (
+            inplace_ttt
+            if inplace_ttt is not None
+            else (getattr(orchestrator, "fast_weight_coord", None) or getattr(orchestrator, "inplace_ttt", None))
         )
         return cls(
             substrate=orchestrator.substrate,
@@ -373,6 +407,10 @@ class ArmstrongLiveDecoder:
             auto_compile_skills=resolved_auto_compile,
             skill_compiler=skill_compiler if skill_compiler is not None else orchestrator.compiler,
             min_verified_steps_to_compile=resolved_min_steps,
+            enable_cognitive_grammar=resolved_grammar,
+            case_router=resolved_case,
+            recurrent_engine=resolved_rec,
+            inplace_ttt=resolved_ttt,
         )
 
     def _resolve_ghost_router_weights(self) -> Dict[int, torch.Tensor]:
@@ -514,8 +552,13 @@ class ArmstrongLiveDecoder:
             handle = gate.register_forward_pre_hook(_make_packed_pre_hook(layer_idx, ghost_w))
             self._packed_hook_handles.append(handle)
 
+        if self.case_router is not None and hasattr(self.case_router, "attach_to_substrate"):
+            self.case_router.attach_to_substrate(self.substrate)
+
     def detach_hooks(self) -> None:
-        """Removes all active router, packed Ghost-Receptor, and probe hooks from the substrate."""
+        """Removes all active router, packed Ghost-Receptor, CASE, and probe hooks from the substrate."""
+        if self.case_router is not None and hasattr(self.case_router, "detach"):
+            self.case_router.detach()
         for h in self._packed_hook_handles:
             h.remove()
         self._packed_hook_handles.clear()
@@ -820,6 +863,15 @@ class ArmstrongLiveDecoder:
                 self.prefill_skip_mode = "hf_moe_hook"
             return out
 
+        if self.recurrent_engine is not None and not self._in_passive_prefill:
+            rec_out = self.recurrent_engine(
+                input_ids,
+                past_key_values=past_key_values if use_cache is True else None,
+                use_cache=bool(use_cache is True),
+            )
+            self._recurrent_steps_log.append(int(getattr(rec_out, "unrolls_executed", 1)))
+            return rec_out
+
         return _invoke(kwargs)
 
     @staticmethod
@@ -923,11 +975,45 @@ class ArmstrongLiveDecoder:
         titans_device = self.titans.fast_M.device
         q_state = query_hidden[:, -1:, :].to(device=titans_device)
         t_state = verified[:, -1:, :].to(device=titans_device)
+        if self.inplace_ttt is not None:
+            if hasattr(self.inplace_ttt, "ttt") and hasattr(self.inplace_ttt, "adapt"):
+                res = self.inplace_ttt.adapt(q_state, t_state, surprise_score=surprise_score)
+                return bool(res.get("titans_written", False))
+            if hasattr(self.inplace_ttt, "adapt") and getattr(self.inplace_ttt, "hidden_size", None) == q_state.shape[-1]:
+                ttt_dev = getattr(self.inplace_ttt, "fast_W", q_state).device
+                self.inplace_ttt.adapt(
+                    q_state.to(device=ttt_dev),
+                    (t_state - q_state).to(device=ttt_dev),
+                )
         return self.titans.surprise_gated_write(
             query_state=q_state,
             verified_target_state=t_state,
             surprise_score=surprise_score,
         )
+
+    def _decode_stream_token_delta(
+        self,
+        streamed_ids: List[int],
+        prev_stream_text: str,
+        next_token_id: int,
+    ) -> Tuple[str, str]:
+        """Decodes an incremental UTF-8/tokenizer text chunk for `StreamingCognitiveParser`."""
+        if self.tokenizer is not None and hasattr(self.tokenizer, "decode"):
+            try:
+                full = str(self.tokenizer.decode(streamed_ids, skip_special_tokens=True))
+            except TypeError:
+                full = str(self.tokenizer.decode(streamed_ids))
+            if full.startswith(prev_stream_text):
+                return full[len(prev_stream_text) :], full
+            try:
+                single = str(self.tokenizer.decode([next_token_id], skip_special_tokens=True))
+            except TypeError:
+                single = str(self.tokenizer.decode([next_token_id]))
+            return single, full
+        if 0 <= next_token_id < 128:
+            ch = chr(next_token_id)
+            return ch, prev_stream_text + ch
+        return "", prev_stream_text
 
     @torch.no_grad()
     def decode(
@@ -986,6 +1072,20 @@ class ArmstrongLiveDecoder:
         compiled_skills: List[str] = []
         verified_steps: List[Dict[str, Any]] = []
         last_compiled_trace_len = 0
+        endogenous_triggers = 0
+        self._recurrent_steps_log = []
+        if self.case_router is not None and hasattr(self.case_router, "reset_telemetry"):
+            self.case_router.reset_telemetry()
+
+        grammar_parser: Optional[Any] = None
+        if self.enable_cognitive_grammar:
+            from armstrong.runtime.cognitive_grammar import GrammarEventKind, StreamingCognitiveParser
+
+            grammar_parser = StreamingCognitiveParser()
+        else:
+            GrammarEventKind = None  # type: ignore[assignment]
+        streamed_ids: List[int] = []
+        prev_stream_text = ""
 
         self.prefill_skip_invocations = 0
         self.last_prefill_skip_layers = None
@@ -1002,6 +1102,9 @@ class ArmstrongLiveDecoder:
                 titans_writes=titans_writes,
                 tree_searches_triggered=tree_searches_triggered,
                 compiled_skills=compiled_skills,
+                endogenous_triggers=0,
+                case_mean_active_k=0.0,
+                recurrent_mean_steps=1.0,
             )
 
         def _maybe_auto_compile() -> None:
@@ -1081,6 +1184,12 @@ class ArmstrongLiveDecoder:
                 alarm = self.acc.evaluate_alarm()
                 fe = self.mtp.measure(logits, prev_mtp_logits)
                 step_regimes.append(fe.regime)
+                if self.case_router is not None and hasattr(self.case_router, "set_cognitive_state"):
+                    self.case_router.set_cognitive_state(
+                        free_energy_regime=fe.regime,
+                        ghost_alarm_active=(alarm.kind != AlarmKind.NONE),
+                        epistemic_hunger=alarm.epistemic_hunger,
+                    )
 
                 compiled_tools = [
                     name
@@ -1298,6 +1407,134 @@ class ArmstrongLiveDecoder:
                 generated_ids.append(next_token_id)
                 emitted_greedy_tokens += 1
 
+                if grammar_parser is not None and GrammarEventKind is not None:
+                    streamed_ids.append(next_token_id)
+                    chunk, prev_stream_text = self._decode_stream_token_delta(
+                        streamed_ids, prev_stream_text, next_token_id
+                    )
+                    grammar_events = grammar_parser.feed(chunk)
+                    trigger_events = [
+                        ev
+                        for ev in grammar_events
+                        if ev.kind in (GrammarEventKind.NOCICEPT, GrammarEventKind.CALL)
+                    ]
+                    if trigger_events and len(interrupts_triggered) < interrupt_budget:
+                        endo_calls: List[ToolCallSpec] = []
+                        mapped_alarm = AlarmKind.EXECUTE_CALC
+                        ctx_list = ctx[0].tolist()
+                        for ev in trigger_events:
+                            if ev.kind == GrammarEventKind.CALL:
+                                t_name = ev.tool_name or ""
+                                if t_name:
+                                    endo_calls.append((t_name, dict(ev.kwargs)))
+                                    mapped_alarm = (
+                                        AlarmKind.RETRIEVE_FACT
+                                        if t_name == "hipporag_query"
+                                        else AlarmKind.EXECUTE_CALC
+                                    )
+                            elif ev.kind == GrammarEventKind.NOCICEPT:
+                                organ = (ev.organ or "CALC").upper()
+                                mapped_alarm = (
+                                    AlarmKind.RETRIEVE_FACT
+                                    if organ == "FACT"
+                                    else AlarmKind.EXECUTE_CALC
+                                )
+                                extracted = extractor(ctx_list, mapped_alarm) if extractor is not None else None
+                                endo_calls.extend(
+                                    self._normalize_tool_calls(extracted, ctx_list, mapped_alarm)
+                                )
+
+                        if endo_calls:
+                            endogenous_triggers += 1
+                            interrupts_triggered.append(mapped_alarm)
+                            step_obs = []
+                            for tool_name, tool_kwargs in endo_calls:
+                                call_succeeded = True
+                                try:
+                                    raw_output = str(self.registry.call(tool_name, **tool_kwargs))
+                                except Exception as exc:
+                                    call_succeeded = False
+                                    raw_output = f"TOOL_ERROR ({tool_name}): {exc}"
+                                if call_succeeded and self._is_clean_tool_output(raw_output):
+                                    verified_steps.append(
+                                        self._make_verified_step(tool_name, tool_kwargs, raw_output)
+                                    )
+                                filtered_obs = self.thalamus.filter_tool_observation(tool_name, raw_output)
+                                observations_injected.append(filtered_obs)
+                                step_obs.append(filtered_obs)
+
+                            _maybe_auto_compile()
+
+                            if step_obs:
+                                obs_text = "\n".join(step_obs)
+                                obs_ids = self.encode_observation(obs_text)
+                                obs_tensor = torch.tensor([obs_ids], dtype=torch.long, device=device)
+                                ctx = torch.cat([ctx, obs_tensor], dim=1)
+                                generated_ids.extend(obs_ids)
+
+                                if cache_active and next_input_ids is not None:
+                                    tok_outputs = self._forward_model(
+                                        next_input_ids,
+                                        past_key_values=past_key_values,
+                                        use_cache=True,
+                                    )
+                                    self.cached_decode_steps += 1
+                                    tok_pkv = self._extract_past_key_values(tok_outputs)
+                                    if tok_pkv is not None:
+                                        past_key_values = tok_pkv
+                                        self.last_past_key_values = past_key_values
+                                    else:
+                                        cache_active = False
+                                        past_key_values = None
+                                    next_input_ids = None
+
+                                skip_layers = self.thalamus.prefill_skip_layers()
+                                self._in_passive_prefill = True
+                                try:
+                                    if cache_active:
+                                        prefill_outputs = self._forward_model(
+                                            obs_tensor,
+                                            skip_routed_moe_layers=skip_layers,
+                                            past_key_values=past_key_values,
+                                            use_cache=True,
+                                        )
+                                    else:
+                                        prefill_outputs = self._forward_model(
+                                            ctx,
+                                            skip_routed_moe_layers=skip_layers,
+                                            use_cache=False if not use_cache_eff else None,
+                                        )
+                                finally:
+                                    self._in_passive_prefill = False
+
+                                prefill_logits, prefill_mtp_logits, post_obs_hidden = self._extract_outputs(
+                                    prefill_outputs
+                                )
+                                if cache_active:
+                                    post_obs_pkv = self._extract_past_key_values(prefill_outputs)
+                                    if post_obs_pkv is not None:
+                                        past_key_values = post_obs_pkv
+                                        self.last_past_key_values = past_key_values
+                                        cached_resume_outputs = (
+                                            prefill_logits,
+                                            prefill_mtp_logits,
+                                            post_obs_hidden,
+                                        )
+                                        next_input_ids = None
+                                    else:
+                                        cache_active = False
+                                        past_key_values = None
+                                        next_input_ids = None
+
+                                surprise_score = max(fe.variational_surprise, alarm.epistemic_hunger * 3.0)
+                                if self._maybe_write_titans(hidden, post_obs_hidden, surprise_score):
+                                    titans_writes += 1
+                                prev_mtp_logits = (
+                                    prefill_mtp_logits if prefill_mtp_logits is not None else prev_mtp_logits
+                                )
+                                streamed_ids.clear()
+                                prev_stream_text = ""
+
                 if eos_token_id is not None and next_token_id == eos_token_id:
                     break
         finally:
@@ -1305,6 +1542,17 @@ class ArmstrongLiveDecoder:
             self.detach_hooks()
 
         _maybe_auto_compile()
+
+        case_mean_active_k = (
+            float(self.case_router.telemetry.mean_active_k)
+            if self.case_router is not None and hasattr(self.case_router, "telemetry")
+            else 0.0
+        )
+        recurrent_mean_steps = (
+            sum(self._recurrent_steps_log) / float(len(self._recurrent_steps_log))
+            if self._recurrent_steps_log
+            else 1.0
+        )
 
         return LiveDecodeResult(
             generated_ids=generated_ids,
@@ -1314,4 +1562,7 @@ class ArmstrongLiveDecoder:
             titans_writes=titans_writes,
             tree_searches_triggered=tree_searches_triggered,
             compiled_skills=compiled_skills,
+            endogenous_triggers=endogenous_triggers,
+            case_mean_active_k=case_mean_active_k,
+            recurrent_mean_steps=recurrent_mean_steps,
         )
