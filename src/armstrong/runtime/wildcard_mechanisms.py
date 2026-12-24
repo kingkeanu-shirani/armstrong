@@ -2085,6 +2085,7 @@ class AdaptiveBucketAndDraftFilter:
 
     # ---- W3a: BES Anti-Reward-Hacking Bucket Interpolation + ShinkaEvolve MAD ----
 
+    # EVOLVE-BLOCK-START: bes_effective_scores
     def compute_bes_effective_scores(
         self,
         raw_scores: Sequence[float],
@@ -2121,6 +2122,7 @@ class AdaptiveBucketAndDraftFilter:
             for bk, bw in zip(bucket_keys, dense_bws)
         ]
         return bucket_keys, eff_scores
+    # EVOLVE-BLOCK-END
 
     def compute_shinka_mad_parent_probs(
         self,

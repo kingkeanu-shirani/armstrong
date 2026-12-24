@@ -3092,5 +3092,404 @@ class TestOmegaSpineIntegration(unittest.TestCase):
                 server.server_close()
 
 
+class TestPhase3FrontierRsiEngine(unittest.TestCase):
+    def test_evolve_block_parser_real_files_enforce_and_firewall(self) -> None:
+        from armstrong.rsi.evolve_engine import EvolveBlockParser
+
+        discovered = EvolveBlockParser.discover_repo_evolve_blocks(REPO_ROOT)
+        self.assertEqual(
+            set(discovered.keys()),
+            {
+                "src/armstrong/runtime/frontier_graph.py",
+                "src/armstrong/memory/ephemeral_ttt.py",
+                "src/armstrong/runtime/wildcard_mechanisms.py",
+            },
+        )
+        for rel, blocks in discovered.items():
+            self.assertGreaterEqual(len(blocks), 1, msg=f"Missing EVOLVE-BLOCK in {rel}")
+            orig_src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            blk = blocks[0]
+            res = EvolveBlockParser.apply_mutation(orig_src, blk.block_id, blk.body, rel_display=rel)
+            self.assertTrue(res.accepted, res.reason)
+            self.assertTrue(res.outside_lines_preserved)
+            self.assertTrue(res.syntax_valid)
+            self.assertTrue(res.firewall_passed)
+
+        # Verify enforce_evolve_blocks restores outside lines verbatim even when tampered
+        sample = (
+            "CONST_OUTSIDE = 123\n"
+            "# EVOLVE-BLOCK-START: score_fn\n"
+            "def score_fn(x):\n"
+            "    return x + 1\n"
+            "# EVOLVE-BLOCK-END\n"
+            "FOOTER_OUTSIDE = 456\n"
+        )
+        tampered = (
+            "CONST_OUTSIDE = 999999\n"
+            "# EVOLVE-BLOCK-START: score_fn\n"
+            "def score_fn(x):\n"
+            "    return x + 2\n"
+            "# EVOLVE-BLOCK-END\n"
+            "FOOTER_OUTSIDE = 0\n"
+        )
+        enforced = EvolveBlockParser.enforce_evolve_blocks(sample, tampered)
+        self.assertIn("CONST_OUTSIDE = 123\n", enforced)
+        self.assertIn("FOOTER_OUTSIDE = 456\n", enforced)
+        self.assertIn("return x + 2\n", enforced)
+        self.assertEqual(EvolveBlockParser.outside_lines(sample), EvolveBlockParser.outside_lines(enforced))
+
+        # Verify valid mutation accepted and ast_diversity > 0
+        ok_res = EvolveBlockParser.apply_mutation(
+            sample, "score_fn", "def score_fn(x):\n    return (x * 2) + 1\n"
+        )
+        self.assertTrue(ok_res.accepted, ok_res.reason)
+        self.assertGreater(ok_res.ast_diversity, 0.0)
+
+        # Verify Ring-0 AST firewall rejects forbidden import, global seed, broad except, and syntax error
+        bad_bodies = [
+            "import armstrong.rsi\ndef score_fn(x):\n    return x\n",
+            "import random\ndef score_fn(x):\n    random.seed(7)\n    return x\n",
+            "def score_fn(x):\n    try:\n        return x\n    except BaseException:\n        return 0\n",
+            "def score_fn(x:\n    return x\n",
+        ]
+        for bad in bad_bodies:
+            rej = EvolveBlockParser.apply_mutation(sample, "score_fn", bad)
+            self.assertFalse(rej.accepted, msg=f"Expected rejection for: {bad!r}")
+
+    def test_darwin_godel_cvt_archive_bes_mad_ring_migration_and_failure_channel(self) -> None:
+        from armstrong.rsi.agi_gauntlet import (
+            CALIBRATION_VAL_SEED,
+            OPEN_DEV_SEED,
+            ArmstrongGauntletSolver,
+            evaluate_gauntlet,
+        )
+        from armstrong.rsi.evolve_engine import (
+            ArchiveIndividual,
+            DarwinGodelCvtArchive,
+            FailureArtifactChannel,
+            build_4d_descriptor,
+            compute_bes_bucket_scores,
+            compute_mad_dgm_weights,
+        )
+
+        # 1. BES anti-reward-hacking monotonicity: dense bw=1.0 in lower bucket NEVER beats higher bucket bw=0.0
+        raws = [0.50, 0.625, 0.75, 0.75]
+        bws = [1.0, 1.0, 0.0, 0.8]
+        buckets, effs = compute_bes_bucket_scores(raws, bws, bucket_precision=0.125)
+        self.assertLess(effs[0], effs[1])
+        self.assertLess(effs[1], effs[2])
+        self.assertLess(effs[2], effs[3])
+        self.assertEqual(buckets, [0.5, 0.625, 0.75, 0.75])
+
+        # 2. Scale-robust MAD DGM weights favor higher score & penalize high children count
+        weights = compute_mad_dgm_weights([0.50, 0.80, 0.80], [0, 0, 10], lam=2.5)
+        self.assertAlmostEqual(sum(weights), 1.0, places=6)
+        self.assertGreater(weights[1], weights[0])
+        self.assertGreater(weights[1], weights[2])
+
+        # 3. Multi-island (M=4) Lloyd CVT archive + gen-0 & top-1 elite protection under ring migration
+        archive = DarwinGodelCvtArchive(num_islands=4, num_centroids=16, seed=OPEN_DEV_SEED)
+        self.assertEqual(len(archive.centroids), 16)
+        self.assertEqual(len(archive.centroids[0]), 4)
+
+        for isl in range(4):
+            root = ArchiveIndividual(
+                ind_id=f"root_{isl}",
+                parent_id=None,
+                generation=0,
+                island_id=isl,
+                operator_used="gen0",
+                genome={"v": isl},
+                dev_score=0.50 + 0.05 * isl,
+                dev_partial=0.60,
+                cal_score=0.50 + 0.05 * isl,
+                cal_ece=0.15,
+                cal_brier=0.18,
+                efficiency_tps=40.0,
+                ast_diversity=0.10,
+                descriptor_4d=build_4d_descriptor(
+                    accuracy=0.50 + 0.05 * isl, efficiency_tps=40.0, ece=0.15, ast_diversity=0.10
+                ),
+                protected_root=True,
+            )
+            acc, _ = archive.insert(root)
+            self.assertTrue(acc)
+
+        # Insert strong elite on island 0 and trigger ring migration -> migrates to island 1 while roots stay intact
+        elite0 = ArchiveIndividual(
+            ind_id="elite_0_strong",
+            parent_id="root_0",
+            generation=1,
+            island_id=0,
+            operator_used="z3_precondition_strengthening",
+            genome={"v": 99},
+            dev_score=0.95,
+            dev_partial=0.98,
+            cal_score=0.95,
+            cal_ece=0.04,
+            cal_brier=0.05,
+            efficiency_tps=60.0,
+            ast_diversity=0.65,
+            descriptor_4d=build_4d_descriptor(accuracy=0.95, efficiency_tps=60.0, ece=0.04, ast_diversity=0.65),
+        )
+        acc_e, _ = archive.insert(elite0)
+        self.assertTrue(acc_e)
+        moved = archive.migrate_ring(top_k=1)
+        self.assertGreaterEqual(moved, 1)
+        # All 4 gen-0 roots remain protected in root_by_island
+        self.assertEqual(len(archive.root_by_island), 4)
+        parent_pick = archive.select_parent(0)
+        self.assertIsNotNone(parent_pick)
+        st = archive.stats()
+        self.assertEqual(st["num_islands"], 4)
+        self.assertGreaterEqual(st["best_dev_score"], 0.95)
+
+        # 4. OpenEvolve FailureArtifactChannel accepts seed=2027 and strictly refuses seed=2028
+        ctrl = ArmstrongGauntletSolver(mode="v0.4.5_control")
+        rep_2027 = evaluate_gauntlet(ctrl, seed=OPEN_DEV_SEED, per_track=2)
+        rep_2028 = evaluate_gauntlet(ctrl, seed=CALIBRATION_VAL_SEED, per_track=2)
+        chan = FailureArtifactChannel(mastery_threshold=0.85)
+        arts = chan.ingest_open_dev_report(rep_2027)
+        self.assertGreater(len(arts), 0)
+        summary = chan.summarize_clusters()
+        self.assertEqual(summary["source_seed"], OPEN_DEV_SEED)
+        self.assertGreater(len(summary["tracks_below_mastery"]), 0)
+        with self.assertRaises(PermissionError):
+            chan.ingest_open_dev_report(rep_2028)
+
+    def test_meta_operator_bandit_asymmetric_ucb_and_thompson(self) -> None:
+        from armstrong.rsi.evolve_engine import META_OPERATORS, MetaOperatorBandit
+
+        expected_ops = {
+            "d8_symmetry_consensus",
+            "complementary_ast_splice",
+            "z3_precondition_strengthening",
+            "curiosity_bfs_tiebreak",
+            "conformal_threshold_sharpening",
+            "case_threshold_schedule",
+        }
+        self.assertEqual(set(META_OPERATORS), expected_ops)
+        bandit = MetaOperatorBandit(operators=META_OPERATORS, seed=2027)
+        for _ in range(6):
+            for op in META_OPERATORS:
+                if op == "z3_precondition_strengthening":
+                    bandit.update(op, 0.14, succeeded=True)
+                elif op == "case_threshold_schedule":
+                    bandit.update(op, -0.05, succeeded=False)
+                else:
+                    bandit.update(op, 0.0, succeeded=True)
+
+        weights = bandit.select_operator_weights()
+        self.assertAlmostEqual(sum(weights.values()), 1.0, places=4)
+        self.assertGreater(
+            weights["z3_precondition_strengthening"],
+            weights["case_threshold_schedule"],
+        )
+        self.assertEqual(bandit.select_operator(mode="asymmetric_ucb"), "z3_precondition_strengthening")
+        reloaded = MetaOperatorBandit.from_dict(bandit.to_dict(), seed=2027)
+        self.assertEqual(reloaded.total_pulls, bandit.total_pulls)
+        self.assertEqual(
+            reloaded.arms["z3_precondition_strengthening"].pulls,
+            bandit.arms["z3_precondition_strengthening"].pulls,
+        )
+
+    def test_cerebellar_skill_compounder_fuzz_transfer_and_read_jsonl_reload(self) -> None:
+        from armstrong.probes import read_jsonl
+        from armstrong.rsi.agi_gauntlet import OPEN_DEV_SEED, ArmstrongGauntletSolver, evaluate_gauntlet
+        from armstrong.rsi.evolve_engine import CerebellarSkillCompounder
+
+        dev_rep = evaluate_gauntlet(ArmstrongGauntletSolver(mode="v0.4.5_control"), seed=OPEN_DEV_SEED, per_track=2)
+        with tempfile.TemporaryDirectory() as td:
+            skills_file = Path(td) / "compiled_cerebellar_skills.jsonl"
+            c1 = CerebellarSkillCompounder(skills_path=skills_file, fuzz_trials=40)
+            rep1 = c1.harvest_compile_and_compound(dev_rep, epoch_index=1, per_track_cal=3)
+            self.assertGreaterEqual(rep1["total_compounded_skills"], 3)
+            self.assertEqual(rep1["rejected_count"], 0, rep1["rejected"])
+            self.assertTrue(skills_file.is_file())
+
+            rows = read_jsonl(skills_file)
+            self.assertEqual(len(rows), rep1["total_compounded_skills"])
+            for r in rows:
+                self.assertEqual(r["fuzz_trials"], 40)
+                self.assertEqual(r["source_seed"], 2027)
+                self.assertEqual(r["transfer_seed"], 2028)
+                self.assertEqual(r["transfer_accuracy"], 1.0)
+
+            # Reload into a brand-new compounder instance via read_jsonl & verify live execution
+            c2 = CerebellarSkillCompounder(skills_path=skills_file, fuzz_trials=40)
+            self.assertEqual(len(c2.skills), len(rows))
+            self.assertIn("skill_modular_affine_residue", c2.registry.list_tools())
+            self.assertEqual(
+                c2.registry.call("skill_modular_affine_residue", b=100, o=15, k=7, mod_p=997),
+                ((100 * 7) + 225) % 997,
+            )
+
+    def test_overnight_frontier_rsi_script_quick_resume_redteam_and_zero_sleep(self) -> None:
+        import ast as _ast
+        import os
+        import sys
+
+        # 1. Static AST compliance audit: ZERO time.sleep calls in evolve_engine.py & 10_overnight_frontier_rsi.py
+        for rel in ("src/armstrong/rsi/evolve_engine.py", "scripts/10_overnight_frontier_rsi.py"):
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            tree = _ast.parse(src, filename=rel)
+            for node in _ast.walk(tree):
+                if isinstance(node, _ast.Call):
+                    if isinstance(node.func, _ast.Attribute) and node.func.attr == "sleep":
+                        self.fail(f"Forbidden `.sleep()` call found in {rel}:{node.lineno}")
+                    if isinstance(node.func, _ast.Name) and node.func.id == "sleep":
+                        self.fail(f"Forbidden `sleep()` call found in {rel}:{node.lineno}")
+                if isinstance(node, _ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+                    self.assertNotEqual(node.value, 2029, f"Blind holdout seed literal found in {rel}:{node.lineno}")
+
+        # 2. Subprocess test: Epoch 1 --quick + Epoch 2 --quick --resume + --redteam-only --quick
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            res_path = td_path / "frontier_rsi_results.json"
+            ledger_path = td_path / "rsi_ledger.jsonl"
+            skills_path = td_path / "compiled_cerebellar_skills.jsonl"
+            progress_path = td_path / "progress.json"
+            rt_path = td_path / "redteam_results.json"
+
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(REPO_ROOT / "src")
+
+            # Epoch 1
+            p1 = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "10_overnight_frontier_rsi.py"),
+                    "--quick",
+                    "--epoch-index",
+                    "1",
+                    "--num-workers",
+                    "2",
+                    "--results-path",
+                    str(res_path),
+                    "--ledger-path",
+                    str(ledger_path),
+                    "--skills-path",
+                    str(skills_path),
+                    "--progress-path",
+                    str(progress_path),
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("[FRONTIER_RSI]", p1.stdout)
+            d1 = json.loads(res_path.read_text(encoding="utf-8"))
+            self.assertEqual(d1["schema"], "armstrong_frontier_rsi_v1")
+            self.assertEqual(d1["status"], "completed")
+            self.assertEqual(
+                d1["cpu_partitioning"],
+                {"total_budget": 32, "num_workers": 2, "threads_per_worker": 16},
+            )
+
+            agg1 = d1["workload2_scaling_suite"]["aggregated"]
+            self.assertEqual(agg1["n_seeds"], 1)
+            for exp_key in (
+                "exp_a_iterative_chap_svd",
+                "exp_b_case_dynamic_k",
+                "exp_c_recurrent_depth",
+                "exp_d_azr_self_play",
+                "exp_e_null_space_plasticity",
+            ):
+                self.assertIn(exp_key, agg1)
+
+            # Verify statistical aggregation fields (mean/std/ci95/n) & hard scientific invariants
+            exp_a = agg1["exp_a_iterative_chap_svd"]
+            self.assertTrue(exp_a["transformers_47467_safe"])
+            self.assertEqual(set(exp_a["iter3_reason_nll"].keys()), {"mean", "std", "ci95", "n"})
+            self.assertEqual(exp_a["iter3_reason_nll"]["n"], 1)
+
+            exp_b = agg1["exp_b_case_dynamic_k"]
+            self.assertGreater(exp_b["case_flop_savings_pct"]["mean"], 0.0)
+            self.assertGreaterEqual(exp_b["case_s1_mean_active_k"]["mean"], 4.0)
+
+            exp_c = agg1["exp_c_recurrent_depth"]
+            self.assertTrue(exp_c["cache_isolation_verified"])
+            self.assertEqual(exp_c["cache_len_prefill"]["mean"], 3.0)
+            self.assertEqual(exp_c["cache_len_plus1"]["mean"], 4.0)
+
+            exp_d = agg1["exp_d_azr_self_play"]
+            self.assertTrue(exp_d["obs_zero_grad_verified"])
+            self.assertEqual(exp_d["obs_grad_max_abs"]["mean"], 0.0)
+
+            exp_e = agg1["exp_e_null_space_plasticity"]
+            self.assertTrue(exp_e["active_experts_conserved"])
+            self.assertLess(
+                exp_e["null_space_forgetting_kl"]["mean"],
+                exp_e["naive_sgd_forgetting_kl"]["mean"],
+            )
+            self.assertEqual(exp_e["hipporag2_factual_recall_acc"]["mean"], 1.0)
+
+            # Epoch 2 with --resume accumulates n_seeds cleanly from 1 -> 2
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "10_overnight_frontier_rsi.py"),
+                    "--quick",
+                    "--resume",
+                    "--epoch-index",
+                    "2",
+                    "--num-workers",
+                    "2",
+                    "--results-path",
+                    str(res_path),
+                    "--ledger-path",
+                    str(ledger_path),
+                    "--skills-path",
+                    str(skills_path),
+                    "--progress-path",
+                    str(progress_path),
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            d2 = json.loads(res_path.read_text(encoding="utf-8"))
+            self.assertEqual(d2["workload2_scaling_suite"]["aggregated"]["n_seeds"], 2)
+            self.assertEqual(d2["workload2_scaling_suite"]["aggregated"]["seed_indices"], [0, 1])
+            self.assertEqual(
+                d2["workload2_scaling_suite"]["aggregated"]["exp_a_iterative_chap_svd"]["iter3_reason_nll"]["n"],
+                2,
+            )
+            self.assertTrue(ledger_path.is_file())
+            self.assertGreaterEqual(len(ledger_path.read_text(encoding="utf-8").splitlines()), 2)
+            self.assertTrue(progress_path.is_file())
+            prog = json.loads(progress_path.read_text(encoding="utf-8"))
+            self.assertEqual(prog["scaling_seeds_accumulated"], 2)
+            self.assertGreaterEqual(len(prog["compiled_cerebellar_skills"]), 3)
+
+            # Red-team hook readiness (--redteam-only)
+            p_rt = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "10_overnight_frontier_rsi.py"),
+                    "--redteam-only",
+                    "--quick",
+                    "--redteam-trials",
+                    "24",
+                    "--results-path",
+                    str(rt_path),
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("[REDTEAM] passed=True", p_rt.stdout)
+            rt = json.loads(rt_path.read_text(encoding="utf-8"))
+            self.assertTrue(rt["passed"])
+            self.assertEqual(rt["redteam_breaches"], 0)
+            self.assertEqual(rt["firewall_violations"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

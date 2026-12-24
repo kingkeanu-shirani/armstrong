@@ -907,6 +907,7 @@ class GridRuleSymmetrySolver:
         assert best_hyp is not None
         return best_hyp
 
+    # EVOLVE-BLOCK-START: ttt_perspective_weighting
     def _base_predict_weighted(
         self,
         aug_train: Sequence[Tuple[Grid, Grid]],
@@ -919,6 +920,7 @@ class GridRuleSymmetrySolver:
             # Strongly downweight perspectives where a non-equivariant transform failed exact demo fit
             conf = max(0.01, (hyp.train_cell_acc ** 4) * 0.08)
         return [hyp.fn(ti) for ti in aug_tests], conf
+    # EVOLVE-BLOCK-END
 
     def solve_grids(
         self,

@@ -43,6 +43,27 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "verify_integrity": ("armstrong.rsi.ring0_evaluator", "verify_integrity"),
     "audit_ring1_tree": ("armstrong.rsi.ring0_evaluator", "audit_ring1_tree"),
     "audit_git_diff_against_ring0": ("armstrong.rsi.ring0_evaluator", "audit_git_diff_against_ring0"),
+    # evolve_engine
+    "ALLOWED_EVOLUTION_SEEDS": ("armstrong.rsi.evolve_engine", "ALLOWED_EVOLUTION_SEEDS"),
+    "META_OPERATORS": ("armstrong.rsi.evolve_engine", "META_OPERATORS"),
+    "EvolveBlock": ("armstrong.rsi.evolve_engine", "EvolveBlock"),
+    "EvolveBlockParser": ("armstrong.rsi.evolve_engine", "EvolveBlockParser"),
+    "MutationValidationResult": ("armstrong.rsi.evolve_engine", "MutationValidationResult"),
+    "FailureTraceArtifact": ("armstrong.rsi.evolve_engine", "FailureTraceArtifact"),
+    "FailureArtifactChannel": ("armstrong.rsi.evolve_engine", "FailureArtifactChannel"),
+    "MetaOperatorBandit": ("armstrong.rsi.evolve_engine", "MetaOperatorBandit"),
+    "ArchiveIndividual": ("armstrong.rsi.evolve_engine", "ArchiveIndividual"),
+    "DarwinGodelCvtArchive": ("armstrong.rsi.evolve_engine", "DarwinGodelCvtArchive"),
+    "CerebellarSkillCompounder": ("armstrong.rsi.evolve_engine", "CerebellarSkillCompounder"),
+    "CompiledSkillRecord": ("armstrong.rsi.evolve_engine", "CompiledSkillRecord"),
+    "compute_bes_bucket_scores": ("armstrong.rsi.evolve_engine", "compute_bes_bucket_scores"),
+    "compute_mad_dgm_weights": ("armstrong.rsi.evolve_engine", "compute_mad_dgm_weights"),
+    "build_lloyd_cvt_centroids": ("armstrong.rsi.evolve_engine", "build_lloyd_cvt_centroids"),
+    "build_4d_descriptor": ("armstrong.rsi.evolve_engine", "build_4d_descriptor"),
+    "default_gen0_genome": ("armstrong.rsi.evolve_engine", "default_gen0_genome"),
+    "mutate_genome": ("armstrong.rsi.evolve_engine", "mutate_genome"),
+    "build_solver_from_genome": ("armstrong.rsi.evolve_engine", "build_solver_from_genome"),
+    "evaluate_genome_dev_and_cal": ("armstrong.rsi.evolve_engine", "evaluate_genome_dev_and_cal"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())

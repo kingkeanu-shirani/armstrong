@@ -353,6 +353,7 @@ class FrontierGraph:
             and a not in node.blocked_actions
         ]
 
+    # EVOLVE-BLOCK-START: frontier_curiosity_key
     def _action_curiosity_key(self, action_id: int, last_action: Optional[int] = None) -> Tuple[int, int, int, int, int]:
         """
         Ranks unexplored actions at a frontier node (higher tuple = higher priority):
@@ -379,6 +380,7 @@ class FrontierGraph:
             is_untried + (1 if prog_hits > 0 and not is_repeat_entry else 0),
             -is_repeat_entry,
         )
+    # EVOLVE-BLOCK-END
 
     def select_local_frontier_action(self, node_key: str) -> Optional[int]:
         """Selects the highest-curiosity ``UNKNOWN`` action at ``node_key``, or ``None``."""
