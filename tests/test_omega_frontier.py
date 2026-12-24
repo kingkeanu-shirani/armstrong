@@ -2643,7 +2643,8 @@ class TestOmegaSpineIntegration(unittest.TestCase):
         from armstrong.config import ArmstrongConfig, OmegaConfig
         from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator, build_omega_solver_hooks
 
-        self.assertEqual(armstrong.__version__, "0.5.4")
+        version_tuple = tuple(int(part) for part in armstrong.__version__.split(".")[:3])
+        self.assertGreaterEqual(version_tuple, (0, 6, 0))
 
         cfg = ArmstrongConfig.from_yaml(REPO_ROOT / "configs" / "armstrong_5090.yaml")
         self.assertIsInstance(cfg.omega, OmegaConfig)
