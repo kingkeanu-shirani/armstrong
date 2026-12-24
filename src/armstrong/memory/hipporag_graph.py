@@ -9,8 +9,32 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 import networkx as nx
+
+
+DEFAULT_FUNCTIONAL_RELATIONS = frozenset({
+    "capital_of",
+    "is_capital_of",
+    "has_capital",
+    "ceo_of",
+    "has_ceo",
+    "president_of",
+    "leader_of",
+    "current_leader",
+    "current_status",
+    "current_version",
+    "version",
+    "born_in",
+    "located_in",
+    "headquartered_in",
+    "has_value",
+    "equals",
+    "assigned_to",
+    "owner_of",
+    "status",
+    "population",
+})
 
 
 @dataclass(frozen=True)
@@ -22,6 +46,15 @@ class KnowledgeTriple:
     surprise: float = 1.0
     passage: Optional[str] = None
     passage_id: Optional[str] = None
+
+
+@dataclass
+class HippoConsolidationReport:
+    contradictions_pruned: int
+    shortcuts_added: int
+    pruned_triples: List[KnowledgeTriple]
+    shortcut_edges: List[Tuple[str, str, str]]
+    remaining_triples: int
 
 
 class HippoRagMemory:
@@ -51,8 +84,12 @@ class HippoRagMemory:
         self.passages: Dict[str, str] = {}
         self._seen_keys: set[Tuple[str, str, str]] = set()
         self._triple_index: Dict[Tuple[str, str, str], int] = {}
+        self._triple_seq: Dict[Tuple[str, str, str], int] = {}
+        self._next_seq: int = 0
         self._seen_passage_links: set[Tuple[str, str]] = set()
         self._embedding_cache: Dict[str, Tuple[float, ...]] = {}
+        self._shortcut_keys: set[Tuple[str, str]] = set()
+        self._recent_queries: List[str] = []
 
     @staticmethod
     def _norm(entity: str) -> str:
@@ -243,6 +280,8 @@ class HippoRagMemory:
             passage_id=stored_pid,
         )
         self._triple_index[dedup_key] = len(self.triples)
+        self._triple_seq[dedup_key] = self._next_seq
+        self._next_seq += 1
         self.triples.append(stored_triple)
         return True
 
@@ -435,6 +474,10 @@ class HippoRagMemory:
         return ranked[: self.top_k]
 
     def retrieve(self, query: str, include_passages: bool = True) -> List[Tuple[str, float]]:
+        if query and query.strip():
+            self._recent_queries.append(query.strip())
+            if len(self._recent_queries) > 64:
+                self._recent_queries = self._recent_queries[-64:]
         scores = self._compute_ppr_scores(query)
         if not scores:
             return []
@@ -481,3 +524,194 @@ class HippoRagMemory:
     def query(self, query: str, include_passages: bool = True) -> List[Tuple[str, float]]:
         """Alias for `retrieve(...)` providing HippoRAG 2 dense-sparse PPR query access."""
         return self.retrieve(query, include_passages=include_passages)
+
+    def _remove_triple_edges(self, s_norm: str, r_raw: str, o_norm: str) -> None:
+        r_norm = self._norm(r_raw)
+        if self.graph.has_edge(s_norm, o_norm):
+            keys_to_del = [
+                k
+                for k, data in self.graph.get_edge_data(s_norm, o_norm).items()
+                if data.get("edge_type") == "triple" and self._norm(str(data.get("relation", ""))) == r_norm
+            ]
+            for k in keys_to_del:
+                self.graph.remove_edge(s_norm, o_norm, key=k)
+        inv_r_norm = f"inv:{r_norm}"
+        if self.graph.has_edge(o_norm, s_norm):
+            keys_to_del = [
+                k
+                for k, data in self.graph.get_edge_data(o_norm, s_norm).items()
+                if data.get("edge_type") == "triple_inv" and self._norm(str(data.get("relation", ""))) == inv_r_norm
+            ]
+            for k in keys_to_del:
+                self.graph.remove_edge(o_norm, s_norm, key=k)
+
+    def _is_functional_relation(
+        self,
+        rel_norm: str,
+        functional_set: Optional[set[str]],
+    ) -> bool:
+        if functional_set is not None:
+            return rel_norm in functional_set
+        return (
+            rel_norm in DEFAULT_FUNCTIONAL_RELATIONS
+            or rel_norm.startswith("current_")
+            or rel_norm.startswith("latest_")
+            or rel_norm.startswith("has_single_")
+        )
+
+    def consolidate_and_prune_contradictions(
+        self,
+        *,
+        functional_relations: Optional[Iterable[str]] = None,
+        verified_queries: Optional[Sequence[str]] = None,
+        min_ppr_co_score: float = 0.05,
+        max_shortcuts: int = 32,
+        shortcut_weight_scale: float = 0.75,
+        prefer_higher_surprise_then_recency: bool = True,
+    ) -> HippoConsolidationReport:
+        """
+        Offline Sleep consolidation over HippoRAG 2:
+          1. Prunes older / lower-surprise contradicting triples sharing `(subject, functional_relation)`
+             so factual updates stay purely in the hippocampal graph without polluting cortical FFN weights.
+          2. Merges high-PPR 2-hop verified co-retrieval paths (`u -> v -> w`) into direct shortcut edges
+             (`u -> w`) to accelerate multi-hop associative recall on subsequent sessions.
+        """
+        func_set: Optional[set[str]] = (
+            {self._norm(r) for r in functional_relations if str(r).strip()}
+            if functional_relations is not None
+            else None
+        )
+
+        # Phase 1: Prune contradicting triples sharing (subject, functional_relation)
+        groups: Dict[Tuple[str, str], List[int]] = {}
+        for idx, triple in enumerate(self.triples):
+            s_n = self._norm(triple.subject)
+            r_n = self._norm(triple.relation)
+            if self._is_functional_relation(r_n, func_set):
+                groups.setdefault((s_n, r_n), []).append(idx)
+
+        drop_indices: set[int] = set()
+        pruned_triples: List[KnowledgeTriple] = []
+        for (_s_n, _r_n), indices in groups.items():
+            if len(indices) <= 1:
+                continue
+
+            def _rank_key(i: int) -> Tuple[float, float]:
+                t = self.triples[i]
+                key = (self._norm(t.subject), self._norm(t.relation), self._norm(t.obj))
+                seq = float(self._triple_seq.get(key, i))
+                surp = float(t.surprise)
+                if prefer_higher_surprise_then_recency:
+                    return (surp, seq)
+                return (seq, surp)
+
+            winner_idx = max(indices, key=_rank_key)
+            for idx in indices:
+                if idx != winner_idx:
+                    drop_indices.add(idx)
+
+        if drop_indices:
+            surviving: List[KnowledgeTriple] = []
+            for idx, triple in enumerate(self.triples):
+                key = (self._norm(triple.subject), self._norm(triple.relation), self._norm(triple.obj))
+                if idx in drop_indices:
+                    pruned_triples.append(triple)
+                    self._seen_keys.discard(key)
+                    self._triple_seq.pop(key, None)
+                    self._remove_triple_edges(key[0], triple.relation, key[2])
+                else:
+                    surviving.append(triple)
+            self.triples = surviving
+            self._triple_index = {
+                (self._norm(t.subject), self._norm(t.relation), self._norm(t.obj)): i
+                for i, t in enumerate(self.triples)
+            }
+
+        # Phase 2: Merge high-PPR 2-hop verified co-retrieval shortcut edges
+        queries_to_scan: List[str] = []
+        if verified_queries is not None:
+            queries_to_scan.extend(str(q).strip() for q in verified_queries if str(q).strip())
+        elif self._recent_queries:
+            queries_to_scan.extend(self._recent_queries)
+        else:
+            # Synthesize seed queries from active phrase subjects with outgoing triple edges
+            seen_seeds: set[str] = set()
+            for t in self.triples:
+                s_n = self._norm(t.subject)
+                if s_n not in seen_seeds:
+                    seen_seeds.add(s_n)
+                    queries_to_scan.append(t.subject)
+                if len(queries_to_scan) >= 16:
+                    break
+
+        shortcut_candidates: Dict[Tuple[str, str], Tuple[float, str, float]] = {}
+        for q in queries_to_scan:
+            scores = self._compute_ppr_scores(q)
+            if not scores:
+                continue
+            high_phrases = [
+                n
+                for n, sc in scores.items()
+                if sc >= min_ppr_co_score and self.graph.nodes.get(n, {}).get("node_type", "phrase") == "phrase"
+            ]
+            high_set = set(high_phrases)
+            for u in high_phrases:
+                for _, v, e1 in self.graph.out_edges(u, data=True):
+                    if e1.get("edge_type") != "triple" or v not in high_set:
+                        continue
+                    r1 = str(e1.get("relation", "rel"))
+                    w1 = float(e1.get("weight", 1.0))
+                    for _, w, e2 in self.graph.out_edges(v, data=True):
+                        if e2.get("edge_type") != "triple" or w == u or w not in high_set:
+                            continue
+                        if (u, w) in self._shortcut_keys:
+                            continue
+                        # Skip if a direct triple or shortcut edge u -> w already exists
+                        if self.graph.has_edge(u, w):
+                            has_direct = any(
+                                d.get("edge_type") in ("triple", "shortcut")
+                                for d in self.graph.get_edge_data(u, w).values()
+                            )
+                            if has_direct:
+                                continue
+                        r2 = str(e2.get("relation", "rel"))
+                        w2 = float(e2.get("weight", 1.0))
+                        co_score = scores[u] + scores[v] + scores[w]
+                        rel_label = f"shortcut:{r1}->{r2}"
+                        edge_w = max(0.1, min(w1, w2) * float(shortcut_weight_scale))
+                        prev = shortcut_candidates.get((u, w))
+                        if prev is None or co_score > prev[0]:
+                            shortcut_candidates[(u, w)] = (co_score, rel_label, edge_w)
+
+        ranked_shortcuts = sorted(
+            shortcut_candidates.items(), key=lambda kv: kv[1][0], reverse=True
+        )[: max(0, int(max_shortcuts))]
+
+        shortcut_edges: List[Tuple[str, str, str]] = []
+        for (u, w), (_co_score, rel_label, edge_w) in ranked_shortcuts:
+            self.graph.add_edge(
+                u,
+                w,
+                relation=rel_label,
+                edge_type="shortcut",
+                weight=edge_w,
+                source="sleep_ppr_shortcut",
+            )
+            self.graph.add_edge(
+                w,
+                u,
+                relation=f"inv:{rel_label}",
+                edge_type="shortcut_inv",
+                weight=edge_w * 0.6,
+                source="sleep_ppr_shortcut",
+            )
+            self._shortcut_keys.add((u, w))
+            shortcut_edges.append((u, rel_label, w))
+
+        return HippoConsolidationReport(
+            contradictions_pruned=len(pruned_triples),
+            shortcuts_added=len(shortcut_edges),
+            pruned_triples=pruned_triples,
+            shortcut_edges=shortcut_edges,
+            remaining_triples=len(self.triples),
+        )

@@ -5,11 +5,12 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
-from typing import Any, Callable, Dict, List, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import sympy as sp
 
 from armstrong.memory.hipporag_graph import HippoRagMemory
@@ -20,6 +21,33 @@ Z3_MAX_INPUT_CHARS = 65_536
 Z3_MAX_CLAUSES = 256
 Z3_MAX_POW_EXP = 64
 SANDBOX_MAX_OUTPUT_CHARS = 65_536
+_FORMAL_ALLOWED_DOMAINS = frozenset({"int", "real", "bool", "bv32", "bv64"})
+_FORMAL_CALLABLE_HELPERS = frozenset({
+    "And", "Or", "Not", "Xor", "Distinct", "Implies", "If",
+    "Abs", "abs", "Min", "min", "Max", "max",
+    "LShR", "ULT", "ULE", "UGT", "UGE", "UDiv", "URem",
+    "RotateLeft", "RotateRight", "ZeroExt", "SignExt", "BV2Int", "Int2BV",
+})
+_FORMAL_DUNDER_MRO_TOKENS = frozenset({
+    "__class__", "__bases__", "__mro__", "__subclasses__", "__globals__",
+    "__builtins__", "__import__", "__code__", "__closure__", "__dict__",
+    "__init__", "__new__", "__reduce__", "__reduce_ex__", "__getattribute__",
+    "__setattr__", "__delattr__",
+})
+_LEAN4_ALLOWED_AXIOMS = frozenset({"propext", "Quot.sound", "Classical.choice"})
+_LEAN4_FORBIDDEN_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("sorry", re.compile(r"\bsorry(?:Ax)?\b")),
+    ("admit", re.compile(r"\badmit\b")),
+    ("unsafeCast", re.compile(r"\bunsafeCast\b")),
+    ("implemented_by", re.compile(r"\bimplemented_by\b")),
+    ("extern", re.compile(r"\bextern\b")),
+    ("partial def", re.compile(r"\bpartial\s+def\b")),
+    ("custom axiom", re.compile(r"(?:^|[;\n])\s*(?:(?:private|protected|noncomputable)\s+)*axiom\b")),
+)
+_LEAN4_DECL_RE = re.compile(
+    r"(?:^|\n)\s*(?:(?:private|protected|noncomputable)\s+)*(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)\b"
+)
+_LEAN4_AXIOM_LINE_RE = re.compile(r"depends on axioms:\s*\[([^\]]*)\]")
 _SMT2_DIRECTIVE_RE = re.compile(
     r"\(\s*(?:assert|declare-|define-|set-logic|set-option|check-sat|push|pop|reset)\b"
 )
@@ -110,6 +138,394 @@ def _validate_z3_clause_ast(clause: str, allowed_names: Set[str]) -> Tuple[bool,
         for child in ast.iter_child_nodes(node):
             stack.append((child, depth + 1))
     return True, "ok"
+
+
+def _strip_lean4_comments(code: str) -> str:
+    """Strips Lean 4 line (`--`) and nested block (`/- ... -/`) comments cleanly."""
+    out: List[str] = []
+    i = 0
+    n = len(code)
+    block_depth = 0
+    in_string = False
+    while i < n:
+        ch = code[i]
+        nxt = code[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "-":
+                block_depth += 1
+                i += 2
+            elif ch == "-" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and nxt == "-":
+            block_depth = 1
+            i += 2
+            continue
+        if ch == "-" and nxt == "-":
+            while i < n and code[i] != "\n":
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _audit_lean4_safeverify_static(lean4_code: str) -> Tuple[bool, List[str]]:
+    """
+    Static Lean 4 SafeVerify audit (inspired by GasStationManager/SafeVerify):
+    rejects `sorry`, `admit`, `unsafeCast`, `implemented_by`, `extern`,
+    `partial def`, and custom `axiom` declarations before invoking Lean.
+    """
+    if "\x00" in lean4_code:
+        return False, ["null byte in Lean 4 source"]
+    if len(lean4_code) > Z3_MAX_INPUT_CHARS:
+        return False, [f"Lean 4 source exceeds max length ({Z3_MAX_INPUT_CHARS})"]
+    stripped = _strip_lean4_comments(lean4_code)
+    violations: List[str] = []
+    for label, pattern in _LEAN4_FORBIDDEN_PATTERNS:
+        if pattern.search(stripped):
+            violations.append(label)
+    return len(violations) == 0, violations
+
+
+def _make_z3_var(z3_mod: Any, name: str, domain: str) -> Any:
+    dom = domain.strip().lower()
+    if dom == "int":
+        return z3_mod.Int(name)
+    if dom == "real":
+        return z3_mod.Real(name)
+    if dom == "bool":
+        return z3_mod.Bool(name)
+    if dom == "bv32":
+        return z3_mod.BitVec(name, 32)
+    if dom == "bv64":
+        return z3_mod.BitVec(name, 64)
+    raise ValueError(f"Unsupported formal verification domain `{domain}`.")
+
+
+def _parse_formal_ast(expr_text: str) -> Tuple[Optional[ast.Expression], Optional[str]]:
+    if not isinstance(expr_text, str):
+        return None, "expression must be a string"
+    if "\x00" in expr_text:
+        return None, "null byte in expression"
+    cleaned = expr_text.strip()
+    if not cleaned:
+        return None, "empty expression"
+    if len(cleaned) > Z3_MAX_INPUT_CHARS:
+        return None, f"expression exceeds max length ({Z3_MAX_INPUT_CHARS})"
+    for dunder in _FORMAL_DUNDER_MRO_TOKENS:
+        if dunder in cleaned:
+            return None, f"forbidden dunder token `{dunder}`"
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+    except (SyntaxError, ValueError, RecursionError, MemoryError, TypeError) as exc:
+        return None, f"syntax error ({exc})"
+
+    node_count = 0
+    stack: List[Tuple[ast.AST, int]] = [(tree, 1)]
+    while stack:
+        node, depth = stack.pop()
+        node_count += 1
+        if depth > 32 or node_count > 512:
+            return None, "expression AST exceeds complexity limit"
+        if isinstance(node, (ast.Attribute, ast.Subscript, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            return None, f"forbidden construct `{type(node).__name__}`"
+        if isinstance(node, ast.Name) and node.id.startswith("_"):
+            return None, f"forbidden identifier `{node.id}`"
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in _FORMAL_CALLABLE_HELPERS:
+                return None, "only allowlisted formal combinators may be called"
+            if node.keywords:
+                return None, "keyword arguments are not permitted in formal expressions"
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, depth + 1))
+    return tree, None
+
+
+def _collect_ast_variable_names(tree: ast.AST) -> List[str]:
+    names: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if node.id not in _FORMAL_CALLABLE_HELPERS and node.id not in {"True", "False"}:
+                names.add(node.id)
+    return sorted(names)
+
+
+def _eval_formal_ast_to_z3(
+    node: ast.AST,
+    env: Dict[str, Any],
+    z3_mod: Any,
+    default_domain: str,
+) -> Any:
+    """
+    Pure AST-to-Z3 interpreter with zero `eval()` calls.
+    Supports `int`, `real`, `bool`, `bv32`, and `bv64` (`z3.BitVec`) expressions.
+    """
+    if isinstance(node, ast.Expression):
+        return _eval_formal_ast_to_z3(node.body, env, z3_mod, default_domain)
+
+    if isinstance(node, ast.Constant):
+        val = node.value
+        if isinstance(val, bool):
+            return z3_mod.BoolVal(val)
+        if isinstance(val, int):
+            if default_domain == "bv32":
+                return z3_mod.BitVecVal(val, 32)
+            if default_domain == "bv64":
+                return z3_mod.BitVecVal(val, 64)
+            if default_domain == "real":
+                return z3_mod.RealVal(val)
+            return val
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                raise ValueError("non-finite float literal")
+            return z3_mod.RealVal(str(val))
+        raise ValueError(f"unsupported literal type `{type(val).__name__}`")
+
+    if isinstance(node, ast.Name):
+        if node.id == "True":
+            return z3_mod.BoolVal(True)
+        if node.id == "False":
+            return z3_mod.BoolVal(False)
+        if node.id in env:
+            return env[node.id]
+        raise ValueError(f"unknown identifier `{node.id}`")
+
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_formal_ast_to_z3(node.operand, env, z3_mod, default_domain)
+        if isinstance(node.op, ast.UAdd):
+            return +operand
+        if isinstance(node.op, ast.USub):
+            return -operand
+        if isinstance(node.op, ast.Not):
+            return z3_mod.Not(operand)
+        if isinstance(node.op, ast.Invert):
+            return ~operand
+        raise ValueError(f"unsupported unary op `{type(node.op).__name__}`")
+
+    if isinstance(node, ast.BinOp):
+        left = _eval_formal_ast_to_z3(node.left, env, z3_mod, default_domain)
+        right = _eval_formal_ast_to_z3(node.right, env, z3_mod, default_domain)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, (ast.Div, ast.FloorDiv)):
+            return left / right
+        if isinstance(node.op, ast.Mod):
+            return left % right
+        if isinstance(node.op, ast.BitAnd):
+            return left & right
+        if isinstance(node.op, ast.BitOr):
+            return left | right
+        if isinstance(node.op, ast.BitXor):
+            return left ^ right
+        if isinstance(node.op, ast.LShift):
+            return left << right
+        if isinstance(node.op, ast.RShift):
+            return left >> right
+        if isinstance(node.op, ast.Pow):
+            exp_val: Optional[int] = None
+            if isinstance(node.right, ast.Constant) and isinstance(node.right.value, int) and not isinstance(node.right.value, bool):
+                exp_val = int(node.right.value)
+            elif (
+                isinstance(node.right, ast.UnaryOp)
+                and isinstance(node.right.op, ast.USub)
+                and isinstance(node.right.operand, ast.Constant)
+                and isinstance(node.right.operand.value, int)
+                and not isinstance(node.right.operand.value, bool)
+            ):
+                exp_val = -int(node.right.operand.value)
+            if exp_val is None or abs(exp_val) > Z3_MAX_POW_EXP:
+                raise ValueError(f"exponent must be an integer constant with |e| <= {Z3_MAX_POW_EXP}")
+            if z3_mod.is_bv(left):
+                if exp_val < 0:
+                    raise ValueError("negative exponent not supported for BitVec")
+                acc = z3_mod.BitVecVal(1, left.size())
+                base = left
+                e = exp_val
+                while e > 0:
+                    if e & 1:
+                        acc = acc * base
+                    e >>= 1
+                    if e > 0:
+                        base = base * base
+                return acc
+            return left ** exp_val
+        raise ValueError(f"unsupported binary op `{type(node.op).__name__}`")
+
+    if isinstance(node, ast.BoolOp):
+        vals = [_eval_formal_ast_to_z3(v, env, z3_mod, default_domain) for v in node.values]
+        if isinstance(node.op, ast.And):
+            return z3_mod.And(*vals)
+        if isinstance(node.op, ast.Or):
+            return z3_mod.Or(*vals)
+        raise ValueError(f"unsupported bool op `{type(node.op).__name__}`")
+
+    if isinstance(node, ast.Compare):
+        left = _eval_formal_ast_to_z3(node.left, env, z3_mod, default_domain)
+        parts: List[Any] = []
+        for op, comp in zip(node.ops, node.comparators):
+            right = _eval_formal_ast_to_z3(comp, env, z3_mod, default_domain)
+            if isinstance(op, ast.Eq):
+                parts.append(left == right)
+            elif isinstance(op, ast.NotEq):
+                parts.append(left != right)
+            elif isinstance(op, ast.Lt):
+                parts.append(left < right)
+            elif isinstance(op, ast.LtE):
+                parts.append(left <= right)
+            elif isinstance(op, ast.Gt):
+                parts.append(left > right)
+            elif isinstance(op, ast.GtE):
+                parts.append(left >= right)
+            else:
+                raise ValueError(f"unsupported comparator `{type(op).__name__}`")
+            left = right
+        return parts[0] if len(parts) == 1 else z3_mod.And(*parts)
+
+    if isinstance(node, ast.IfExp):
+        cond = _eval_formal_ast_to_z3(node.test, env, z3_mod, default_domain)
+        body = _eval_formal_ast_to_z3(node.body, env, z3_mod, default_domain)
+        orelse = _eval_formal_ast_to_z3(node.orelse, env, z3_mod, default_domain)
+        return z3_mod.If(cond, body, orelse)
+
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name) or node.func.id not in _FORMAL_CALLABLE_HELPERS:
+            raise ValueError("disallowed call target")
+        fn_name = node.func.id
+        args = [_eval_formal_ast_to_z3(a, env, z3_mod, default_domain) for a in node.args]
+        if fn_name == "And":
+            return z3_mod.And(*args)
+        if fn_name == "Or":
+            return z3_mod.Or(*args)
+        if fn_name == "Not":
+            if len(args) != 1:
+                raise ValueError("Not expects 1 argument")
+            return z3_mod.Not(args[0])
+        if fn_name == "Xor":
+            if len(args) != 2:
+                raise ValueError("Xor expects 2 arguments")
+            return z3_mod.Xor(args[0], args[1])
+        if fn_name == "Distinct":
+            return z3_mod.Distinct(*args)
+        if fn_name == "Implies":
+            if len(args) != 2:
+                raise ValueError("Implies expects 2 arguments")
+            return z3_mod.Implies(args[0], args[1])
+        if fn_name == "If":
+            if len(args) != 3:
+                raise ValueError("If expects 3 arguments")
+            return z3_mod.If(args[0], args[1], args[2])
+        if fn_name in ("Abs", "abs"):
+            if len(args) != 1:
+                raise ValueError("Abs expects 1 argument")
+            v = args[0]
+            return z3_mod.If(v >= 0, v, -v)
+        if fn_name in ("Min", "min"):
+            if len(args) < 2:
+                raise ValueError("Min expects >= 2 arguments")
+            res = args[0]
+            for a in args[1:]:
+                res = z3_mod.If(a < res, a, res)
+            return res
+        if fn_name in ("Max", "max"):
+            if len(args) < 2:
+                raise ValueError("Max expects >= 2 arguments")
+            res = args[0]
+            for a in args[1:]:
+                res = z3_mod.If(a > res, a, res)
+            return res
+        if fn_name == "LShR":
+            return z3_mod.LShR(*args)
+        if fn_name == "ULT":
+            return z3_mod.ULT(*args)
+        if fn_name == "ULE":
+            return z3_mod.ULE(*args)
+        if fn_name == "UGT":
+            return z3_mod.UGT(*args)
+        if fn_name == "UGE":
+            return z3_mod.UGE(*args)
+        if fn_name == "UDiv":
+            return z3_mod.UDiv(*args)
+        if fn_name == "URem":
+            return z3_mod.URem(*args)
+        if fn_name == "RotateLeft":
+            return z3_mod.RotateLeft(*args)
+        if fn_name == "RotateRight":
+            return z3_mod.RotateRight(*args)
+        if fn_name == "ZeroExt":
+            if len(args) != 2:
+                raise ValueError("ZeroExt expects 2 arguments")
+            bits = int(node.args[0].value) if isinstance(node.args[0], ast.Constant) else 0
+            return z3_mod.ZeroExt(bits, args[1])
+        if fn_name == "SignExt":
+            if len(args) != 2:
+                raise ValueError("SignExt expects 2 arguments")
+            bits = int(node.args[0].value) if isinstance(node.args[0], ast.Constant) else 0
+            return z3_mod.SignExt(bits, args[1])
+        if fn_name == "BV2Int":
+            return z3_mod.BV2Int(*args)
+        if fn_name == "Int2BV":
+            if len(args) != 2:
+                raise ValueError("Int2BV expects 2 arguments")
+            bits = int(node.args[1].value) if isinstance(node.args[1], ast.Constant) else 32
+            return z3_mod.Int2BV(args[0], bits)
+
+    raise ValueError(f"unsupported AST construct `{type(node).__name__}`")
+
+
+def _coerce_z3_expr(val: Any, z3_mod: Any, domain: str) -> Any:
+    if isinstance(val, bool):
+        return z3_mod.BoolVal(val)
+    if isinstance(val, int):
+        if domain == "bv32":
+            return z3_mod.BitVecVal(val, 32)
+        if domain == "bv64":
+            return z3_mod.BitVecVal(val, 64)
+        if domain == "real":
+            return z3_mod.RealVal(val)
+        return z3_mod.IntVal(val)
+    return val
+
+
+def _format_z3_counterexample(
+    model: Any,
+    z3_vars: Dict[str, Any],
+    spec_val: Any,
+    cand_val: Any,
+) -> str:
+    parts: List[str] = []
+    for name in sorted(z3_vars.keys()):
+        val = model.eval(z3_vars[name], model_completion=True)
+        parts.append(f"{name}={val}")
+    spec_eval = model.eval(spec_val, model_completion=True)
+    cand_eval = model.eval(cand_val, model_completion=True)
+    parts.append(f"spec={spec_eval}")
+    parts.append(f"candidate={cand_eval}")
+    return ", ".join(parts)
 
 
 @dataclass
@@ -339,6 +755,267 @@ class McpHotToolRegistry:
                 fn=_hipporag_query,
                 origin="builtin",
                 tags=["fact", "GHOST_FACT"],
+            )
+        )
+
+        def _formal_spec_verify(
+            spec_expr: str = "",
+            candidate_expr: str = "",
+            variables: Optional[Dict[str, str]] = None,
+            precondition: Optional[str] = None,
+            domain: str = "int",
+            lean4_code: Optional[str] = None,
+        ) -> str:
+            lean_status_note: Optional[str] = None
+            has_z3_pair = bool(isinstance(spec_expr, str) and spec_expr.strip() and isinstance(candidate_expr, str) and candidate_expr.strip())
+
+            # Path 1: Lean 4 SafeVerify Audit Path
+            if lean4_code is not None and str(lean4_code).strip():
+                lean_src = str(lean4_code)
+                ok_static, violations = _audit_lean4_safeverify_static(lean_src)
+                if not ok_static:
+                    return f"FORMAL_FAIL (LEAN4_SAFEVERIFY_REJECTED: {', '.join(violations)})"
+
+                lean_bin = shutil.which("lean")
+                if lean_bin is not None:
+                    decls = _LEAN4_DECL_RE.findall(_strip_lean4_comments(lean_src))
+                    audit_lines = [lean_src]
+                    for decl_name in decls:
+                        if f"#print axioms {decl_name}" not in lean_src:
+                            audit_lines.append(f"\n#print axioms {decl_name}")
+                    full_lean = "\n".join(audit_lines) + "\n"
+                    cpu_soft = max(1, int(math.ceil(self.sandbox_timeout_sec)) + 1)
+                    cpu_hard = cpu_soft + 1
+
+                    def _limit_lean_proc() -> None:
+                        try:
+                            import resource
+
+                            resource.setrlimit(resource.RLIMIT_CPU, (cpu_soft, cpu_hard))
+                            resource.setrlimit(resource.RLIMIT_FSIZE, (32 * 1024 * 1024, 32 * 1024 * 1024))
+                        except Exception:
+                            pass
+
+                    with tempfile.TemporaryDirectory(prefix="armstrong_lean4_") as tmpdir:
+                        lean_file = Path(tmpdir) / "SafeVerifyAudit.lean"
+                        lean_file.write_text(full_lean, encoding="utf-8")
+                        clean_env = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
+                        try:
+                            proc = subprocess.run(
+                                [lean_bin, str(lean_file)],
+                                cwd=tmpdir,
+                                env=clean_env,
+                                capture_output=True,
+                                text=True,
+                                timeout=self.sandbox_timeout_sec,
+                                preexec_fn=_limit_lean_proc,
+                            )
+                        except subprocess.TimeoutExpired:
+                            return f"FORMAL_FAIL (LEAN4_TIMEOUT: exceeded {self.sandbox_timeout_sec:.1f}s)"
+                        combined_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                        if proc.returncode != 0:
+                            snippet = combined_out.strip()[:512]
+                            return f"FORMAL_FAIL (LEAN4_COMPILE_ERROR: {snippet})"
+
+                        bad_axioms: List[str] = []
+                        for match in _LEAN4_AXIOM_LINE_RE.finditer(combined_out):
+                            raw_list = match.group(1).strip()
+                            if not raw_list:
+                                continue
+                            for ax in [a.strip() for a in raw_list.split(",") if a.strip()]:
+                                if ax not in _LEAN4_ALLOWED_AXIOMS:
+                                    bad_axioms.append(ax)
+                        if bad_axioms:
+                            return f"FORMAL_FAIL (LEAN4_FORBIDDEN_AXIOMS: {', '.join(sorted(set(bad_axioms)))})"
+
+                    if not has_z3_pair:
+                        return "FORMAL_PASS (LEAN4_SAFEVERIFY_VERIFIED)"
+                    lean_status_note = "LEAN4_SAFEVERIFY_VERIFIED"
+                else:
+                    if not has_z3_pair:
+                        return "LEAN4_UNAVAILABLE_FALLBACK_Z3: lean4 binary unavailable and no Z3 expressions supplied."
+                    lean_status_note = "LEAN4_UNAVAILABLE_FALLBACK_Z3"
+
+            # Path 2: Offline Z3 Universal Equivalence & Counterexample Engine (zero eval())
+            if not has_z3_pair:
+                return "FORMAL_FAIL (MISSING_EXPRESSIONS): both spec_expr and candidate_expr are required."
+
+            dom_norm = str(domain or "int").strip().lower()
+            if dom_norm not in _FORMAL_ALLOWED_DOMAINS:
+                return f"FORMAL_FAIL (INVALID_DOMAIN): unsupported domain `{domain}`."
+
+            spec_tree, spec_err = _parse_formal_ast(spec_expr)
+            if spec_tree is None:
+                return f"FORMAL_FAIL (SPEC_AST_REJECTED: {spec_err})"
+
+            cand_tree, cand_err = _parse_formal_ast(candidate_expr)
+            if cand_tree is None:
+                return f"FORMAL_FAIL (CANDIDATE_AST_REJECTED: {cand_err})"
+
+            pre_trees: List[ast.Expression] = []
+            if precondition is not None and str(precondition).strip():
+                pre_raw = str(precondition).strip()
+                pre_clauses = [c.strip() for c in pre_raw.replace(";", "\n").splitlines() if c.strip()]
+                if len(pre_clauses) > Z3_MAX_CLAUSES:
+                    return f"FORMAL_FAIL (PRECONDITION_AST_REJECTED: too many clauses > {Z3_MAX_CLAUSES})"
+                for clause in pre_clauses:
+                    pt, perr = _parse_formal_ast(clause)
+                    if pt is None:
+                        return f"FORMAL_FAIL (PRECONDITION_AST_REJECTED: {perr})"
+                    pre_trees.append(pt)
+
+            try:
+                import z3  # type: ignore
+            except ImportError:
+                return "FORMAL_FAIL (Z3_UNAVAILABLE): z3-solver package is not installed."
+
+            # Resolve variable typing cleanly
+            var_domains: Dict[str, str] = {}
+            if variables is not None:
+                if not isinstance(variables, dict):
+                    return "FORMAL_FAIL (INVALID_VARIABLES): variables must be a dict mapping name -> domain."
+                for v_name, v_dom in variables.items():
+                    if not isinstance(v_name, str) or not v_name.isidentifier() or v_name.startswith("_"):
+                        return f"FORMAL_FAIL (INVALID_VARIABLE_NAME: {v_name!r})"
+                    vd_norm = str(v_dom).strip().lower()
+                    if vd_norm not in _FORMAL_ALLOWED_DOMAINS:
+                        return f"FORMAL_FAIL (INVALID_DOMAIN: {v_dom!r} for `{v_name}`)"
+                    var_domains[v_name] = vd_norm
+
+            inferred_names: Set[str] = set()
+            for t in [spec_tree, cand_tree, *pre_trees]:
+                inferred_names.update(_collect_ast_variable_names(t))
+            for name in sorted(inferred_names):
+                if name not in var_domains:
+                    var_domains[name] = dom_norm
+
+            z3_vars: Dict[str, Any] = {}
+            z3_vars_prime: Dict[str, Any] = {}
+            try:
+                for name, vdom in var_domains.items():
+                    z3_vars[name] = _make_z3_var(z3, name, vdom)
+                    z3_vars_prime[name] = _make_z3_var(z3, f"__p_{name}", vdom)
+            except Exception as exc:
+                return f"FORMAL_FAIL (VAR_CONSTRUCTION_ERROR: {exc})"
+
+            try:
+                spec_val = _coerce_z3_expr(
+                    _eval_formal_ast_to_z3(spec_tree, z3_vars, z3, dom_norm), z3, dom_norm
+                )
+                cand_val = _coerce_z3_expr(
+                    _eval_formal_ast_to_z3(cand_tree, z3_vars, z3, dom_norm), z3, dom_norm
+                )
+                spec_val_p = _coerce_z3_expr(
+                    _eval_formal_ast_to_z3(spec_tree, z3_vars_prime, z3, dom_norm), z3, dom_norm
+                )
+                cand_val_p = _coerce_z3_expr(
+                    _eval_formal_ast_to_z3(cand_tree, z3_vars_prime, z3, dom_norm), z3, dom_norm
+                )
+
+                pre_constraints: List[Any] = []
+                pre_constraints_p: List[Any] = []
+                for pt in pre_trees:
+                    pc = _eval_formal_ast_to_z3(pt, z3_vars, z3, dom_norm)
+                    pc_p = _eval_formal_ast_to_z3(pt, z3_vars_prime, z3, dom_norm)
+                    if not isinstance(pc, (z3.BoolRef, bool)):
+                        return "FORMAL_FAIL (PRECONDITION_NOT_BOOL): precondition must evaluate to a boolean."
+                    pre_constraints.append(pc)
+                    pre_constraints_p.append(pc_p)
+            except Exception as exc:
+                return f"FORMAL_FAIL (AST_EVAL_ERROR: {exc})"
+
+            timeout_ms = max(100, int(self.sandbox_timeout_sec * 1000))
+            suffix = f" [{lean_status_note}]" if lean_status_note else ""
+
+            # Gate 1 — Non-Vacuity: SAT(Precondition(x))
+            if pre_constraints:
+                s_pre = z3.Solver()
+                s_pre.set("timeout", timeout_ms)
+                s_pre.add(*pre_constraints)
+                res_pre = s_pre.check()
+                if res_pre == z3.unsat:
+                    return f"FORMAL_FAIL (VACUOUS_PRECONDITION){suffix}"
+                if res_pre != z3.sat:
+                    return f"FORMAL_FAIL (PRECONDITION_UNKNOWN){suffix}"
+
+            # Gate 2 — Anti-Constant-Stub / Non-Triviality
+            if z3_vars:
+                s_cand_var = z3.Solver()
+                s_cand_var.set("timeout", timeout_ms)
+                s_cand_var.add(*pre_constraints)
+                s_cand_var.add(*pre_constraints_p)
+                s_cand_var.add(cand_val != cand_val_p)
+                if s_cand_var.check() == z3.unsat:
+                    # Candidate is trivially constant over Precondition; check if Spec varies
+                    s_spec_var = z3.Solver()
+                    s_spec_var.set("timeout", timeout_ms)
+                    s_spec_var.add(*pre_constraints)
+                    s_spec_var.add(*pre_constraints_p)
+                    s_spec_var.add(spec_val != spec_val_p)
+                    if s_spec_var.check() == z3.sat:
+                        m_stub = s_spec_var.model()
+                        # Pick whichever assignment (x or x') violates spec == cand
+                        v_spec = m_stub.eval(spec_val, model_completion=True)
+                        v_cand = m_stub.eval(cand_val, model_completion=True)
+                        if str(v_spec) != str(v_cand):
+                            witness = _format_z3_counterexample(m_stub, z3_vars, spec_val, cand_val)
+                        else:
+                            witness = _format_z3_counterexample(m_stub, z3_vars_prime, spec_val_p, cand_val_p)
+                        return f"FORMAL_FAIL (CONSTANT_STUB | COUNTEREXAMPLE: {witness}){suffix}"
+
+            # Gate 3 — Universal Equivalence: Precondition(x) AND (Spec(x) != Candidate(x))
+            s_eq = z3.Solver()
+            s_eq.set("timeout", timeout_ms)
+            s_eq.add(*pre_constraints)
+            try:
+                neq_constraint = spec_val != cand_val
+            except Exception as exc:
+                return f"FORMAL_FAIL (SORT_MISMATCH: {exc}){suffix}"
+            s_eq.add(neq_constraint)
+            res_eq = s_eq.check()
+            if res_eq == z3.unsat:
+                return f"FORMAL_PASS (UNSAT_EQUIVALENT){suffix}"
+            if res_eq == z3.sat:
+                chosen_model = s_eq.model()
+                # Attempt minimal witness synthesis via Z3 Optimize for small clean counterexamples
+                if z3_vars:
+                    try:
+                        opt = z3.Optimize()
+                        opt.set("timeout", max(100, min(timeout_ms // 2, 1000)))
+                        opt.add(*pre_constraints)
+                        opt.add(neq_constraint)
+                        cost_terms: List[Any] = []
+                        for name in sorted(z3_vars.keys()):
+                            v = z3_vars[name]
+                            vdom = var_domains[name]
+                            if vdom in ("int", "real"):
+                                cost_terms.append(z3.If(v >= 0, v, -v))
+                            elif vdom in ("bv32", "bv64"):
+                                cost_terms.append(z3.BV2Int(v, is_signed=False))
+                        if cost_terms:
+                            total_cost = cost_terms[0]
+                            for term in cost_terms[1:]:
+                                total_cost = total_cost + term
+                            opt.minimize(total_cost)
+                            if opt.check() == z3.sat:
+                                chosen_model = opt.model()
+                    except Exception:
+                        pass
+                witness = _format_z3_counterexample(chosen_model, z3_vars, spec_val, cand_val)
+                return f"FORMAL_FAIL (COUNTEREXAMPLE: {witness}){suffix}"
+
+            return f"FORMAL_FAIL (SOLVER_TIMEOUT_OR_UNKNOWN){suffix}"
+
+        self.register(
+            ToolSpec(
+                name="formal_spec_verify",
+                description=(
+                    "Formally verifies universal equivalence via offline Z3 (int/real/bool/bv32/bv64) "
+                    "with non-vacuity and anti-constant-stub gates, plus Lean 4 SafeVerify audit."
+                ),
+                fn=_formal_spec_verify,
+                origin="builtin",
+                tags=["formal", "smt", "lean4", "verification"],
             )
         )
 
