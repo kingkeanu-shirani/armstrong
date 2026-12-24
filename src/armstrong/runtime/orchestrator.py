@@ -29,11 +29,12 @@ def build_omega_solver_hooks(
     z3_timeout_ms: int = 800,
 ) -> Dict[str, Callable[..., Any]]:
     """
-    Returns the surviving Phase-2 Omega solver hook dict for ``ArmstrongGauntletSolver``:
+    Returns the surviving Phase-2/Gen-3 Omega solver hook dict for ``ArmstrongGauntletSolver``:
       - ``arc_solver``: D8 + Color-Bijection Symmetry Perspective Consensus (Track B)
       - ``env_solver``: Moore-machine FrontierGraph interactive explorer (Track B)
       - ``abductive_solver``: Symbolic CRT + Z3 abductive inverter (Track D W2)
       - ``repair_solver``: AST mutation + REX/symbolic multi-func repairer (Track D W2)
+      - ``formal_solver``: Z3 Houdini + WONDA 3-obligation formal proof/invariant solver (RSI Gen-3)
       - ``epistemic_solver``: Split-conformal + HippoRAG falsifiability calibrator (Track D W1)
 
     Explicitly omits the killed ``W3b_agg_skip`` verification-skipping heuristic.
@@ -54,11 +55,13 @@ def build_omega_solver_hooks(
     )
     w1 = bundle["w1_conformal_epistemic"]
     w2 = bundle["w2_symbolic_abductive_repair"]
+    formal = bundle["formal_houdini_z3"]
     return {
         "arc_solver": arc_hook,
         "env_solver": env_hook,
         "abductive_solver": w2.solve_abductive_task,
         "repair_solver": w2.solve_repair_task,
+        "formal_solver": formal.solve_formal_task,
         "epistemic_solver": w1.solve_epistemic_task,
     }
 

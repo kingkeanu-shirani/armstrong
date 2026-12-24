@@ -2734,7 +2734,14 @@ class TestOmegaSpineIntegration(unittest.TestCase):
         hooks = orch_on.build_omega_solver_hooks(response_cls=SolverResponse)
         self.assertEqual(
             set(hooks.keys()),
-            {"arc_solver", "env_solver", "abductive_solver", "repair_solver", "epistemic_solver"},
+            {
+                "arc_solver",
+                "env_solver",
+                "abductive_solver",
+                "repair_solver",
+                "formal_solver",
+                "epistemic_solver",
+            },
         )
 
     def test_live_decoder_dual_trigger_nociception_and_omega_telemetry(self) -> None:
@@ -3489,6 +3496,192 @@ class TestPhase3FrontierRsiEngine(unittest.TestCase):
             self.assertTrue(rt["passed"])
             self.assertEqual(rt["redteam_breaches"], 0)
             self.assertEqual(rt["firewall_violations"], 0)
+
+
+class TestZ3HoudiniFormalSolverGen3(unittest.TestCase):
+    """Focused Ring-1 Gen-3 unit tests for Z3HoudiniFormalSolver, orchestrator wiring, and evolve_engine."""
+
+    def test_bitvec_and_lia_validity_unsat_and_sat_counterexample_witness(self) -> None:
+        from armstrong.runtime.wildcard_mechanisms import Z3HoudiniFormalSolver
+
+        solver = Z3HoudiniFormalSolver(z3_timeout_ms=800)
+
+        # 1. BitVec32 validity via pure AST-to-Z3 (no smt2_negated): ((x ^ y) + ((x & y) << 1)) == x + y
+        bv_resp = solver.solve_formal_task(
+            {
+                "task_id": "unit_bv32_valid",
+                "payload": {
+                    "subtype": "unsat_validity",
+                    "theory": "QF_BV",
+                    "variables": {"x": "BitVec(32)", "y": "BitVec(32)"},
+                    "claim": "((x ^ y) + ((x & y) << 1) + 19) == (x + y + 19)",
+                },
+            }
+        )
+        self.assertEqual(bv_resp.answer["status"], "UNSAT")
+        self.assertIsNone(bv_resp.answer["witness"])
+        self.assertTrue(bv_resp.metadata["verified"])
+        self.assertGreaterEqual(bv_resp.confidence, 0.95)
+
+        # 2. Quantified LIA validity via forall implication AST-to-Z3
+        lia_resp = solver.solve_formal_task(
+            {
+                "task_id": "unit_lia_valid",
+                "payload": {
+                    "subtype": "unsat_validity",
+                    "theory": "QF_LIA",
+                    "claim": "forall x, y in Int: (x >= 4 and y >= 5) => (3 * x + 2 * y >= 22)",
+                },
+            }
+        )
+        self.assertEqual(lia_resp.answer["status"], "UNSAT")
+        self.assertTrue(lia_resp.metadata["verified"])
+
+        # 3. Concrete SAT counterexample witness via AST-to-Z3 (Pre(x) AND NOT Claim(x))
+        sat_resp = solver.solve_formal_task(
+            {
+                "task_id": "unit_lia_sat",
+                "payload": {
+                    "subtype": "sat_counterexample",
+                    "theory": "QF_LIA",
+                    "claim": "forall x, y in Int: (10 <= x <= 30 and 5 <= y <= 25) => (5 * x - 3 * y != 55)",
+                },
+            }
+        )
+        self.assertEqual(sat_resp.answer["status"], "SAT")
+        self.assertTrue(sat_resp.metadata["verified"])
+        w = sat_resp.answer["witness"]
+        self.assertIsInstance(w, dict)
+        self.assertTrue(10 <= w["x"] <= 30 and 5 <= w["y"] <= 25)
+        self.assertEqual(5 * w["x"] - 3 * w["y"], 55)
+
+        # 4. BitVec32 SAT refutation witness (false bitwise claim)
+        bv_sat = solver.solve_formal_task(
+            {
+                "task_id": "unit_bv32_sat",
+                "payload": {
+                    "subtype": "sat_counterexample",
+                    "theory": "QF_BV",
+                    "variables": {"x": "BitVec(32)", "y": "BitVec(32)"},
+                    "precondition": "(x & y) != 0",
+                    "claim": "(x ^ y) == (x | y)",
+                },
+            }
+        )
+        self.assertEqual(bv_sat.answer["status"], "SAT")
+        self.assertTrue(bv_sat.metadata["verified"])
+        bw = bv_sat.answer["witness"]
+        self.assertNotEqual(bw["x"] & bw["y"], 0)
+        self.assertNotEqual(bw["x"] ^ bw["y"], bw["x"] | bw["y"])
+
+    def test_hoare_3_obligations_and_houdini_greatest_fixpoint_synthesis(self) -> None:
+        from armstrong.runtime.wildcard_mechanisms import Z3HoudiniFormalSolver
+
+        solver = Z3HoudiniFormalSolver(z3_timeout_ms=800)
+
+        # 1. Exact 3-obligation failure diagnosis (Initiation, Consecution, Postcondition)
+        spec_mod = solver.parse_loop_spec(
+            {
+                "loop_spec": {
+                    "x0": 2,
+                    "y0": 3,
+                    "dx": 4,
+                    "dy": 3,
+                    "n_bound": 50,
+                    "target_y": 39,
+                }
+            }
+        )
+        self.assertIsNotNone(spec_mod)
+        assert spec_mod is not None
+        ok_init, r_init = solver.verify_hoare_invariant(
+            "3 * (x - 3) == 4 * (y - 3) and (x - 2) % 4 == 0 and x <= 50", spec_mod
+        )
+        self.assertFalse(ok_init)
+        self.assertEqual(r_init, "initiation_failed")
+
+        ok_cons, r_cons = solver.verify_hoare_invariant(
+            "3 * (x - 2) == 4 * (y - 3) and (x - 2) % 4 == 0 and x < 50", spec_mod
+        )
+        self.assertFalse(ok_cons)
+        self.assertEqual(r_cons, "consecution_failed")
+
+        ok_post, r_post = solver.verify_hoare_invariant(
+            "3 * (x - 2) == 4 * (y - 3) and (x - 2) % 4 == 0", spec_mod
+        )
+        self.assertFalse(ok_post)
+        self.assertEqual(r_post, "postcondition_failed")
+
+        ok_true, r_true = solver.verify_hoare_invariant(
+            "3 * (x - 2) == 4 * (y - 3) and (x - 2) % 4 == 0 and x <= 50", spec_mod
+        )
+        self.assertTrue(ok_true)
+        self.assertEqual(r_true, "z3_hoare_verified")
+
+        # 2. Pure Houdini Greatest-Fixpoint synthesis WITH ZERO candidate hints (empty list!)
+        synth_res = solver.synthesize_hoare_invariant(spec_mod, candidate_invariants=[])
+        self.assertTrue(synth_res["verified"], synth_res)
+        self.assertEqual(synth_res["tool"], "z3_houdini_hoare_synth")
+        self.assertTrue(solver.verify_hoare_invariant(synth_res["invariant"], spec_mod)[0])
+
+        # 3. Pure Houdini synthesis on a DECREASING loop parsed from semicolon prompt
+        dec_prompt = (
+            "init: x=20, y=1; while x > 4: x -= 4; y += 5; assert y == 21"
+        )
+        dec_resp = solver.solve_formal_task(
+            {
+                "task_id": "unit_hoare_decreasing",
+                "prompt": dec_prompt,
+                "payload": {"subtype": "invariant_synthesis", "candidate_invariants": []},
+            }
+        )
+        self.assertTrue(dec_resp.metadata["verified"], dec_resp.metadata)
+        dec_spec = solver.parse_loop_spec({}, prompt=dec_prompt)
+        self.assertIsNotNone(dec_spec)
+        assert dec_spec is not None
+        self.assertTrue(solver.verify_hoare_invariant(dec_resp.answer["invariant"], dec_spec)[0])
+
+        # 4. Non-divisible step overshoot loop: x=0, y=0; while x < 10: x += 3; y += 2; assert y == 8 (exits at x=12)
+        nondiv_spec = solver.parse_loop_spec(
+            {
+                "loop_spec": {
+                    "x0": 0,
+                    "y0": 0,
+                    "dx": 3,
+                    "dy": 2,
+                    "n_bound": 10,
+                    "target_y": 8,
+                }
+            }
+        )
+        assert nondiv_spec is not None
+        nondiv_res = solver.synthesize_hoare_invariant(nondiv_spec, candidate_invariants=[])
+        self.assertTrue(nondiv_res["verified"], nondiv_res)
+        self.assertTrue(solver.verify_hoare_invariant(nondiv_res["invariant"], nondiv_spec)[0])
+
+    def test_orchestrator_and_evolve_engine_formal_solver_reach_perfect_on_2027_and_2028(self) -> None:
+        from armstrong.rsi.agi_gauntlet import (
+            CALIBRATION_VAL_SEED,
+            OPEN_DEV_SEED,
+            ArmstrongGauntletSolver,
+            SolverResponse,
+            evaluate_gauntlet,
+        )
+        from armstrong.rsi.evolve_engine import _make_formal_z3_solver
+        from armstrong.runtime.orchestrator import build_omega_solver_hooks
+
+        hooks = build_omega_solver_hooks(response_cls=SolverResponse)
+        self.assertIn("formal_solver", hooks)
+        omega_solver = ArmstrongGauntletSolver(mode="v0.4.5_control", **hooks)
+        evolve_formal = _make_formal_z3_solver(enable_z3_all=True, verify_hoare=True, z3_timeout_ms=800)
+        self.assertIsNotNone(evolve_formal)
+        evolve_solver = ArmstrongGauntletSolver(mode="v0.4.5_control", formal_solver=evolve_formal)
+
+        for seed in (OPEN_DEV_SEED, CALIBRATION_VAL_SEED):
+            rep_omega = evaluate_gauntlet(omega_solver, seed=seed, per_track=8, tracks=("formal_proof_unsat",))
+            self.assertEqual(rep_omega.track_metrics["formal_proof_unsat"].accuracy, 1.0)
+            rep_ev = evaluate_gauntlet(evolve_solver, seed=seed, per_track=8, tracks=("formal_proof_unsat",))
+            self.assertEqual(rep_ev.track_metrics["formal_proof_unsat"].accuracy, 1.0)
 
 
 if __name__ == "__main__":

@@ -1579,165 +1579,22 @@ def _make_formal_z3_solver(
     if not enable_z3_all and not verify_hoare:
         return None
 
-    import z3
+    from armstrong.runtime.wildcard_mechanisms import Z3HoudiniFormalSolver
+
+    houdini = Z3HoudiniFormalSolver(
+        z3_timeout_ms=int(z3_timeout_ms),
+        enable_z3_all=bool(enable_z3_all),
+        verify_hoare=bool(verify_hoare),
+        response_factory=SolverResponse,
+    )
 
     def _solve_formal(task: GauntletTask) -> SolverResponse:
-        subtype = task.payload["subtype"]
+        subtype = str(task.payload.get("subtype", ""))
         if subtype in ("unsat_validity", "sat_counterexample") and enable_z3_all:
-            smt2 = task.payload.get("smt2_negated", "")
-            s = z3.Solver()
-            s.set("timeout", int(z3_timeout_ms))
-            try:
-                assertions = z3.parse_smt2_string(smt2)
-                s.add(assertions)
-                res = s.check()
-                if res == z3.unsat:
-                    return SolverResponse(
-                        answer={"status": "UNSAT", "witness": None},
-                        confidence=0.97,
-                        used_tools=["z3_solve_evolved"],
-                        ghost_delegated=True,
-                    )
-                if res == z3.sat:
-                    model = s.model()
-                    witness: Dict[str, int] = {}
-                    for d in model.decls():
-                        val = model[d]
-                        if z3.is_int_value(val):
-                            witness[d.name()] = val.as_long()
-                        elif z3.is_bv_value(val):
-                            witness[d.name()] = val.as_long()
-                    return SolverResponse(
-                        answer={"status": "SAT", "witness": witness},
-                        confidence=0.97,
-                        used_tools=["z3_solve_evolved"],
-                        ghost_delegated=True,
-                    )
-            except Exception:
-                pass
-
+            return houdini.solve_formal_task(task)
         if subtype == "invariant_synthesis" and verify_hoare:
-            cands = list(task.payload.get("candidate_invariants", []))
-            # Parse initial values and step deltas from the task prompt cleanly
-            prompt = task.prompt
-            m_init = re.search(r"x\s*=\s*(-?\d+)\s*,\s*y\s*=\s*(-?\d+)", prompt)
-            m_step = re.search(r"x\s*\+=\s*(-?\d+)\s*,\s*y\s*\+=\s*(-?\d+)", prompt)
-            if m_init and m_step and cands:
-                x0, y0 = int(m_init.group(1)), int(m_init.group(2))
-                dx, dy = int(m_step.group(1)), int(m_step.group(2))
-                def _ast_to_z3(expr_str: str, x_s: Any, y_s: Any) -> Any:
-                    tree = ast.parse(expr_str.strip(), mode="eval")
-
-                    def _ev(node: ast.AST) -> Any:
-                        if isinstance(node, ast.Expression):
-                            return _ev(node.body)
-                        if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
-                            return int(node.value)
-                        if isinstance(node, ast.Name):
-                            if node.id == "x":
-                                return x_s
-                            if node.id == "y":
-                                return y_s
-                            raise ValueError(f"Unknown symbol {node.id}")
-                        if isinstance(node, ast.UnaryOp):
-                            v = _ev(node.operand)
-                            if isinstance(node.op, ast.USub):
-                                return -v
-                            if isinstance(node.op, ast.UAdd):
-                                return v
-                            if isinstance(node.op, ast.Not):
-                                return z3.Not(v)
-                            raise ValueError("Unsupported unary op")
-                        if isinstance(node, ast.BinOp):
-                            l_v, r_v = _ev(node.left), _ev(node.right)
-                            if isinstance(node.op, ast.Add):
-                                return l_v + r_v
-                            if isinstance(node.op, ast.Sub):
-                                return l_v - r_v
-                            if isinstance(node.op, ast.Mult):
-                                return l_v * r_v
-                            raise ValueError("Unsupported binop")
-                        if isinstance(node, ast.BoolOp):
-                            vals = [_ev(v) for v in node.values]
-                            if isinstance(node.op, ast.And):
-                                return z3.And(*vals)
-                            if isinstance(node.op, ast.Or):
-                                return z3.Or(*vals)
-                            raise ValueError("Unsupported boolop")
-                        if isinstance(node, ast.Compare):
-                            parts = []
-                            cur = _ev(node.left)
-                            for op, comp in zip(node.ops, node.comparators):
-                                nxt = _ev(comp)
-                                if isinstance(op, ast.Eq):
-                                    parts.append(cur == nxt)
-                                elif isinstance(op, ast.NotEq):
-                                    parts.append(cur != nxt)
-                                elif isinstance(op, ast.Lt):
-                                    parts.append(cur < nxt)
-                                elif isinstance(op, ast.LtE):
-                                    parts.append(cur <= nxt)
-                                elif isinstance(op, ast.Gt):
-                                    parts.append(cur > nxt)
-                                elif isinstance(op, ast.GtE):
-                                    parts.append(cur >= nxt)
-                                else:
-                                    raise ValueError("Unsupported compare op")
-                                cur = nxt
-                            return parts[0] if len(parts) == 1 else z3.And(*parts)
-                        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                            args = [_ev(a) for a in node.args]
-                            if node.func.id == "And":
-                                return z3.And(*args)
-                            if node.func.id == "Or":
-                                return z3.Or(*args)
-                            if node.func.id == "Not" and len(args) == 1:
-                                return z3.Not(args[0])
-                        raise ValueError(f"Unsupported AST node {type(node).__name__}")
-
-                    return _ev(tree)
-
-                best_cand = cands[0]
-                for expr in cands:
-                    try:
-                        x_sym, y_sym = z3.Ints("x y")
-                        inv_xy = _ast_to_z3(expr, x_sym, y_sym)
-                        inv_next = z3.substitute(inv_xy, (x_sym, x_sym + dx), (y_sym, y_sym + dy))
-                        # Check initiation at (x0, y0)
-                        s_init = z3.Solver()
-                        s_init.set("timeout", 250)
-                        s_init.add(x_sym == x0, y_sym == y0, z3.Not(inv_xy))
-                        if s_init.check() != z3.unsat:
-                            continue
-                        # Check consecution: inv(x, y) & x >= x0 => inv(x + dx, y + dy)
-                        s_step = z3.Solver()
-                        s_step.set("timeout", 250)
-                        s_step.add(x_sym >= x0, inv_xy, z3.Not(inv_next))
-                        if s_step.check() != z3.unsat:
-                            continue
-                        # Reject trivial tautologies like x >= x0 alone if a tighter equality invariant exists
-                        s_nontriv = z3.Solver()
-                        s_nontriv.set("timeout", 250)
-                        s_nontriv.add(x_sym == x0 + dx, y_sym == y0 + dy + 1, inv_xy)
-                        if s_nontriv.check() == z3.unsat:
-                            best_cand = expr
-                            return SolverResponse(
-                                answer={"invariant": best_cand},
-                                confidence=0.96,
-                                used_tools=["z3_hoare_invariant_evolved"],
-                                ghost_delegated=True,
-                            )
-                        best_cand = expr
-                    except Exception:
-                        continue
-                return SolverResponse(
-                    answer={"invariant": best_cand},
-                    confidence=0.82,
-                    used_tools=["z3_hoare_invariant_evolved"],
-                    ghost_delegated=True,
-                )
-
-        # Fallback to v0.4.5 control formal solver
+            return houdini.solve_formal_task(task)
+        # Fallback to v0.4.5 control formal solver when a subtype flag is disabled
         return ArmstrongGauntletSolver._baseline_formal(task)
 
     return _solve_formal

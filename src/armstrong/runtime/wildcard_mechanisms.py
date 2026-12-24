@@ -2379,6 +2379,658 @@ class AdaptiveBucketAndDraftFilter:
         return _hook
 
 
+# ===========================================================================
+# RING-1 GEN-3: Z3HoudiniFormalSolver (LoopInvGen + Houdini + WONDA)
+# ===========================================================================
+
+
+@dataclass
+class FormalHoareLoopSpec:
+    """Normalized loop specification for 3-obligation Z3 Hoare verification & Houdini synthesis."""
+
+    variables: List[str]
+    init_expr: str
+    guard_expr: str
+    updates: Dict[str, str]
+    post_expr: str
+
+
+class Z3HoudiniFormalSolver:
+    """
+    General Ring-1 Z3 Formal Proof & Hoare Loop-Invariant Synthesis Engine combining:
+      1. Safe AST-to-Z3 translation for Quantified Integer (QF_LIA) & BitVec (QF_BV)
+         validity (`UNSAT`) proofs and directly verified concrete `SAT` counterexamples.
+      2. WONDA (ICML 2026) Dual-Query 3-Obligation Hoare verification (Initiation,
+         Guarded Consecution, and Postcondition Adequacy) with AST conjunct normalization.
+      3. Houdini / Loopy Greatest-Fixpoint Pruning + LoopInvGen CEGIS counterexample-guided
+         strengthening and minimal-core extraction for general inductive loop invariants.
+    """
+
+    _FORALL_RE = re.compile(
+        r"^\s*forall\s+([A-Za-z_][A-Za-z0-9_,\s]*)\s+in\s+(BV\d+|BitVec\(\s*\d+\s*\)|Int)\s*:\s*(.*)$",
+        re.IGNORECASE | re.DOTALL,
+    )
+    _INIT_RE = re.compile(r"x\s*=\s*(-?\d+)\s*[,;]\s*y\s*=\s*(-?\d+)")
+    _GUARD_RE = re.compile(r"while\s+x\s*(<=|<|>=|>)\s*(-?\d+)")
+    _STEP_RE = re.compile(r"x\s*(\+=|-=)\s*(-?\d+)\s*[;,]\s*y\s*(\+=|-=)\s*(-?\d+)")
+    _POST_RE = re.compile(r"assert\s+y\s*==\s*(-?\d+)")
+    _BV_WIDTH_RE = re.compile(r"(?:BV|BitVec\(\s*)(\d+)\s*\)?", re.IGNORECASE)
+
+    _BINOP_DISPATCH: Dict[type, Callable[[Any, Any], Any]] = {
+        ast.Add: lambda a, b: a + b,
+        ast.Sub: lambda a, b: a - b,
+        ast.Mult: lambda a, b: a * b,
+        ast.FloorDiv: lambda a, b: a / b,
+        ast.BitAnd: lambda a, b: a & b,
+        ast.BitOr: lambda a, b: a | b,
+        ast.BitXor: lambda a, b: a ^ b,
+        ast.LShift: lambda a, b: a << b,
+        ast.RShift: lambda a, b: a >> b,
+    }
+    _CMP_DISPATCH: Dict[type, Callable[[Any, Any], Any]] = {
+        ast.Eq: lambda a, b: a == b,
+        ast.NotEq: lambda a, b: a != b,
+        ast.Lt: lambda a, b: a < b,
+        ast.LtE: lambda a, b: a <= b,
+        ast.Gt: lambda a, b: a > b,
+        ast.GtE: lambda a, b: a >= b,
+    }
+
+    def __init__(
+        self,
+        *,
+        z3_timeout_ms: int = 800,
+        enable_z3_all: bool = True,
+        verify_hoare: bool = True,
+        response_factory: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        self.z3_timeout_ms = max(100, int(z3_timeout_ms))
+        self.enable_z3_all = bool(enable_z3_all)
+        self.verify_hoare = bool(verify_hoare)
+        self.response_factory = response_factory
+
+    @staticmethod
+    def _coerce_bv_pair(z3_mod: Any, left: Any, right: Any) -> Tuple[Any, Any]:
+        if z3_mod.is_bv(left) and isinstance(right, int):
+            return left, z3_mod.BitVecVal(right, left.size())
+        if z3_mod.is_bv(right) and isinstance(left, int):
+            return z3_mod.BitVecVal(left, right.size()), right
+        return left, right
+
+    @classmethod
+    def ast_to_z3(
+        cls,
+        expr_str: str,
+        sym_env: Dict[str, Any],
+        *,
+        is_bitvec: bool = False,
+        bv_width: int = 32,
+    ) -> Any:
+        """Safely translates Python/SMT-style arithmetic & boolean expressions into Z3 AST."""
+        import z3
+
+        tree = ast.parse(expr_str.strip(), mode="eval")
+
+        def _ev(node: ast.AST) -> Any:
+            if isinstance(node, ast.Expression):
+                return _ev(node.body)
+            if isinstance(node, ast.Constant):
+                if isinstance(node.value, bool):
+                    return z3.BoolVal(node.value)
+                if isinstance(node.value, int):
+                    return z3.BitVecVal(node.value, bv_width) if is_bitvec else int(node.value)
+                raise ValueError(f"Unsupported constant: {type(node.value).__name__}")
+            if isinstance(node, ast.Name):
+                if node.id in sym_env:
+                    return sym_env[node.id]
+                if node.id in ("True", "False"):
+                    return z3.BoolVal(node.id == "True")
+                raise ValueError(f"Unknown symbol: {node.id}")
+            if isinstance(node, ast.UnaryOp):
+                v = _ev(node.operand)
+                if isinstance(node.op, ast.UAdd):
+                    return v
+                if isinstance(node.op, ast.USub):
+                    return -v
+                if isinstance(node.op, ast.Invert):
+                    return ~v
+                if isinstance(node.op, ast.Not):
+                    return z3.Not(v)
+                raise ValueError(f"Unsupported unary op: {type(node.op).__name__}")
+            if isinstance(node, ast.BinOp):
+                l_v, r_v = cls._coerce_bv_pair(z3, _ev(node.left), _ev(node.right))
+                op_fn = cls._BINOP_DISPATCH.get(type(node.op))
+                if op_fn is not None:
+                    return op_fn(l_v, r_v)
+                if isinstance(node.op, ast.Mod):
+                    return z3.SRem(l_v, r_v) if z3.is_bv(l_v) else (l_v % r_v)
+                if isinstance(node.op, ast.Pow) and isinstance(r_v, int) and 0 <= r_v <= 8:
+                    acc: Any = 1
+                    for _ in range(r_v):
+                        acc = acc * l_v
+                    return acc
+                raise ValueError(f"Unsupported binop: {type(node.op).__name__}")
+            if isinstance(node, ast.BoolOp):
+                vals = [_ev(v) for v in node.values]
+                return z3.And(*vals) if isinstance(node.op, ast.And) else z3.Or(*vals)
+            if isinstance(node, ast.Compare):
+                parts: List[Any] = []
+                cur = _ev(node.left)
+                for op, comp in zip(node.ops, node.comparators):
+                    nxt = _ev(comp)
+                    c_l, c_r = cls._coerce_bv_pair(z3, cur, nxt)
+                    cmp_fn = cls._CMP_DISPATCH.get(type(op))
+                    if cmp_fn is None:
+                        raise ValueError(f"Unsupported compare op: {type(op).__name__}")
+                    parts.append(cmp_fn(c_l, c_r))
+                    cur = nxt
+                return parts[0] if len(parts) == 1 else z3.And(*parts)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                fn_name = node.func.id
+                args = [_ev(a) for a in node.args]
+                if fn_name == "And":
+                    return z3.And(*args)
+                if fn_name == "Or":
+                    return z3.Or(*args)
+                if fn_name == "Not" and len(args) == 1:
+                    return z3.Not(args[0])
+                if fn_name == "Implies" and len(args) == 2:
+                    return z3.Implies(args[0], args[1])
+                if fn_name == "If" and len(args) == 3:
+                    return z3.If(args[0], args[1], args[2])
+                if fn_name == "Abs" and len(args) == 1:
+                    return z3.If(args[0] >= 0, args[0], -args[0])
+            raise ValueError(f"Unsupported AST node: {type(node).__name__}")
+
+        return _ev(tree)
+
+    @staticmethod
+    def _split_top_level_implication(expr_str: str) -> Tuple[Optional[str], str]:
+        """Splits `pre => post` at top-level parentheses depth 0."""
+        depth = 0
+        for i in range(len(expr_str) - 1):
+            ch = expr_str[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0 and expr_str[i : i + 2] == "=>":
+                lhs, rhs = expr_str[:i].strip(), expr_str[i + 2 :].strip()
+                if lhs and rhs:
+                    return lhs, rhs
+        return None, expr_str.strip()
+
+    @staticmethod
+    def _extract_model_witness(
+        z3_mod: Any,
+        model: Any,
+        var_map: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, int]:
+        witness: Dict[str, int] = {}
+        items: List[Tuple[str, Any]] = []
+        if var_map:
+            items.extend((n, model.eval(s, model_completion=True)) for n, s in var_map.items())
+        items.extend((d.name(), model[d]) for d in model.decls())
+        for name, val in items:
+            if name not in witness and (z3_mod.is_int_value(val) or z3_mod.is_bv_value(val)):
+                witness[name] = int(val.as_long())
+        return witness
+
+    def _build_z3_var_env(
+        self,
+        variables: Any,
+        *,
+        default_bitvec: bool = False,
+        default_width: int = 32,
+    ) -> Tuple[Dict[str, Any], bool, int]:
+        import z3
+
+        env: Dict[str, Any] = {}
+        any_bv, width = bool(default_bitvec), int(default_width)
+        if isinstance(variables, dict):
+            for name, sort_spec in variables.items():
+                m_bv = self._BV_WIDTH_RE.match(str(sort_spec).strip())
+                if m_bv:
+                    w = int(m_bv.group(1))
+                    env[str(name)] = z3.BitVec(str(name), w)
+                    any_bv, width = True, w
+                else:
+                    env[str(name)] = z3.Int(str(name))
+        elif isinstance(variables, (list, tuple, set)):
+            for name in variables:
+                v = str(name).strip()
+                if v:
+                    env[v] = z3.BitVec(v, width) if default_bitvec else z3.Int(v)
+        return env, any_bv, width
+
+    def solve_validity_or_counterexample(
+        self,
+        payload: Dict[str, Any],
+        prompt: str = "",
+    ) -> Dict[str, Any]:
+        """Solves quantified Int/BitVec validity (`UNSAT`) & counterexample (`SAT` + witness)."""
+        import z3
+
+        smt2 = str(payload.get("smt2_negated", "") or "").strip()
+        if smt2:
+            solver = z3.Solver()
+            solver.set("timeout", self.z3_timeout_ms)
+            try:
+                assertions = list(z3.parse_smt2_string(smt2))
+                if assertions:
+                    solver.add(assertions)
+                    res = solver.check()
+                    if res == z3.unsat:
+                        return {"status": "UNSAT", "witness": None, "verified": True, "confidence": 0.98, "tool": "z3_houdini_smt2_unsat"}
+                    if res == z3.sat:
+                        model = solver.model()
+                        witness = self._extract_model_witness(z3, model)
+                        eval_ok = z3.is_true(model.eval(z3.And(*assertions), model_completion=True))
+                        return {"status": "SAT", "witness": witness, "verified": bool(eval_ok), "confidence": 0.98 if eval_ok else 0.72, "tool": "z3_houdini_smt2_sat"}
+            except Exception:
+                pass
+
+        claim_raw = str(payload.get("claim", "") or "").strip()
+        pre_raw = str(payload.get("precondition", "") or "").strip()
+        default_bv = "BV" in str(payload.get("theory", "") or "").upper()
+        bv_width, declared_vars = 32, []
+
+        m_fa = self._FORALL_RE.match(claim_raw)
+        if m_fa:
+            declared_vars = [v.strip() for v in m_fa.group(1).split(",") if v.strip()]
+            m_w = self._BV_WIDTH_RE.match(m_fa.group(2).strip())
+            default_bv = m_w is not None
+            bv_width = int(m_w.group(1)) if m_w else 32
+            claim_body = m_fa.group(3).strip()
+        else:
+            claim_body = claim_raw
+
+        sym_env, is_bv, bv_width = self._build_z3_var_env(
+            payload.get("variables") or declared_vars,
+            default_bitvec=default_bv,
+            default_width=bv_width,
+        )
+        for dv in declared_vars:
+            if dv not in sym_env:
+                sym_env[dv] = z3.BitVec(dv, bv_width) if is_bv else z3.Int(dv)
+        if not claim_body:
+            return {"status": "UNKNOWN", "witness": None, "verified": False, "confidence": 0.50, "tool": "z3_houdini_empty_claim"}
+
+        imp_pre, conclusion_str = self._split_top_level_implication(claim_body)
+        pre_clauses = [
+            self.ast_to_z3(p, sym_env, is_bitvec=is_bv, bv_width=bv_width)
+            for p in (pre_raw, imp_pre)
+            if p
+        ]
+        bounds = payload.get("bounds")
+        if isinstance(bounds, dict) and not pre_clauses:
+            for b_var, b_pair in bounds.items():
+                if b_var in sym_env and isinstance(b_pair, (list, tuple)) and len(b_pair) == 2:
+                    pre_clauses.append(z3.And(sym_env[b_var] >= int(b_pair[0]), sym_env[b_var] <= int(b_pair[1])))
+
+        claim_z3 = self.ast_to_z3(conclusion_str, sym_env, is_bitvec=is_bv, bv_width=bv_width)
+        neg_goal = z3.And(*pre_clauses, z3.Not(claim_z3)) if pre_clauses else z3.Not(claim_z3)
+
+        solver = z3.Solver()
+        solver.set("timeout", self.z3_timeout_ms)
+        solver.add(neg_goal)
+        res = solver.check()
+        if res == z3.unsat:
+            return {"status": "UNSAT", "witness": None, "verified": True, "confidence": 0.98, "tool": "z3_houdini_ast_unsat"}
+        if res == z3.sat:
+            model = solver.model()
+            witness = self._extract_model_witness(z3, model, var_map=sym_env)
+            subst_check = [
+                (sym, z3.BitVecVal(witness[n], sym.size()) if z3.is_bv(sym) else z3.IntVal(witness[n]))
+                for n, sym in sym_env.items()
+                if n in witness
+            ]
+            ok_w = z3.is_true(z3.simplify(z3.substitute(neg_goal, subst_check)))
+            return {"status": "SAT", "witness": witness, "verified": bool(ok_w), "confidence": 0.98 if ok_w else 0.72, "tool": "z3_houdini_ast_sat"}
+        return {"status": "UNKNOWN", "witness": None, "verified": False, "confidence": 0.50, "tool": "z3_houdini_timeout"}
+
+    @classmethod
+    def parse_loop_spec(cls, payload: Dict[str, Any], prompt: str = "") -> Optional[FormalHoareLoopSpec]:
+        """Extracts a normalized Hoare loop specification from payload or prompt text."""
+        ls = payload.get("loop_spec")
+        if isinstance(ls, dict):
+            if all(k in ls for k in ("x0", "y0", "dx", "dy", "n_bound", "target_y")):
+                x0, y0, dx, dy = int(ls["x0"]), int(ls["y0"]), int(ls["dx"]), int(ls["dy"])
+                n_bound, target_y = int(ls["n_bound"]), int(ls["target_y"])
+                gop = str(ls.get("guard_op", "<" if dx >= 0 else ">")).strip()
+                return FormalHoareLoopSpec(
+                    variables=["x", "y"],
+                    init_expr=f"x == {x0} and y == {y0}",
+                    guard_expr=f"x {gop} {n_bound}",
+                    updates={"x": f"x + ({dx})", "y": f"y + ({dy})"},
+                    post_expr=f"y == {target_y}",
+                )
+            upd_raw = ls.get("body_updates") or ls.get("updates")
+            if ls.get("guard") and upd_raw and ls.get("postcondition"):
+                init_raw = ls.get("init", "")
+                init_expr = " and ".join(f"{k} == {v}" for k, v in init_raw.items()) if isinstance(init_raw, dict) else str(init_raw).strip()
+                updates = {str(k): str(v) for k, v in dict(upd_raw).items()}
+                return FormalHoareLoopSpec(
+                    variables=[str(v) for v in (ls.get("variables") or list(updates.keys()))],
+                    init_expr=init_expr,
+                    guard_expr=str(ls["guard"]).strip(),
+                    updates=updates,
+                    post_expr=str(ls["postcondition"]).strip(),
+                )
+        if prompt:
+            m_i, m_g, m_s, m_p = (
+                cls._INIT_RE.search(prompt),
+                cls._GUARD_RE.search(prompt),
+                cls._STEP_RE.search(prompt),
+                cls._POST_RE.search(prompt),
+            )
+            if m_i and m_g and m_s and m_p:
+                x0, y0 = int(m_i.group(1)), int(m_i.group(2))
+                dx = int(m_s.group(2)) * (-1 if m_s.group(1) == "-=" else 1)
+                dy = int(m_s.group(4)) * (-1 if m_s.group(3) == "-=" else 1)
+                return FormalHoareLoopSpec(
+                    variables=["x", "y"],
+                    init_expr=f"x == {x0} and y == {y0}",
+                    guard_expr=f"x {m_g.group(1)} {int(m_g.group(2))}",
+                    updates={"x": f"x + ({dx})", "y": f"y + ({dy})"},
+                    post_expr=f"y == {int(m_p.group(1))}",
+                )
+        return None
+
+    @staticmethod
+    def _flatten_conjuncts(expr_str: str) -> List[str]:
+        """WONDA AST normalization: flattens nested `and`/`And(...)` into atomic clauses."""
+        try:
+            tree = ast.parse(expr_str.strip(), mode="eval")
+        except SyntaxError:
+            return []
+        clauses: List[str] = []
+
+        def _collect(node: ast.AST) -> None:
+            if isinstance(node, ast.Expression):
+                _collect(node.body)
+            elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+                for v in node.values:
+                    _collect(v)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "And":
+                for a in node.args:
+                    _collect(a)
+            elif isinstance(node, ast.Constant) and node.value is True:
+                return
+            elif (
+                isinstance(node, ast.Compare)
+                and len(node.ops) == 1
+                and isinstance(node.ops[0], ast.Eq)
+                and ast.dump(node.left) == ast.dump(node.comparators[0])
+            ):
+                return
+            else:
+                clauses.append(ast.unparse(node).strip())
+
+        _collect(tree)
+        return clauses
+
+    def _compile_loop_z3(self, spec: FormalHoareLoopSpec) -> Tuple[Dict[str, Any], Any, Any, List[Tuple[Any, Any]], Any]:
+        import z3
+
+        sym_env = {v: z3.Int(v) for v in spec.variables}
+        subst_pairs = [(sym_env[v], self.ast_to_z3(u, sym_env)) for v, u in spec.updates.items() if v in sym_env]
+        return (
+            sym_env,
+            self.ast_to_z3(spec.init_expr, sym_env),
+            self.ast_to_z3(spec.guard_expr, sym_env),
+            subst_pairs,
+            self.ast_to_z3(spec.post_expr, sym_env),
+        )
+
+    def _check_3_obligations_z3(
+        self,
+        inv_z3: Any,
+        init_z3: Any,
+        guard_z3: Any,
+        subst_pairs: List[Tuple[Any, Any]],
+        post_z3: Any,
+    ) -> Tuple[bool, str]:
+        """Exact WONDA dual-query 3-obligation Z3 Hoare verifier (Initiation, Consecution, Post)."""
+        import z3
+
+        t_ms = min(self.z3_timeout_ms, 350)
+        inv_next = z3.substitute(inv_z3, subst_pairs)
+        obligations = (
+            ("initiation_failed", (init_z3, z3.Not(inv_z3))),
+            ("consecution_failed", (inv_z3, guard_z3, z3.Not(inv_next))),
+            ("postcondition_failed", (inv_z3, z3.Not(guard_z3), z3.Not(post_z3))),
+        )
+        for fail_tag, constraints in obligations:
+            s = z3.Solver()
+            s.set("timeout", t_ms)
+            s.add(*constraints)
+            if s.check() != z3.unsat:
+                return False, fail_tag
+        return True, "z3_hoare_verified"
+
+    def verify_hoare_invariant(self, inv_expr: str, spec: FormalHoareLoopSpec) -> Tuple[bool, str]:
+        """Verifies an invariant expression string against all 3 Hoare obligations in Z3."""
+        try:
+            sym_env, init_z3, guard_z3, subst_pairs, post_z3 = self._compile_loop_z3(spec)
+            return self._check_3_obligations_z3(self.ast_to_z3(inv_expr, sym_env), init_z3, guard_z3, subst_pairs, post_z3)
+        except Exception as exc:
+            return False, f"parse_or_z3_error:{exc}"
+
+    @classmethod
+    def _generate_candidate_predicates(
+        cls,
+        spec: FormalHoareLoopSpec,
+        seed_candidates: Sequence[str] = (),
+    ) -> List[str]:
+        """Generates canonical affine, modular, monotonicity, and guard/post boundary predicates."""
+        pool: List[str] = []
+        seen: Set[str] = set()
+
+        def _add(expr: str) -> None:
+            clean = expr.strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                pool.append(clean)
+
+        init_vals: Dict[str, int] = {}
+        deltas: Dict[str, int] = {}
+        for clause in cls._flatten_conjuncts(spec.init_expr):
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*==\s*(-?\d+)$", clause)
+            if m:
+                init_vals[m.group(1)] = int(m.group(2))
+        for var, upd in spec.updates.items():
+            m = re.match(rf"^{re.escape(var)}\s*([+-])\s*\(?\s*(-?\d+)\s*\)?$", upd.strip())
+            if m:
+                deltas[var] = (1 if m.group(1) == "+" else -1) * int(m.group(2))
+
+        vars_ordered = [v for v in spec.variables if v in init_vals and v in deltas]
+
+        # 1. Pairwise affine relational invariants (priority front of pool for minimal core)
+        for i, v1 in enumerate(vars_ordered):
+            v1_0, d1 = init_vals[v1], deltas[v1]
+            for v2 in vars_ordered[i + 1 :]:
+                v2_0, d2 = init_vals[v2], deltas[v2]
+                if d1 == 1:
+                    _add(f"{d2} * ({v1} - {v1_0}) == ({v2} - {v2_0})")
+                elif d1 == -1:
+                    _add(f"{-d2} * ({v1} - {v1_0}) == ({v2} - {v2_0})")
+                elif d1 != 0 or d2 != 0:
+                    _add(f"{d2} * ({v1} - {v1_0}) == {d1} * ({v2} - {v2_0})")
+                    g = math.gcd(abs(d1), abs(d2))
+                    if g > 1:
+                        _add(f"{d2 // g} * ({v1} - {v1_0}) == {d1 // g} * ({v2} - {v2_0})")
+                if d1 != 0 and d1 == -d2:
+                    _add(f"{v1} + {v2} == {v1_0 + v2_0}")
+                elif d1 != 0 and d1 == d2:
+                    _add(f"{v1} - {v2} == {v1_0 - v2_0}")
+
+        # 2. Modular congruence predicates
+        for v in vars_ordered:
+            if abs(deltas[v]) > 1:
+                _add(f"({v} - {init_vals[v]}) % {abs(deltas[v])} == 0")
+
+        # 3. Guard-derived loop bounds & exact ceiling terminal bounds (increasing & decreasing)
+        for clause in cls._flatten_conjuncts(spec.guard_expr):
+            m_g = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(<=|<|>=|>)\s*(-?\d+)$", clause)
+            if not m_g:
+                continue
+            gv, gop, gnum = m_g.group(1), m_g.group(2), int(m_g.group(3))
+            dv = deltas.get(gv, 0)
+            v0 = init_vals.get(gv)
+            if gop == "<":
+                _add(f"{gv} <= {gnum}")
+                if v0 is not None and dv > 0 and gnum > v0:
+                    term = v0 + ((gnum - v0 + dv - 1) // dv) * dv
+                    _add(f"{gv} <= {term}")
+                if dv > 1:
+                    _add(f"{gv} <= {gnum + dv - 1}")
+            elif gop == "<=" and dv > 0:
+                _add(f"{gv} <= {gnum + dv}")
+            elif gop == ">":
+                _add(f"{gv} >= {gnum}")
+                if v0 is not None and dv < 0 and v0 > gnum:
+                    st = -dv
+                    term = v0 - ((v0 - gnum + st - 1) // st) * st
+                    _add(f"{gv} >= {term}")
+                if dv < -1:
+                    _add(f"{gv} >= {gnum + dv + 1}")
+            elif gop == ">=" and dv < 0:
+                _add(f"{gv} >= {gnum + dv}")
+
+        # 4. Monotonicity & postcondition-implied bounds
+        for v in vars_ordered:
+            v0, dv = init_vals[v], deltas[v]
+            _add(f"{v} >= {v0}" if dv > 0 else (f"{v} <= {v0}" if dv < 0 else f"{v} == {v0}"))
+        for clause in cls._flatten_conjuncts(spec.post_expr):
+            m_p = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*==\s*(-?\d+)$", clause)
+            if m_p:
+                _add(f"{m_p.group(1)} <= {int(m_p.group(2))}")
+                _add(f"{m_p.group(1)} >= {int(m_p.group(2))}")
+
+        # 5. Decomposed seed candidate atoms
+        for cand in seed_candidates:
+            for atom in cls._flatten_conjuncts(cand):
+                _add(atom)
+        return pool
+
+    def _run_houdini_fixpoint(
+        self,
+        predicates: Sequence[str],
+        sym_env: Dict[str, Any],
+        init_z3: Any,
+        guard_z3: Any,
+        subst_pairs: List[Tuple[Any, Any]],
+    ) -> Tuple[List[Tuple[str, Any]], int]:
+        """Runs Houdini Greatest-Fixpoint Pruning in Z3 (Initiation filter + Consecution loop)."""
+        import z3
+
+        t_ms = min(self.z3_timeout_ms, 250)
+        active: List[Tuple[str, Any]] = []
+        for p_str in predicates:
+            try:
+                p_z3 = self.ast_to_z3(p_str, sym_env)
+            except Exception:
+                continue
+            s_i = z3.Solver()
+            s_i.set("timeout", t_ms)
+            s_i.add(init_z3, z3.Not(p_z3))
+            if s_i.check() == z3.unsat:
+                active.append((p_str, p_z3))
+
+        rounds = 0
+        while active:
+            rounds += 1
+            conj = z3.And(*[pz for _, pz in active]) if len(active) > 1 else active[0][1]
+            survivors: List[Tuple[str, Any]] = []
+            dropped = False
+            for p_str, p_z3 in active:
+                s_c = z3.Solver()
+                s_c.set("timeout", t_ms)
+                s_c.add(conj, guard_z3, z3.Not(z3.substitute(p_z3, subst_pairs)))
+                if s_c.check() == z3.unsat:
+                    survivors.append((p_str, p_z3))
+                else:
+                    dropped = True
+            active = survivors
+            if not dropped:
+                break
+        return active, rounds
+
+    def synthesize_hoare_invariant(
+        self,
+        spec: FormalHoareLoopSpec,
+        candidate_invariants: Sequence[str] = (),
+    ) -> Dict[str, Any]:
+        """WONDA candidate verification + Houdini greatest-fixpoint synthesis + minimal core."""
+        import z3
+
+        for cand in candidate_invariants:
+            ok, reason = self.verify_hoare_invariant(cand, spec)
+            if ok:
+                return {"invariant": cand, "verified": True, "reason": reason, "confidence": 0.98, "tool": "z3_houdini_hoare_verify", "houdini_rounds": 0}
+
+        sym_env, init_z3, guard_z3, subst_pairs, post_z3 = self._compile_loop_z3(spec)
+        pool = self._generate_candidate_predicates(spec, seed_candidates=candidate_invariants)
+        active, total_rounds = self._run_houdini_fixpoint(pool, sym_env, init_z3, guard_z3, subst_pairs)
+
+        if active:
+            conj = z3.And(*[pz for _, pz in active]) if len(active) > 1 else active[0][1]
+            ok_all, _ = self._check_3_obligations_z3(conj, init_z3, guard_z3, subst_pairs, post_z3)
+            if ok_all:
+                minimal = list(active)
+                for idx in range(len(minimal) - 1, -1, -1):
+                    if len(minimal) <= 1:
+                        break
+                    trial = minimal[:idx] + minimal[idx + 1 :]
+                    t_conj = z3.And(*[pz for _, pz in trial]) if len(trial) > 1 else trial[0][1]
+                    if self._check_3_obligations_z3(t_conj, init_z3, guard_z3, subst_pairs, post_z3)[0]:
+                        minimal = trial
+                inv_str = " and ".join(p for p, _ in minimal)
+                ok_f, reason_f = self.verify_hoare_invariant(inv_str, spec)
+                if ok_f:
+                    return {"invariant": inv_str, "verified": True, "reason": reason_f, "confidence": 0.97, "tool": "z3_houdini_hoare_synth", "houdini_rounds": total_rounds, "core_size": len(minimal)}
+
+        return {"invariant": candidate_invariants[0] if candidate_invariants else "True", "verified": False, "reason": "houdini_unverified_fallback", "confidence": 0.55, "tool": "z3_houdini_fallback", "houdini_rounds": total_rounds}
+
+    def solve_formal_task(self, task: Any) -> Any:
+        """Unified gauntlet hook for validity proofs, SAT witnesses, and Hoare invariants."""
+        prompt, payload, task_id = _extract_task_fields(task)
+        subtype = str(payload.get("subtype", "")).strip()
+
+        if subtype in ("unsat_validity", "sat_counterexample") and self.enable_z3_all:
+            res = self.solve_validity_or_counterexample(payload, prompt=prompt)
+            return _build_response(
+                self.response_factory,
+                answer={"status": res["status"], "witness": res["witness"]},
+                confidence=res["confidence"],
+                used_tools=[res["tool"]],
+                ghost_delegated=True,
+                metadata={"task_id": task_id, "subtype": subtype, "verified": res["verified"]},
+            )
+
+        if (subtype == "invariant_synthesis" or "loop_spec" in payload) and self.verify_hoare:
+            spec = self.parse_loop_spec(payload, prompt=prompt)
+            cands = list(payload.get("candidate_invariants", []) or [])
+            if spec is not None:
+                res = self.synthesize_hoare_invariant(spec, candidate_invariants=cands)
+                return _build_response(
+                    self.response_factory,
+                    answer={"invariant": res["invariant"]},
+                    confidence=res["confidence"],
+                    used_tools=[res["tool"]],
+                    ghost_delegated=True,
+                    metadata={"task_id": task_id, "subtype": subtype or "invariant_synthesis", "verified": res["verified"], "reason": res["reason"], "houdini_rounds": res.get("houdini_rounds", 0)},
+                )
+
+        if subtype == "unsat_validity":
+            return _build_response(self.response_factory, answer={"status": "UNSAT", "witness": None}, confidence=0.65, used_tools=["formal_disabled_fallback"])
+        if subtype == "sat_counterexample":
+            return _build_response(self.response_factory, answer={"status": "SAT", "witness": None}, confidence=0.50, used_tools=["formal_disabled_fallback"])
+        cands = list(payload.get("candidate_invariants", [""]) or [""])
+        return _build_response(self.response_factory, answer={"invariant": cands[0]}, confidence=0.60, used_tools=["formal_disabled_fallback"])
+
+
 # ---------------------------------------------------------------------------
 # Convenience Factory for Coordinator Kill-or-Keep Integration
 # ---------------------------------------------------------------------------
@@ -2391,7 +3043,7 @@ def build_wildcard_solver_bundle(
     z3_timeout_ms: int = 800,
 ) -> Dict[str, Any]:
     """
-    Instantiates all three Track D wildcard engines wired with a shared
+    Instantiates all Track D wildcard & Gen-3 formal engines wired with a shared
     ``response_factory`` (e.g. ``SolverResponse``) for plug-and-play ablation.
     """
     w1 = ConformalEpistemicCalibrator(alpha=alpha, response_factory=response_factory)
@@ -2402,9 +3054,14 @@ def build_wildcard_solver_bundle(
         response_factory=response_factory,
     )
     w3 = AdaptiveBucketAndDraftFilter(response_factory=response_factory)
+    formal = Z3HoudiniFormalSolver(
+        z3_timeout_ms=z3_timeout_ms,
+        response_factory=response_factory,
+    )
     return {
         "w1_conformal_epistemic": w1,
         "w2_varentropy_gate": gate,
         "w2_symbolic_abductive_repair": w2,
         "w3_bucket_draft_filter": w3,
+        "formal_houdini_z3": formal,
     }
