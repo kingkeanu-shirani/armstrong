@@ -266,8 +266,9 @@ def _inspect_structural_invariants(substrate: CorticalSubstrate) -> Dict[str, An
     shared_experts = sum(
         1 for _, mlp, _ in moe_blocks if getattr(mlp, "shared_expert", None) is not None
     )
+    preserved_mtp = getattr(substrate, "preserved_mtp_state_dict", None) or {}
     mtp_keys = [
-        k for k in substrate.model.state_dict().keys()
+        k for k in list(substrate.model.state_dict().keys()) + list(preserved_mtp.keys())
         if k.startswith("mtp.") or ".mtp." in k or k.startswith("mtp_")
     ]
     vit_keys = [
@@ -415,7 +416,11 @@ def _stage_substrate_to_dir(
     from safetensors.torch import save_file
 
     stage_dir.mkdir(parents=True, exist_ok=True)
-    model_sd = substrate.model.state_dict()
+    model_sd = dict(substrate.model.state_dict())
+    preserved_mtp = getattr(substrate, "preserved_mtp_state_dict", None) or {}
+    for k, v in preserved_mtp.items():
+        if k not in model_sd:
+            model_sd[k] = v
     weight_map: Dict[str, str] = {}
     total_bytes = 0
 

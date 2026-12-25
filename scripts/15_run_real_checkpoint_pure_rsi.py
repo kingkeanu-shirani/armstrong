@@ -462,7 +462,11 @@ def export_final_packed_checkpoint(
     from safetensors.torch import save_file
 
     out_ckpt_dir.mkdir(parents=True, exist_ok=True)
-    model_sd = substrate.model.state_dict()
+    model_sd = dict(substrate.model.state_dict())
+    preserved_mtp = getattr(substrate, "preserved_mtp_state_dict", None) or {}
+    for k, v in preserved_mtp.items():
+        if k not in model_sd:
+            model_sd[k] = v
     weight_map: Dict[str, str] = {}
     total_bytes = 0
 

@@ -708,10 +708,20 @@ class CorticalSubstrate:
         missing_keys, unexpected_keys = model.load_state_dict(
             state_dict, strict=False, assign=has_meta_params
         )
+        preserved_mtp_state_dict: Dict[str, torch.Tensor] = {}
         if unexpected_keys:
-            raise RuntimeError(
-                f"Unexpected key(s) in pruned checkpoint state_dict: {unexpected_keys[:10]}"
-            )
+            # HF Qwen3_5MoeForConditionalGeneration does not instantiate NextN `mtp.*`
+            # submodules in Python, while packed checkpoints preserve `mtp.*` tensors for
+            # vLLM/SGLang speculative decoding. Retain them intact on CPU for lossless export.
+            unexpected_mtp = [k for k in unexpected_keys if k.startswith("mtp.") or ".mtp." in k]
+            unexpected_other = [k for k in unexpected_keys if k not in set(unexpected_mtp)]
+            if unexpected_other:
+                raise RuntimeError(
+                    f"Unexpected key(s) in pruned checkpoint state_dict: {unexpected_other[:10]}"
+                )
+            preserved_mtp_state_dict = {
+                k: state_dict[k].detach().cpu().contiguous() for k in unexpected_mtp
+            }
         if missing_keys:
             # Allow missing tied weights (e.g. lm_head.weight when tie_word_embeddings=True) and re-tie
             tied_keys_attr = getattr(model, "_tied_weights_keys", ()) or ()
@@ -744,12 +754,14 @@ class CorticalSubstrate:
                     [ghost_router_weights[k] for k in ordered_keys], dim=0
                 )
 
-        return cls(
+        inst = cls(
             model=model,
             cfg=sub_cfg,
             ghost_router_weights=ghost_router_weights,
             laminar_mask=laminar_mask,
         )
+        inst.preserved_mtp_state_dict = preserved_mtp_state_dict
+        return inst
 
     def _max_main_language_layers(self) -> Optional[int]:
         model_cfg = getattr(self.model, "config", None)
