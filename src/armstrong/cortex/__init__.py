@@ -46,6 +46,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "MatryoshkaSliceTier": (".matryoshka_slicing", "MatryoshkaSliceTier"),
     "MatryoshkaSliceSpec": (".matryoshka_slicing", "MatryoshkaSliceSpec"),
     "MatryoshkaTelemetry": (".matryoshka_slicing", "MatryoshkaTelemetry"),
+    "compute_razor_consensus_salience": (".matryoshka_slicing", "compute_razor_consensus_salience"),
     "build_nested_order": (".matryoshka_slicing", "build_nested_order"),
     "MatryoshkaSliceRuntime": (".matryoshka_slicing", "MatryoshkaSliceRuntime"),
 }
