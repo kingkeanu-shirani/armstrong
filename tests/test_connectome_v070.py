@@ -1911,5 +1911,221 @@ class TestBoundedBayesianFrontierGraphV070(unittest.TestCase):
         self.assertLess(max_step_sec, 0.05)
 
 
+class TestInductiveVennAbersAndHolisticCalibrationV070(unittest.TestCase):
+    def test_ivap_exact_gcm_against_bruteforce_pava_and_speed(self) -> None:
+        import random
+        from armstrong.runtime.venn_abers_calibration import (
+            InductiveVennAbersCalibrator,
+            VennAbersPrediction,
+        )
+
+        def _pava_exact(pairs: List[Tuple[float, int]]) -> Dict[float, float]:
+            by_s: Dict[float, Tuple[float, float]] = {}
+            for s, y in pairs:
+                w, ys = by_s.get(s, (0.0, 0.0))
+                by_s[s] = (w + 1.0, ys + float(y))
+            blocks: List[List[object]] = []
+            for s, (w, ys) in sorted(by_s.items()):
+                blocks.append([ys, w, [s]])
+                while len(blocks) >= 2 and (
+                    float(blocks[-2][0]) / float(blocks[-2][1])
+                ) > (float(blocks[-1][0]) / float(blocks[-1][1])):
+                    b2 = blocks.pop()
+                    blocks[-1][0] = float(blocks[-1][0]) + float(b2[0])
+                    blocks[-1][1] = float(blocks[-1][1]) + float(b2[1])
+                    blocks[-1][2].extend(b2[2])  # type: ignore[union-attr]
+            out: Dict[float, float] = {}
+            for ys, w, ss in blocks:
+                val = float(ys) / float(w)
+                for s in ss:  # type: ignore[union-attr]
+                    out[float(s)] = val
+            return out
+
+        rng = random.Random(202702)
+        for trial in range(60):
+            n = rng.randint(1, 22)
+            scores = [round(rng.uniform(-2.0, 2.0), 1) for _ in range(n)]
+            if trial == 0:
+                labels = [0] * n
+            elif trial == 1:
+                labels = [1] * n
+            else:
+                labels = [rng.randint(0, 1) for _ in range(n)]
+
+            ivap = InductiveVennAbersCalibrator(merge_mode="log_minimax", eps=1e-6).fit(
+                scores, labels
+            )
+            queries = sorted(set(scores) | {-4.0, -0.05, 0.05, 4.0})
+            prev_p = -1.0
+            for q in queries:
+                pred = ivap.predict(q)
+                self.assertIsInstance(pred, VennAbersPrediction)
+                p_cal, p0, p1, width = pred
+                ref0 = _pava_exact(list(zip(scores, labels)) + [(q, 0)])[q]
+                ref1 = _pava_exact(list(zip(scores, labels)) + [(q, 1)])[q]
+                self.assertAlmostEqual(p0, ref0, places=5)
+                self.assertAlmostEqual(p1, ref1, places=5)
+                expected_merge = max(1e-6, min(1.0 - 1e-6, p1 / (1.0 - p0 + p1)))
+                self.assertAlmostEqual(p_cal, expected_merge, places=5)
+                self.assertAlmostEqual(width, max(0.0, p1 - p0), places=5)
+                self.assertGreaterEqual(p_cal + 1e-6, prev_p)
+                prev_p = p_cal
+
+                pred_b = ivap.predict(q, merge_mode="brier")
+                self.assertGreaterEqual(pred_b.p_cal, 1e-6)
+                self.assertLessEqual(pred_b.p_cal, 1.0 - 1e-6)
+
+        # Verify fit_summary matches expanded binary fit identically
+        summary = [(-2.0, 1.0, 9.0), (0.5, 6.0, 4.0), (3.0, 19.0, 1.0)]
+        exp_scores: List[float] = []
+        exp_labels: List[int] = []
+        for s, pos, neg in summary:
+            exp_scores.extend([s] * int(pos + neg))
+            exp_labels.extend([1] * int(pos) + [0] * int(neg))
+        ivap_sum = InductiveVennAbersCalibrator().fit_summary(summary)
+        ivap_exp = InductiveVennAbersCalibrator().fit(exp_scores, exp_labels)
+        for q in (-3.0, -2.0, -0.5, 0.5, 1.5, 3.0, 5.0):
+            self.assertEqual(ivap_sum.predict(q), ivap_exp.predict(q))
+
+        # O(k log k) speed check on k=5000 unique scores + O(log k) bisect queries
+        big_scores = [rng.uniform(-5.0, 5.0) for _ in range(5000)]
+        big_labels = [1 if (s + rng.gauss(0.0, 1.0)) > 0.0 else 0 for s in big_scores]
+        t0 = time.perf_counter()
+        big_ivap = InductiveVennAbersCalibrator().fit(big_scores, big_labels)
+        fit_sec = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        probs = big_ivap.predict_proba(sorted(big_scores[:1000]))
+        pred_sec = time.perf_counter() - t1
+        self.assertLess(fit_sec, 0.5)
+        self.assertLess(pred_sec, 0.1)
+        self.assertTrue(all(probs[i] <= probs[i + 1] + 1e-6 for i in range(len(probs) - 1)))
+
+    def test_holistic_trajectory_calibrator_signals_fit_and_posthoc_invariance(self) -> None:
+        from types import SimpleNamespace
+        from armstrong.rsi.agi_gauntlet import SolverResponse
+        from armstrong.runtime.venn_abers_calibration import (
+            HolisticTrajectoryCalibrator,
+            extract_trajectory_features,
+        )
+
+        cal = HolisticTrajectoryCalibrator()
+
+        # 1. Verified deterministic response -> high calibrated confidence [0.985, 0.995]
+        resp_verified = SolverResponse(
+            answer={"status": "UNSAT"},
+            confidence=0.96,
+            abstained=False,
+            used_tools=["z3_houdini"],
+            ghost_delegated=True,
+            action_history=[1, 2, 3],
+            metadata={"verified": True},
+        )
+        cal_ver = cal.calibrate_response(resp_verified)
+        self.assertEqual(cal_ver.answer, resp_verified.answer)
+        self.assertEqual(cal_ver.abstained, resp_verified.abstained)
+        self.assertEqual(cal_ver.action_history, resp_verified.action_history)
+        self.assertGreaterEqual(cal_ver.confidence, 0.985)
+        self.assertLessEqual(cal_ver.confidence, 0.995)
+        self.assertTrue(cal_ver.metadata["venn_abers_calibrated"])
+        self.assertIn("venn_abers_width", cal_ver.metadata)
+
+        # 2. Partial-consensus fit -> strictly lower than verified & wider IVAP interval
+        resp_partial = SolverResponse(
+            answer=[[[1, 0], [0, 1]]],
+            confidence=0.9591,
+            abstained=False,
+            used_tools=["grid_rule_symmetry_ttt"],
+            ghost_delegated=True,
+            metadata={"loo_exact_rate": 1.0, "agreement_ratio": 0.9091},
+        )
+        cal_part = cal.calibrate_response(resp_partial)
+        self.assertEqual(cal_part.answer, resp_partial.answer)
+        self.assertLess(cal_part.confidence, cal_ver.confidence)
+        self.assertGreater(cal_part.metadata["venn_abers_width"], cal_ver.metadata["venn_abers_width"])
+
+        # 3. Budget-exhausted / failed execution (duck-typed response) -> conservative < 0.05
+        duck_fail = SimpleNamespace(
+            answer=[0, 1, 2],
+            confidence=0.34,
+            abstained=False,
+            used_tools=["frontier_graph_moore_bfs"],
+            ghost_delegated=True,
+            metadata={"states_discovered": 4, "goal_reached": False},
+        )
+        cal_fail = cal.calibrate_response(duck_fail)
+        self.assertEqual(cal_fail.answer, [0, 1, 2])
+        self.assertFalse(cal_fail.abstained)
+        self.assertLess(cal_fail.confidence, 0.05)
+
+        # 4. Non-response raw return types pass through wrap_solver_hook untouched
+        wrapped_raw = cal.wrap_solver_hook(lambda x: {"raw": x})
+        self.assertEqual(wrapped_raw(42), {"raw": 42})
+
+        # 5. Supervised .fit() refits logistic weights + internal IVAP cleanly
+        feats = [
+            extract_trajectory_features(resp_verified),
+            extract_trajectory_features(resp_verified),
+            extract_trajectory_features(resp_verified),
+            extract_trajectory_features(duck_fail),
+            extract_trajectory_features(duck_fail),
+            extract_trajectory_features(duck_fail),
+        ]
+        fitted = HolisticTrajectoryCalibrator().fit(feats, [1, 1, 1, 0, 0, 0])
+        self.assertGreater(
+            fitted.calibrate_features(feats[0]).p_cal,
+            fitted.calibrate_features(feats[-1]).p_cal,
+        )
+
+    def test_orchestrator_venn_abers_calibration_improves_ece_and_brier_on_2027_and_2028(self) -> None:
+        from armstrong.rsi.agi_gauntlet import (
+            CALIBRATION_VAL_SEED,
+            OPEN_DEV_SEED,
+            ArmstrongGauntletSolver,
+            SolverResponse,
+            evaluate_gauntlet,
+        )
+        from armstrong.runtime.orchestrator import build_omega_solver_hooks
+
+        solver_raw = ArmstrongGauntletSolver(
+            **build_omega_solver_hooks(
+                response_cls=SolverResponse,
+                enable_venn_abers_calibration=False,
+            )
+        )
+        solver_cal = ArmstrongGauntletSolver(
+            **build_omega_solver_hooks(
+                response_cls=SolverResponse,
+                enable_venn_abers_calibration=True,
+            )
+        )
+
+        for seed in (OPEN_DEV_SEED, CALIBRATION_VAL_SEED):
+            rep_raw = evaluate_gauntlet(solver_raw, seed=seed, per_track=12)
+            rep_cal = evaluate_gauntlet(solver_cal, seed=seed, per_track=12)
+
+            # Zero accuracy or track regressions
+            self.assertAlmostEqual(rep_cal.composite_score, rep_raw.composite_score, places=6)
+            for track_name, raw_acc in rep_raw.track_scores.items():
+                self.assertGreaterEqual(
+                    rep_cal.track_scores[track_name],
+                    raw_acc - 1e-9,
+                    msg=f"Regression on seed={seed} track={track_name}",
+                )
+
+            # Sharp ECE reduction (< 0.012) and strict Brier improvement
+            self.assertLess(rep_cal.ece, 0.012, msg=f"seed={seed} ece={rep_cal.ece}")
+            self.assertLess(rep_cal.ece, rep_raw.ece, msg=f"seed={seed} did not improve ECE")
+            self.assertLess(rep_cal.brier, rep_raw.brier, msg=f"seed={seed} did not improve Brier")
+
+    def test_venn_abers_module_ast_budget_and_ring0_firewall(self) -> None:
+        va_file = WORKTREE_ROOT / "src" / "armstrong" / "runtime" / "venn_abers_calibration.py"
+        self.assertTrue(va_file.is_file())
+        ast_nodes = sum(1 for _ in ast.walk(ast.parse(va_file.read_text(encoding="utf-8"), filename=str(va_file))))
+        self.assertLess(ast_nodes, 6_000)
+
+        fw = audit_ring1_tree(WORKTREE_ROOT / "src" / "armstrong")
+        self.assertTrue(fw.passed, msg=fw.summary())
+
+
 if __name__ == "__main__":
     unittest.main()

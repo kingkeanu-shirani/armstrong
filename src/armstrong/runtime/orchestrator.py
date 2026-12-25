@@ -27,6 +27,8 @@ def build_omega_solver_hooks(
     *,
     alpha: float = 0.10,
     z3_timeout_ms: int = 800,
+    enable_venn_abers_calibration: bool = True,
+    trajectory_calibrator: Optional[Any] = None,
 ) -> Dict[str, Callable[..., Any]]:
     """
     Returns the surviving Phase-2/Gen-3 Omega solver hook dict for ``ArmstrongGauntletSolver``:
@@ -36,6 +38,10 @@ def build_omega_solver_hooks(
       - ``repair_solver``: AST mutation + REX/symbolic multi-func repairer (Track D W2)
       - ``formal_solver``: Z3 Houdini + WONDA 3-obligation formal proof/invariant solver (RSI Gen-3)
       - ``epistemic_solver``: Split-conformal + HippoRAG falsifiability calibrator (Track D W1)
+
+    When ``enable_venn_abers_calibration=True`` (default), wraps all 6 hooks with a strictly
+    post-hoc ``HolisticTrajectoryCalibrator`` backed by ``InductiveVennAbersCalibrator``
+    (never altering ``.answer``, ``.abstained``, or ``.action_history``).
 
     Explicitly omits the killed ``W3b_agg_skip`` verification-skipping heuristic.
     Pass ``response_cls=SolverResponse`` when invoking the AGI gauntlet.
@@ -56,7 +62,7 @@ def build_omega_solver_hooks(
     w1 = bundle["w1_conformal_epistemic"]
     w2 = bundle["w2_symbolic_abductive_repair"]
     formal = bundle["formal_houdini_z3"]
-    return {
+    hooks: Dict[str, Callable[..., Any]] = {
         "arc_solver": arc_hook,
         "env_solver": env_hook,
         "abductive_solver": w2.solve_abductive_task,
@@ -64,6 +70,27 @@ def build_omega_solver_hooks(
         "formal_solver": formal.solve_formal_task,
         "epistemic_solver": w1.solve_epistemic_task,
     }
+    if enable_venn_abers_calibration:
+        from armstrong.runtime.venn_abers_calibration import HolisticTrajectoryCalibrator
+
+        cal = (
+            trajectory_calibrator
+            if trajectory_calibrator is not None
+            else HolisticTrajectoryCalibrator()
+        )
+        track_map = {
+            "arc_solver": "arc_fluid_grid",
+            "env_solver": "interactive_frontier_env",
+            "abductive_solver": "abductive_program_inversion",
+            "repair_solver": "multi_func_code_repair",
+            "formal_solver": "formal_proof_unsat",
+            "epistemic_solver": "epistemic_nociception_traps",
+        }
+        hooks = {
+            k: cal.wrap_solver_hook(fn, track_name=track_map[k])
+            for k, fn in hooks.items()
+        }
+    return hooks
 
 
 @dataclass
@@ -359,12 +386,16 @@ class ArmstrongBrainOrchestrator:
         *,
         alpha: float = 0.10,
         z3_timeout_ms: int = 800,
+        enable_venn_abers_calibration: bool = True,
+        trajectory_calibrator: Optional[Any] = None,
     ) -> Dict[str, Callable[..., Any]]:
         """Builds the surviving Phase-2 Omega solver hooks bound for gauntlet evaluation."""
         return build_omega_solver_hooks(
             response_cls=response_cls,
             alpha=alpha,
             z3_timeout_ms=z3_timeout_ms,
+            enable_venn_abers_calibration=enable_venn_abers_calibration,
+            trajectory_calibrator=trajectory_calibrator,
         )
 
     def compile_trace_skill(
