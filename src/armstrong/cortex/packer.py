@@ -55,6 +55,8 @@ class CheckpointSurgicalPacker:
         svd_compressed_experts: Optional[
             Union[Dict[int, Sequence[Any]], Sequence[Any]]
         ] = None,
+        connectome_3d: Optional[Any] = None,
+        matryoshka_runtime: Optional[Any] = None,
     ) -> None:
         self.mask = mask
         self.surgery_generation: int = (
@@ -63,6 +65,8 @@ class CheckpointSurgicalPacker:
             else int(getattr(mask, "surgery_generation", 1))
         )
         self._svd_specs_override = svd_compressed_experts
+        self.connectome_3d = connectome_3d
+        self.matryoshka_runtime = matryoshka_runtime
 
     def _serialize_svd_metadata(self) -> Dict[str, List[Dict[str, Any]]]:
         raw_source = (
@@ -207,7 +211,7 @@ class CheckpointSurgicalPacker:
                 int(target_sub.get("num_experts_per_tok", 8)), int(uniform_k)
             )
 
-        cfg["armstrong_surgery"] = {
+        surgery_meta: Dict[str, Any] = {
             "is_uniform_expert_count": len(unique_counts) == 1,
             "layer_num_experts": per_layer_counts,
             "ghost_receptors_file": "ghost_receptors.safetensors",
@@ -215,6 +219,19 @@ class CheckpointSurgicalPacker:
             "surgery_generation": int(self.surgery_generation),
             "svd_compressed_experts": self._serialize_svd_metadata(),
         }
+        if self.connectome_3d is not None:
+            surgery_meta["connectome_3d"] = (
+                self.connectome_3d.to_dict()
+                if hasattr(self.connectome_3d, "to_dict")
+                else dict(self.connectome_3d)
+            )
+        if self.matryoshka_runtime is not None:
+            surgery_meta["matryoshka_order"] = (
+                self.matryoshka_runtime.export_metadata()
+                if hasattr(self.matryoshka_runtime, "export_metadata")
+                else dict(self.matryoshka_runtime)
+            )
+        cfg["armstrong_surgery"] = surgery_meta
         return cfg
 
     def pack_directory(

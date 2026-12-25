@@ -210,8 +210,148 @@ class ArmstrongBrainOrchestrator:
 
                 self.varentropy_gate = VarentropyDeepConfGate()
 
-        # Wire non-destructive Cale mask + ACC Ghost Receptor hooks onto the substrate
-        self.substrate.attach_router_hooks(interceptor=self.mask_runtime.make_router_interceptor())
+        # Optional v0.7.0 Brain Layout 2.0 subsystems (strictly opt-in via cfg.connectome)
+        self.connectome: Optional[Any] = None
+        self.trn_controller: Optional[Any] = None
+        self.matryoshka_runtime: Optional[Any] = None
+        self.ridge_compensator: Optional[Any] = None
+
+        conn_cfg = getattr(cfg, "connectome", None)
+        enable_c3d = bool(conn_cfg is not None and getattr(conn_cfg, "enable_connectome_3d", False))
+        enable_mat = bool(conn_cfg is not None and getattr(conn_cfg, "enable_matryoshka_slicing", False))
+        enable_ridge = bool(conn_cfg is not None and getattr(conn_cfg, "enable_ridge_compensation", False))
+
+        if enable_c3d:
+            from armstrong.cortex.connectome_3d import (
+                Connectome3DTopology,
+                ThalamicGainConfig,
+                ThalamicGainMode,
+                ThalamicReticularController,
+            )
+
+            num_e = int(laminar_mask.num_experts_per_layer)
+            router_weights: Dict[int, torch.Tensor] = {}
+            ghost_rw = getattr(self.substrate, "ghost_router_weights", None)
+            if isinstance(ghost_rw, dict):
+                for l_idx, w in ghost_rw.items():
+                    if isinstance(w, torch.Tensor) and w.ndim == 2 and int(w.shape[0]) == num_e:
+                        router_weights[int(l_idx)] = w.detach().clone()
+            for l_idx, _mlp, gate in self.substrate.discover_moe_blocks():
+                if l_idx in router_weights:
+                    continue
+                w = getattr(gate, "weight", None)
+                if isinstance(w, torch.Tensor) and w.ndim == 2 and int(w.shape[0]) == num_e:
+                    router_weights[int(l_idx)] = w.detach().clone()
+
+            self.connectome = Connectome3DTopology.from_laminar_mask(
+                laminar_mask,
+                router_weights=router_weights if router_weights else None,
+                seed=int(cfg.seed),
+            )
+            gain_cfg = ThalamicGainConfig(
+                tau_core=float(conn_cfg.tau_core),
+                tau_matrix=float(conn_cfg.tau_matrix),
+                beta_trn_core=float(conn_cfg.trn_beta_core),
+                beta_trn_matrix=float(conn_cfg.trn_beta_matrix),
+            )
+            self.trn_controller = ThalamicReticularController(
+                topology=self.connectome,
+                config=gain_cfg,
+                mode=ThalamicGainMode(str(conn_cfg.default_thalamic_mode)),
+                cale_mask_runtime=self.mask_runtime,
+                acc_monitor=self.acc,
+            )
+
+        if enable_mat:
+            from armstrong.cortex.matryoshka_slicing import (
+                MatryoshkaSliceRuntime,
+                MatryoshkaSliceTier,
+            )
+
+            lobe_map: Optional[Dict[int, Dict[str, List[int]]]] = None
+            if self.connectome is not None:
+                from armstrong.cortex.connectome_3d import PLASTIC_LOBES
+
+                lobe_map = {
+                    int(l_idx): {
+                        lb.value: self.connectome.unlocked_experts_in_lobe(l_idx, lb)
+                        for lb in PLASTIC_LOBES
+                    }
+                    for l_idx in sorted(self.connectome.coords)
+                }
+            tier_str = str(getattr(conn_cfg, "default_slice_tier", "SLICE_FULL_22P9B"))
+            valid_tiers = {t.value for t in MatryoshkaSliceTier}
+            initial_tier = (
+                MatryoshkaSliceTier(tier_str)
+                if tier_str in valid_tiers
+                else MatryoshkaSliceTier.SLICE_FULL_22P9B
+            )
+            self.matryoshka_runtime = MatryoshkaSliceRuntime(
+                laminar_mask=laminar_mask,
+                lobe_map=lobe_map,
+                top_k=int(cfg.substrate.num_experts_per_tok),
+                min_experts_per_layer=int(cfg.chap.min_active_experts_per_layer),
+                initial_tier=initial_tier,
+            )
+
+        if enable_ridge:
+            from armstrong.cortex.ridge_compensation import (
+                ClosedFormRidgeCompensator,
+                RidgeCompensationConfig,
+            )
+
+            cal_seed = int(cfg.seed) if 0 <= int(cfg.seed) < 2027 else 1969
+            self.ridge_compensator = ClosedFormRidgeCompensator(
+                RidgeCompensationConfig(
+                    ridge_lambda=float(conn_cfg.ridge_lambda),
+                    calibration_seed=cal_seed,
+                )
+            )
+
+        # Wire non-destructive Cale mask + ACC Ghost Receptor (and optional TRN/Matryoshka) hooks
+        if self.trn_controller is not None and self.matryoshka_runtime is not None:
+            trn_fn = self.trn_controller.make_router_interceptor()
+            mat_fn = self.matryoshka_runtime.make_router_interceptor(acc_monitor=None)
+
+            def _composed_connectome_interceptor(
+                layer_idx: int, router_logits: torch.Tensor
+            ) -> torch.Tensor:
+                mod_logits = trn_fn(layer_idx, router_logits)
+                return mat_fn(layer_idx, mod_logits)
+
+            self.substrate.attach_router_hooks(interceptor=_composed_connectome_interceptor)
+        elif self.trn_controller is not None:
+            self.substrate.attach_router_hooks(
+                interceptor=self.trn_controller.make_router_interceptor()
+            )
+        elif self.matryoshka_runtime is not None:
+            self.matryoshka_runtime.attach(self.substrate, acc_monitor=self.acc)
+        else:
+            self.substrate.attach_router_hooks(
+                interceptor=self.mask_runtime.make_router_interceptor()
+            )
+
+    def set_thalamic_mode(self, mode: Union[str, Any]) -> Any:
+        """Switches the active TRN Core/Matrix gain mode when Connectome 3D is enabled."""
+        if self.trn_controller is None:
+            raise RuntimeError(
+                "ThalamicReticularController is not enabled. "
+                "Set cfg.connectome.enable_connectome_3d = True."
+            )
+        from armstrong.cortex.connectome_3d import ThalamicGainMode
+
+        resolved = mode if isinstance(mode, ThalamicGainMode) else ThalamicGainMode(str(mode))
+        self.trn_controller.set_mode(resolved)
+        return self.trn_controller.mode
+
+    def set_matryoshka_slice(self, tier: Union[str, float, Any]) -> Any:
+        """Switches the active Matryoshka capacity slice tier (<1ms) when slicing is enabled."""
+        if self.matryoshka_runtime is None:
+            raise RuntimeError(
+                "MatryoshkaSliceRuntime is not enabled. "
+                "Set cfg.connectome.enable_matryoshka_slicing = True."
+            )
+        return self.matryoshka_runtime.set_slice(tier)
 
     def build_omega_solver_hooks(
         self,

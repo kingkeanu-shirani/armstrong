@@ -173,12 +173,18 @@ def _read_json_dict_safe(path: Path) -> Dict[str, Any]:
 
 
 def _load_rsi_telemetry(base_dir: Path, progress_data: Dict[str, Any]) -> Dict[str, Any]:
-    """Extracts RSI lineage, MAP-Elites, Ring-0 curve, skills, and campaign clock telemetry."""
+    """Extracts RSI lineage, MAP-Elites, Ring-0 curve, skills, campaign clock, and v0.7.0 telemetry."""
     ledger_path = base_dir / "rsi_ledger.jsonl"
     clock_path = base_dir / "campaign_clock.json"
+    v070_results_path = base_dir / "v070_meta_rsi_results.json"
+    v070_contract_path = base_dir / "v070_rsi_contract.json"
+    v070_clock_path = base_dir / "v070_campaign_clock.json"
 
     ledger_entries = _read_jsonl_safe(ledger_path)
     clock_file = _read_json_dict_safe(clock_path)
+    v070_meta_rsi_results = _read_json_dict_safe(v070_results_path)
+    v070_rsi_contract = _read_json_dict_safe(v070_contract_path)
+    v070_campaign_clock = _read_json_dict_safe(v070_clock_path)
     rsi_nested = progress_data.get("rsi") if isinstance(progress_data.get("rsi"), dict) else {}
     cer_nested = progress_data.get("cerebellum") if isinstance(progress_data.get("cerebellum"), dict) else {}
 
@@ -253,9 +259,46 @@ def _load_rsi_telemetry(base_dir: Path, progress_data: Dict[str, Any]) -> Dict[s
         progress_data.get("campaign_clock")
         or rsi_nested.get("campaign_clock")
         or clock_file
+        or v070_campaign_clock
         or {}
     )
     campaign_clock: Dict[str, Any] = dict(raw_clock) if isinstance(raw_clock, dict) else {}
+
+    v070_summary: Dict[str, Any] = {}
+    if v070_rsi_contract:
+        items_raw = v070_rsi_contract.get("items")
+        if isinstance(items_raw, dict):
+            total_items = len(items_raw)
+            passed_items = sum(
+                1 for v in items_raw.values() if isinstance(v, dict) and bool(v.get("passes", False))
+            )
+            v070_summary["contract_passed"] = int(passed_items)
+            v070_summary["contract_total"] = int(total_items)
+            v070_summary["contract_progress_pct"] = (
+                round(100.0 * passed_items / total_items, 1) if total_items > 0 else 0.0
+            )
+            connectome_items = {
+                k: v.get("metrics", {})
+                for k, v in items_raw.items()
+                if isinstance(v, dict) and k.startswith("W1_") and isinstance(v.get("metrics"), dict)
+            }
+            if connectome_items:
+                v070_summary["connectome_metrics"] = connectome_items
+    if v070_meta_rsi_results:
+        for slope_key in ("endogenous_slope", "four_rung_slope", "meta_slope", "slope"):
+            if slope_key in v070_meta_rsi_results:
+                v070_summary["endogenous_slope"] = v070_meta_rsi_results[slope_key]
+                break
+        for mp_key in ("mcnemar_mid_p", "accept_mid_p", "paired_mcnemar_mid_p", "vault_mid_p"):
+            if mp_key in v070_meta_rsi_results:
+                v070_summary["mcnemar_mid_p"] = v070_meta_rsi_results[mp_key]
+                break
+        if isinstance(v070_meta_rsi_results.get("connectome_metrics"), dict):
+            v070_summary["connectome_metrics"] = v070_meta_rsi_results["connectome_metrics"]
+        if "elapsed_minutes" in v070_meta_rsi_results:
+            v070_summary["elapsed_minutes"] = v070_meta_rsi_results["elapsed_minutes"]
+    if v070_campaign_clock:
+        v070_summary["campaign_clock"] = v070_campaign_clock
 
     has_data = bool(
         generation_lineage
@@ -263,6 +306,9 @@ def _load_rsi_telemetry(base_dir: Path, progress_data: Dict[str, Any]) -> Dict[s
         or blind_ring0_curve
         or compiled_skills
         or campaign_clock
+        or v070_meta_rsi_results
+        or v070_rsi_contract
+        or v070_campaign_clock
     )
     return {
         "has_data": has_data,
@@ -271,9 +317,16 @@ def _load_rsi_telemetry(base_dir: Path, progress_data: Dict[str, Any]) -> Dict[s
         "blind_ring0_score_curve": blind_ring0_curve,
         "compiled_cerebellar_skills": compiled_skills,
         "campaign_clock": campaign_clock,
+        "v070_meta_rsi_results": v070_meta_rsi_results,
+        "v070_rsi_contract": v070_rsi_contract,
+        "v070_campaign_clock": v070_campaign_clock,
+        "v070_summary": v070_summary,
         "sources": {
             "rsi_ledger_jsonl": _file_stat_meta(ledger_path),
             "campaign_clock_json": _file_stat_meta(clock_path),
+            "v070_meta_rsi_results_json": _file_stat_meta(v070_results_path),
+            "v070_rsi_contract_json": _file_stat_meta(v070_contract_path),
+            "v070_campaign_clock_json": _file_stat_meta(v070_clock_path),
         },
     }
 
@@ -672,6 +725,27 @@ def _render_rsi_telemetry_section(rsi_telemetry: Dict[str, Any]) -> str:
             f"<tbody>{''.join(skill_rows)}</tbody></table>"
             "</div>"
         )
+
+    v070_summary = rsi_telemetry.get("v070_summary") or {}
+    if v070_summary:
+        v070_cards: List[str] = []
+        for k, v in v070_summary.items():
+            if k == "campaign_clock":
+                continue
+            formatted = json.dumps(v, sort_keys=True) if isinstance(v, (dict, list)) else str(v)
+            v070_cards.append(
+                '<div class="metric-item">'
+                f'<div class="metric-label">{html.escape(str(k))}</div>'
+                f'<div class="metric-value mono">{html.escape(formatted)}</div>'
+                "</div>"
+            )
+        if v070_cards:
+            blocks.append(
+                '<div class="card">'
+                '<h2 class="section-title">v0.7.0 Endogenous RSI &amp; Connectome</h2>'
+                f'<div class="metric-grid">{"".join(v070_cards)}</div>'
+                "</div>"
+            )
 
     return f'<section class="grid-2">{"".join(blocks)}</section>'
 
