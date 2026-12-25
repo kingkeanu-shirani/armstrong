@@ -445,6 +445,8 @@ D8_INVERSE: Dict[str, str] = {
     "antitranspose": "antitranspose",
 }
 
+D8_INVOLUTIONS: Set[str] = {name for name, inv in D8_INVERSE.items() if inv == name}
+
 
 def apply_d8(grid: Grid, op_name: str) -> Grid:
     return D8_GROUP[op_name](grid)
@@ -861,15 +863,25 @@ class GridRuleSymmetrySolver:
         }
 
         best_hyp: Optional[GridRuleHypothesis] = None
-        best_key: Tuple[int, float, int] = (-1, -1.0, -999)
+        best_key: Tuple[int, float, int, int, int] = (-1, -1.0, -999, -1, -1)
+        best_exact_complexity: Optional[int] = None
+        num_train = len(train_pairs)
 
-        # Fast-path: check exact match on all demos using pre-inverted D8 targets
+        # Version-space MDL + D8 involution tie-breaking with exact branch-and-bound pruning
         for s1_name, s1_fn, s1_cost in stage1_ops:
+            if best_exact_complexity is not None and s1_cost > best_exact_complexity:
+                continue
             s1_grids = [s1_fn(inp) for inp, _ in train_pairs]
             for s2_name, s2_fn, s2_cost in stage2_ops:
+                min_comp = s1_cost + s2_cost
+                if best_exact_complexity is not None and min_comp > best_exact_complexity:
+                    continue
                 s2_grids = s1_grids if s2_fn is None else [s2_fn(g) for g in s1_grids]
-                # Quick shape/palette filter against each D8
+                no_stage2_bonus = 1 if s2_fn is None else 0
                 for d8_name, d8_fn in d8_items:
+                    complexity = min_comp + (0 if d8_name == "identity" else 1)
+                    if best_exact_complexity is not None and complexity > best_exact_complexity:
+                        continue
                     targets_inv = inv_targets[d8_name]
                     exact = 0
                     acc_sum = 0.0
@@ -879,11 +891,13 @@ class GridRuleSymmetrySolver:
                             acc_sum += 1.0
                         else:
                             acc_sum += _grid_cell_accuracy(cand_g, tgt_g)
-                    mean_acc = acc_sum / max(len(train_pairs), 1)
-                    complexity = s1_cost + s2_cost + (0 if d8_name == "identity" else 1)
-                    rank_key = (exact, round(mean_acc, 6), -complexity)
+                    mean_acc = acc_sum / max(num_train, 1)
+                    is_involution = 1 if d8_name in D8_INVOLUTIONS else 0
+                    rank_key = (exact, round(mean_acc, 6), -complexity, no_stage2_bonus, is_involution)
                     if rank_key > best_key:
                         best_key = rank_key
+                        if exact == num_train:
+                            best_exact_complexity = complexity
 
                         def _compose(g: Grid, f1=s1_fn, f2=s2_fn, f3=d8_fn) -> Grid:
                             cur = f1(g)
@@ -901,8 +915,6 @@ class GridRuleSymmetrySolver:
                             train_exact=exact,
                             train_cell_acc=mean_acc,
                         )
-                        if exact == len(train_pairs) and complexity <= 3:
-                            return best_hyp
 
         assert best_hyp is not None
         return best_hyp
