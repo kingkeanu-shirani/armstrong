@@ -157,6 +157,34 @@ class OmegaConfig:
 
 
 @dataclass
+class ConnectomeConfig:
+    """Opt-in v0.7.0 3D Connectome, TRN gain, Matryoshka slicing, and closed-form ridge compensation."""
+
+    enable_connectome_3d: bool = False
+    default_thalamic_mode: str = "BALANCED"  # BALANCED | MATRIX_PROPOSER | CORE_AUDITOR
+    trn_beta_core: float = 0.90
+    trn_beta_matrix: float = 0.10
+    tau_core: float = 0.78
+    tau_matrix: float = 1.25
+    enable_matryoshka_slicing: bool = False
+    default_slice_tier: str = "SLICE_FULL_22P9B"
+    enable_ridge_compensation: bool = False
+    ridge_lambda: float = 1e-2
+
+
+@dataclass
+class EndogenousRsiConfig:
+    """Opt-in v0.7.0 endogenous RSI loop and statistical promotion gate settings."""
+
+    enable_endogenous_rsi: bool = False
+    airgap_enforced: bool = True
+    accept_alpha_mid_p: float = 0.05
+    max_nullspace_kl: float = 1e-5
+    max_mtp_kl_spike: float = 0.05
+    generations_per_epoch: int = 5
+
+
+@dataclass
 class ArmstrongConfig:
     seed: int = 1969
     substrate: SubstrateConfig = field(default_factory=SubstrateConfig)
@@ -165,6 +193,8 @@ class ArmstrongConfig:
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     cerebellum: CerebellumConfig = field(default_factory=CerebellumConfig)
     omega: OmegaConfig = field(default_factory=OmegaConfig)
+    connectome: ConnectomeConfig = field(default_factory=ConnectomeConfig)
+    endogenous_rsi: EndogenousRsiConfig = field(default_factory=EndogenousRsiConfig)
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "ArmstrongConfig":
@@ -181,6 +211,8 @@ class ArmstrongConfig:
         hippo_raw = mem_raw.get("hipporag", {})
         cer_raw = raw.get("cerebellum", {})
         omega_raw = raw.get("omega", {}) or {}
+        conn_raw = raw.get("connectome", {}) or {}
+        ersi_raw = raw.get("endogenous_rsi", {}) or {}
 
         substrate = SubstrateConfig(
             **{k: v for k, v in sub_raw.items() if k in SubstrateConfig.__dataclass_fields__}
@@ -249,6 +281,26 @@ class ArmstrongConfig:
             enable_conformal_epistemic=bool(omega_raw.get("enable_conformal_epistemic", False)),
             enable_varentropy_deepconf=bool(omega_raw.get("enable_varentropy_deepconf", False)),
         )
+        connectome = ConnectomeConfig(
+            enable_connectome_3d=bool(conn_raw.get("enable_connectome_3d", False)),
+            default_thalamic_mode=str(conn_raw.get("default_thalamic_mode", "BALANCED")),
+            trn_beta_core=float(conn_raw.get("trn_beta_core", 0.90)),
+            trn_beta_matrix=float(conn_raw.get("trn_beta_matrix", 0.10)),
+            tau_core=float(conn_raw.get("tau_core", 0.78)),
+            tau_matrix=float(conn_raw.get("tau_matrix", 1.25)),
+            enable_matryoshka_slicing=bool(conn_raw.get("enable_matryoshka_slicing", False)),
+            default_slice_tier=str(conn_raw.get("default_slice_tier", "SLICE_FULL_22P9B")),
+            enable_ridge_compensation=bool(conn_raw.get("enable_ridge_compensation", False)),
+            ridge_lambda=float(conn_raw.get("ridge_lambda", 1e-2)),
+        )
+        endogenous_rsi = EndogenousRsiConfig(
+            enable_endogenous_rsi=bool(ersi_raw.get("enable_endogenous_rsi", False)),
+            airgap_enforced=bool(ersi_raw.get("airgap_enforced", True)),
+            accept_alpha_mid_p=float(ersi_raw.get("accept_alpha_mid_p", 0.05)),
+            max_nullspace_kl=float(ersi_raw.get("max_nullspace_kl", 1e-5)),
+            max_mtp_kl_spike=float(ersi_raw.get("max_mtp_kl_spike", 0.05)),
+            generations_per_epoch=int(ersi_raw.get("generations_per_epoch", 5)),
+        )
         return cls(
             seed=int(raw.get("project", {}).get("seed", 1969)),
             substrate=substrate,
@@ -257,4 +309,6 @@ class ArmstrongConfig:
             memory=memory,
             cerebellum=cerebellum,
             omega=omega,
+            connectome=connectome,
+            endogenous_rsi=endogenous_rsi,
         )

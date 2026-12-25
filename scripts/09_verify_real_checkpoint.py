@@ -2454,7 +2454,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--enable-connectome",
+        action="store_true",
+        help=(
+            "Also evaluate v0.7.0 Brain Layout 2.0 extensions (3D Connectome TRN drift check, "
+            "MATRIX_PROPOSER vs CORE_AUDITOR entropy check, Matryoshka <1ms slice check, "
+            "and FP64 closed-form ridge residual reduction check)."
+        ),
+    )
+    parser.add_argument(
         "--out-report",
+        "--output-json",
+        dest="out_report",
         default="artifacts/real_weight_proof2_report.json",
         help="Output path for atomic Proof-2 JSON report.",
     )
@@ -2656,6 +2667,281 @@ def _evaluate_omega_extensions(
     }
 
 
+def _evaluate_connectome_v070(
+    pruned_substrate: CorticalSubstrate,
+    laminar_mask: BrodmannLaminarMask,
+    eval_splits: Dict[str, List[Dict[str, Any]]],
+    tokenizer: Any,
+    *,
+    seed: int,
+    device: torch.device,
+) -> Dict[str, Any]:
+    """
+    Evaluates v0.7.0 Brain Layout 2.0 extensions non-destructively on `pruned_substrate`:
+      1. 3D Connectome TRN lateral-inhibition cross-lobe drift check
+      2. `MATRIX_PROPOSER` vs `CORE_AUDITOR` routing entropy check
+      3. Matryoshka nested capacity slicing `<1ms` zero-reload switch check
+      4. FP64 closed-form Tikhonov ridge residual reduction check (strictly on calibration seed=1969)
+    """
+    from armstrong.cortex.chap_surgery import LayerMaskSpec
+    from armstrong.cortex.connectome_3d import (
+        PLASTIC_LOBES,
+        Connectome3DTopology,
+        FunctionalLobe,
+        ThalamicGainConfig,
+        ThalamicGainMode,
+        ThalamicReticularController,
+        measure_cross_lobe_drift,
+    )
+    from armstrong.cortex.matryoshka_slicing import MatryoshkaSliceRuntime, MatryoshkaSliceTier
+    from armstrong.cortex.ridge_compensation import (
+        ClosedFormRidgeCompensator,
+        RidgeCompensationConfig,
+    )
+
+    moe_blocks = pruned_substrate.discover_moe_blocks()
+    per_layer_k: Dict[int, int] = {}
+    layer_gate_weights: Dict[int, torch.Tensor] = {}
+    for l_idx, mlp, gate in moe_blocks:
+        w = getattr(gate, "weight", None)
+        if isinstance(w, torch.Tensor) and w.ndim == 2:
+            per_layer_k[l_idx] = int(w.shape[0])
+            layer_gate_weights[l_idx] = w.detach().clone()
+        else:
+            exps = getattr(mlp, "experts", None)
+            per_layer_k[l_idx] = (
+                len(exps) if isinstance(exps, nn.ModuleList) else int(laminar_mask.num_experts_per_layer)
+            )
+
+    if not per_layer_k:
+        raise RuntimeError("_evaluate_connectome_v070 discovered zero MoE blocks on substrate.")
+
+    # Group layers by packed expert count so TRN operates over all uniform layers cleanly
+    by_k: Dict[int, List[int]] = {}
+    for l_idx, k_l in sorted(per_layer_k.items()):
+        by_k.setdefault(k_l, []).append(l_idx)
+    k_modal = max(by_k.keys(), key=lambda k: (len(by_k[k]), k))
+    uniform_layers = sorted(by_k[k_modal])
+
+    def _build_packed_spec(l_idx: int, k_l: int, max_e: int) -> LayerMaskSpec:
+        orig_spec = laminar_mask.layers.get(l_idx)
+        super_packed: List[int] = []
+        outlier_packed: List[int] = []
+        scores = [float(k_l - i) for i in range(max_e)]
+        if orig_spec is not None:
+            remap = {int(orig_e): idx for idx, orig_e in enumerate(orig_spec.active_experts) if idx < k_l}
+            super_packed = sorted({remap[e] for e in orig_spec.super_experts if e in remap})
+            outlier_packed = sorted(
+                {remap[e] for e in orig_spec.outlier_experts if e in remap and remap[e] not in set(super_packed)}
+            )
+            for orig_e, new_i in remap.items():
+                if 0 <= orig_e < len(orig_spec.chap_scores) and new_i < max_e:
+                    scores[new_i] = float(orig_spec.chap_scores[orig_e])
+        # Guarantee >= 4 unlocked plastic experts for 4-lobe connectome when k_l >= 5
+        max_locked = max(0, k_l - 4)
+        if len(super_packed) + len(outlier_packed) > max_locked:
+            super_packed = super_packed[:max_locked]
+            outlier_packed = outlier_packed[: max(0, max_locked - len(super_packed))]
+        return LayerMaskSpec(
+            layer_idx=l_idx,
+            active_experts=list(range(k_l)),
+            super_experts=super_packed,
+            outlier_experts=outlier_packed,
+            ghost_fact_experts=[],
+            ghost_calc_experts=[],
+            ghost_dormant_experts=list(range(k_l, max_e)),
+            chap_scores=scores,
+        )
+
+    packed_uniform_mask = BrodmannLaminarMask(
+        model_id=laminar_mask.model_id,
+        num_layers=len(per_layer_k),
+        num_experts_per_layer=k_modal,
+        layers={l_idx: _build_packed_spec(l_idx, k_modal, k_modal) for l_idx in uniform_layers},
+    )
+    uniform_router_w = {
+        l_idx: layer_gate_weights[l_idx]
+        for l_idx in uniform_layers
+        if l_idx in layer_gate_weights
+    }
+
+    # 1. 3D Connectome TRN cross-lobe drift check
+    topology = Connectome3DTopology.from_laminar_mask(
+        packed_uniform_mask,
+        router_weights=uniform_router_w if uniform_router_w else None,
+        seed=CALIBRATION_SEED,
+    )
+    controller = ThalamicReticularController(
+        topology=topology,
+        config=ThalamicGainConfig(),
+        mode=ThalamicGainMode.BALANCED,
+    )
+    gen = torch.Generator().manual_seed(int(seed))
+    vocab_limit = max(8, min(int(getattr(pruned_substrate.cfg, "vocab_size", 128)), 4096))
+    lobe_probes: Dict[FunctionalLobe, List[torch.Tensor]] = {
+        lb: [torch.randint(1, vocab_limit, (1, 8), generator=gen).to(device=device) for _ in range(2)]
+        for lb in PLASTIC_LOBES
+    }
+    trn_drift = measure_cross_lobe_drift(
+        pruned_substrate,
+        controller,
+        target_lobe=FunctionalLobe.CODE_ALGORITHMIC,
+        probe_inputs_by_lobe=lobe_probes,
+        perturbation_scale=0.15,
+        seed=CALIBRATION_SEED,
+    )
+
+    # 2. MATRIX_PROPOSER vs CORE_AUDITOR routing entropy check
+    probe_batch = lobe_probes[FunctionalLobe.SPATIAL_GRID][0]
+    pruned_substrate.attach_router_hooks(interceptor=controller.make_router_interceptor())
+    try:
+        with torch.no_grad():
+            controller.set_mode(ThalamicGainMode.MATRIX_PROPOSER)
+            controller.set_active_lobe_override(None)
+            controller.reset_telemetry()
+            pruned_substrate.model(probe_batch)
+            matrix_entropy = float(controller.mean_routing_entropy())
+
+            controller.set_mode(ThalamicGainMode.CORE_AUDITOR)
+            controller.set_active_lobe_override(FunctionalLobe.SPATIAL_GRID)
+            controller.reset_telemetry()
+            pruned_substrate.model(probe_batch)
+            core_entropy = float(controller.mean_routing_entropy())
+    finally:
+        controller.set_mode(ThalamicGainMode.BALANCED)
+        controller.set_active_lobe_override(None)
+        pruned_substrate.clear_hooks()
+
+    entropy_check: Dict[str, Any] = {
+        "matrix_proposer_entropy": round(matrix_entropy, 6),
+        "core_auditor_entropy": round(core_entropy, 6),
+        "entropy_delta": round(matrix_entropy - core_entropy, 6),
+        "matrix_gt_core": bool(matrix_entropy > core_entropy),
+    }
+
+    # 3. Matryoshka <1ms zero-reload slice check across all packed layers
+    max_k = max(per_layer_k.values())
+    min_k = min(per_layer_k.values())
+    packed_all_mask = BrodmannLaminarMask(
+        model_id=laminar_mask.model_id,
+        num_layers=len(per_layer_k),
+        num_experts_per_layer=max_k,
+        layers={l_idx: _build_packed_spec(l_idx, k_l, max_k) for l_idx, k_l in sorted(per_layer_k.items())},
+    )
+    lobe_map = {
+        int(l_idx): {lb.value: topology.unlocked_experts_in_lobe(l_idx, lb) for lb in PLASTIC_LOBES}
+        for l_idx in sorted(topology.coords)
+    }
+    eff_top_k = max(1, min(int(getattr(pruned_substrate.cfg, "num_experts_per_tok", 8)), min_k))
+    mat_rt = MatryoshkaSliceRuntime(
+        laminar_mask=packed_all_mask,
+        lobe_map=lobe_map,
+        top_k=eff_top_k,
+        min_experts_per_layer=eff_top_k,
+    )
+    mat_rt.attach(pruned_substrate)
+    try:
+        tiers_cycle = (
+            MatryoshkaSliceTier.SLICE_FAST_9P5B,
+            MatryoshkaSliceTier.SLICE_MID_12B,
+            MatryoshkaSliceTier.SLICE_FULL_22P9B,
+        )
+        n_switches = 90
+        t_sw0 = time.perf_counter()
+        for i in range(n_switches):
+            mat_rt.set_slice(tiers_cycle[i % 3])
+        avg_switch_ms = ((time.perf_counter() - t_sw0) * 1000.0) / float(n_switches)
+
+        mat_rt.reset_telemetry()
+        mat_rt.set_slice(MatryoshkaSliceTier.SLICE_FAST_9P5B)
+        with torch.no_grad():
+            fast_out = pruned_substrate.model(probe_batch)
+            fast_logits = fast_out["logits"] if isinstance(fast_out, dict) else fast_out.logits
+        mat_rt.set_slice(MatryoshkaSliceTier.SLICE_FULL_22P9B)
+        with torch.no_grad():
+            full_out = pruned_substrate.model(probe_batch)
+            full_logits = full_out["logits"] if isinstance(full_out, dict) else full_out.logits
+        mat_logits_finite = bool(
+            torch.isfinite(fast_logits).all().item() and torch.isfinite(full_logits).all().item()
+        )
+        mat_telemetry = mat_rt.telemetry.to_dict()
+    finally:
+        mat_rt.detach()
+
+    fast_count = mat_rt.get_slice_spec(MatryoshkaSliceTier.SLICE_FAST_9P5B).total_active_experts
+    mid_count = mat_rt.get_slice_spec(MatryoshkaSliceTier.SLICE_MID_12B).total_active_experts
+    full_count = mat_rt.get_slice_spec(MatryoshkaSliceTier.SLICE_FULL_22P9B).total_active_experts
+    nested_monotonic = fast_count <= mid_count <= full_count
+    matryoshka_check: Dict[str, Any] = {
+        "avg_switch_ms": round(avg_switch_ms, 6),
+        "sub_1ms_switch_ok": bool(avg_switch_ms < 1.0),
+        "active_experts_by_tier": {
+            "SLICE_FAST_9P5B": int(fast_count),
+            "SLICE_MID_12B": int(mid_count),
+            "SLICE_FULL_22P9B": int(full_count),
+        },
+        "nested_monotonic": bool(nested_monotonic),
+        "logits_finite": bool(mat_logits_finite),
+        "telemetry": mat_telemetry,
+    }
+
+    # 4. FP64 Closed-Form Ridge residual reduction check (strictly on CALIBRATION_SEED=1969)
+    cal_splits = build_disjoint_split_dataset("chap_calibration", per_track=2, seed=CALIBRATION_SEED)
+    cal_batches = [
+        b[:, :16]
+        for b in _encode_split_rows_to_batches(
+            cal_splits["reason"], tokenizer=tokenizer, device=device, use_prompt_only=True
+        )
+    ]
+    ridge_comp = ClosedFormRidgeCompensator(
+        RidgeCompensationConfig(
+            target_mode="shared_expert",
+            ridge_lambda=1e-2,
+            calibration_seed=CALIBRATION_SEED,
+        )
+    )
+    ridge_rep, _deltas = ridge_comp.compute_shared_expert_deltas_non_destructive(
+        pruned_substrate,
+        reference_mask_or_fn=mat_rt.get_active_experts_map(MatryoshkaSliceTier.SLICE_FULL_22P9B),
+        target_mask_or_fn=mat_rt.get_active_experts_map(MatryoshkaSliceTier.SLICE_FAST_9P5B),
+        calibration_input_ids=cal_batches,
+    )
+    ridge_check: Dict[str, Any] = {
+        "calibration_seed": int(ridge_rep.calibration_seed),
+        "chosen_step_size": float(ridge_rep.chosen_step_size),
+        "mean_residual_mse_before": round(float(ridge_rep.mean_residual_mse_before), 8),
+        "mean_residual_mse_after": round(float(ridge_rep.mean_residual_mse_after), 8),
+        "residual_mse_reduction_pct": round(float(ridge_rep.residual_mse_reduction_pct), 4),
+        "logit_kl_before": round(float(ridge_rep.logit_kl_before), 8),
+        "logit_kl_after": round(float(ridge_rep.logit_kl_after), 8),
+        "logit_kl_reduction_pct": round(float(ridge_rep.logit_kl_reduction_pct), 4),
+        "mtp_kl_preserved": bool(ridge_rep.mtp_kl_preserved),
+        "residual_reduced_or_preserved": bool(
+            ridge_rep.mean_residual_mse_after <= ridge_rep.mean_residual_mse_before + 1e-12
+            and ridge_rep.mtp_kl_preserved
+        ),
+    }
+
+    passed = bool(
+        trn_drift.get("weights_restored", False)
+        and trn_drift.get("trn_reduces_drift_vs_balanced", False)
+        and entropy_check["matrix_gt_core"]
+        and matryoshka_check["sub_1ms_switch_ok"]
+        and matryoshka_check["nested_monotonic"]
+        and matryoshka_check["logits_finite"]
+        and ridge_check["residual_reduced_or_preserved"]
+    )
+    return {
+        "passed": passed,
+        "uniform_connectome_layers": uniform_layers,
+        "k_modal": int(k_modal),
+        "trn_cross_lobe_drift": trn_drift,
+        "thalamic_entropy_check": entropy_check,
+        "matryoshka_slice_check": matryoshka_check,
+        "ridge_compensation_check": ridge_check,
+    }
+
+
 def run_proof2_verification(args: argparse.Namespace) -> Dict[str, Any]:
     # 1. Strict seed hygiene gate
     validate_proof2_seeds(args.seed, args.threshold_calibration_seed)
@@ -2822,6 +3108,18 @@ def run_proof2_verification(args: argparse.Namespace) -> Dict[str, Any]:
             device=device,
         )
 
+    # 7c. Optional v0.7.0 Brain Layout 2.0 Connectome / TRN / Matryoshka / Ridge verification
+    connectome_v070: Optional[Dict[str, Any]] = None
+    if bool(getattr(args, "enable_connectome", False)):
+        connectome_v070 = _evaluate_connectome_v070(
+            pruned_substrate=pruned_substrate,
+            laminar_mask=laminar_mask,
+            eval_splits=eval_splits,
+            tokenizer=tokenizer,
+            seed=int(args.seed),
+            device=device,
+        )
+
     # 8. Optional unpruned base model evaluation in real checkpoint mode
     if not args.synthetic and args.base_model_dir:
         import transformers
@@ -2896,6 +3194,8 @@ def run_proof2_verification(args: argparse.Namespace) -> Dict[str, Any]:
         report["threshold_calibration_auroc"] = calibration_auroc
     if omega_verification is not None:
         report["omega_verification"] = omega_verification
+    if connectome_v070 is not None:
+        report["connectome_v070"] = connectome_v070
 
     out_path = atomic_write_json(args.out_report, report)
     print(f"[Armstrong Proof-2] Saved atomic report -> {out_path}")

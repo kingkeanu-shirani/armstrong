@@ -20,6 +20,7 @@ VARIANT="brodmann"
 CHECKPOINT_DIR=""
 OUTPUT_DIR=""
 RUN_GEN2_GEN3=0
+ENABLE_CONNECTOME=0
 SYNTHETIC_SMOKE=0
 DRY_RUN=0
 SFT_STEPS=""
@@ -41,6 +42,7 @@ Options:
   --checkpoint-dir PATH          Explicit checkpoint directory override
   --output-dir PATH              Output directory (default: artifacts/omega_cloud_run_<variant>)
   --run-gen2-gen3                Enable Stage 4 Gen-2 (~11.8B) & Gen-3 (~9B) CHAP+SVD cut & packing
+  --enable-connectome            Enable v0.7.0 3D Connectome verification, ridge healing & Matryoshka packing
   --synthetic-smoke              Run fast CPU end-to-end 4-stage synthetic smoke verification
   --sft-steps INT                Override Stage 1 SFT steps
   --rlvr-steps INT               Override Stage 2 AZR/Tree-GRPO RLVR steps
@@ -80,6 +82,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --run-gen2-gen3)
       RUN_GEN2_GEN3=1
+      shift
+      ;;
+    --enable-connectome)
+      ENABLE_CONNECTOME=1
       shift
       ;;
     --synthetic-smoke)
@@ -231,6 +237,9 @@ CMD=(
 
 if [[ "${RUN_GEN2_GEN3}" == "1" ]]; then
   CMD+=(--enable-gen2-gen3-cut)
+fi
+if [[ "${ENABLE_CONNECTOME}" == "1" ]]; then
+  CMD+=(--enable-connectome)
 fi
 if [[ "${SYNTHETIC_SMOKE}" == "1" ]]; then
   CMD+=(--synthetic-smoke)

@@ -881,6 +881,7 @@ def run_stage3_omega_verification(
     eval_seed: int,
     eval_per_track: int,
     device: torch.device,
+    enable_connectome: bool = False,
 ) -> Dict[str, Any]:
     """
     Stage 3: Executes Proof-2 closed-book vs. Ghost-interrupted neuromorphic arm PLUS
@@ -902,21 +903,22 @@ def run_stage3_omega_verification(
             stage2_ckpt_dir,
             source_ckpt_dir=source_ckpt_dir,
         )
-        proof2_args = proof2_mod.parse_args(
-            [
-                "--checkpoint-dir",
-                str(stage2_ckpt_dir),
-                "--seed",
-                str(eval_seed),
-                "--threshold-calibration-seed",
-                str(threshold_cal_seed),
-                "--per-track",
-                str(max(1, int(eval_per_track))),
-                "--enable-omega",
-                "--out-report",
-                str(stage3_report_path),
-            ]
-        )
+        proof2_argv = [
+            "--checkpoint-dir",
+            str(stage2_ckpt_dir),
+            "--seed",
+            str(eval_seed),
+            "--threshold-calibration-seed",
+            str(threshold_cal_seed),
+            "--per-track",
+            str(max(1, int(eval_per_track))),
+            "--enable-omega",
+            "--out-report",
+            str(stage3_report_path),
+        ]
+        if enable_connectome:
+            proof2_argv.append("--enable-connectome")
+        proof2_args = proof2_mod.parse_args(proof2_argv)
         full_report = proof2_mod.run_proof2_verification(proof2_args)
     else:
         # Evaluate the EXACT Stage-2-trained synthetic checkpoint through 09_verify_real_checkpoint's
@@ -977,6 +979,16 @@ def run_stage3_omega_verification(
             per_track=per_track,
             device=device,
         )
+        connectome_ext: Optional[Dict[str, Any]] = None
+        if enable_connectome:
+            connectome_ext = proof2_mod._evaluate_connectome_v070(
+                pruned_substrate=substrate,
+                laminar_mask=laminar_mask,
+                eval_splits=eval_splits,
+                tokenizer=tokenizer,
+                seed=eval_seed,
+                device=device,
+            )
         delta_tool_vs_closed = round(
             float(neuro_arm["overall"]) - float(closed_book["overall"]), 6
         )
@@ -996,6 +1008,8 @@ def run_stage3_omega_verification(
             "threshold_calibration_auroc": cal_auroc,
             "omega_verification": omega_ext,
         }
+        if connectome_ext is not None:
+            full_report["connectome_v070"] = connectome_ext
         atomic_write_json(stage3_report_path, full_report)
 
     omega = full_report.get("omega_verification") or {}
@@ -1006,10 +1020,14 @@ def run_stage3_omega_verification(
     rex_ok = bool(omega.get("pooled_evolutionary_synthesizer", {}).get("rex_exact_solved", False))
     gauntlet = omega.get("agi_gauntlet_omega", {})
     gauntlet_ok = int(gauntlet.get("total_tasks", 0)) > 0 and float(gauntlet.get("composite_score", 0.0)) >= 0.0
+    connectome_rep = full_report.get("connectome_v070")
+    connectome_ok = True if not enable_connectome else bool(
+        isinstance(connectome_rep, dict) and connectome_rep.get("passed", False)
+    )
 
     elapsed_sec = round(time.perf_counter() - t0, 3)
-    return {
-        "passed": bool(rec_ok and eph_ok and rex_ok and gauntlet_ok),
+    stage3_out: Dict[str, Any] = {
+        "passed": bool(rec_ok and eph_ok and rex_ok and gauntlet_ok and connectome_ok),
         "seed": int(eval_seed),
         "per_track": int(eval_per_track),
         "proof2_report_path": str(stage3_report_path),
@@ -1026,6 +1044,9 @@ def run_stage3_omega_verification(
         "omega_verification": omega,
         "elapsed_sec": elapsed_sec,
     }
+    if connectome_rep is not None:
+        stage3_out["connectome_v070"] = connectome_rep
+    return stage3_out
 
 
 # =============================================================================
@@ -1113,6 +1134,7 @@ def run_stage4_gen2_gen3_cut(
     heal_steps_per_gen: int,
     lr: float,
     device: torch.device,
+    enable_connectome: bool = False,
 ) -> Dict[str, Any]:
     """
     Stage 4: Executes Gen-2 (~11.8B equiv) and Gen-3 (~9B equiv) Iterative CHAP + Adaptive
@@ -1292,6 +1314,41 @@ def run_stage4_gen2_gen3_cut(
 
         svd_specs = surgeon.apply_intra_expert_svd(substrate, packed_mask)
 
+        # Optional v0.7.0 Closed-Form Ridge healing (strictly on CALIBRATION_SEED=1969)
+        ridge_heal_summary: Optional[Dict[str, Any]] = None
+        if enable_connectome:
+            from armstrong.cortex.ridge_compensation import (
+                ClosedFormRidgeCompensator,
+                RidgeCompensationConfig,
+            )
+
+            ridge_comp = ClosedFormRidgeCompensator(
+                RidgeCompensationConfig(
+                    target_mode="shared_expert",
+                    ridge_lambda=1e-2,
+                    calibration_seed=CALIBRATION_SEED,
+                )
+            )
+            ref_active_map = {l_idx: list(range(per_layer_k1[l_idx])) for l_idx in per_layer_k1}
+            tgt_active_map = {l_idx: list(s.active_experts) for l_idx, s in packed_mask.layers.items()}
+            ridge_rep = ridge_comp.heal_model(
+                substrate,
+                reference_mask_or_fn=ref_active_map,
+                target_mask_or_fn=tgt_active_map,
+                calibration_input_ids=split_batches["reason"],
+            )
+            ridge_heal_summary = {
+                "target_mode": str(ridge_rep.target_mode),
+                "calibration_seed": int(ridge_rep.calibration_seed),
+                "chosen_step_size": float(ridge_rep.chosen_step_size),
+                "mean_residual_mse_before": round(float(ridge_rep.mean_residual_mse_before), 8),
+                "mean_residual_mse_after": round(float(ridge_rep.mean_residual_mse_after), 8),
+                "residual_mse_reduction_pct": round(float(ridge_rep.residual_mse_reduction_pct), 4),
+                "logit_kl_before": round(float(ridge_rep.logit_kl_before), 8),
+                "logit_kl_after": round(float(ridge_rep.logit_kl_after), 8),
+                "mtp_kl_preserved": bool(ridge_rep.mtp_kl_preserved),
+            }
+
         # Attach per-layer Cale mask supporting heterogeneous Gen-1 layer expert counts (K1_l)
         per_layer_add_masks: Dict[int, torch.Tensor] = {}
         for l_idx, spec_l in packed_mask.layers.items():
@@ -1324,6 +1381,33 @@ def run_stage4_gen2_gen3_cut(
             substrate.clear_hooks()
         bd_ckpt_audit = _audit_47467_checkpointing(substrate.model, bd_res.checkpointing_audit)
 
+        # Restore intact original full router bank (e.g. [256, 2048]) & remapped laminar mask
+        remapped_mask = _remap_packed_mask_to_original_space(packed_mask, orig_gen1_mask)
+        connectome_obj: Optional[Any] = None
+        matryoshka_obj: Optional[Any] = None
+        if enable_connectome:
+            from armstrong.cortex.connectome_3d import PLASTIC_LOBES, Connectome3DTopology
+            from armstrong.cortex.matryoshka_slicing import MatryoshkaSliceRuntime
+
+            connectome_obj = Connectome3DTopology.from_laminar_mask(
+                remapped_mask,
+                router_weights=orig_ghost_routers if orig_ghost_routers else None,
+                seed=CALIBRATION_SEED,
+            )
+            lobe_map_pack = {
+                int(l_idx): {
+                    lb.value: connectome_obj.unlocked_experts_in_lobe(l_idx, lb)
+                    for lb in PLASTIC_LOBES
+                }
+                for l_idx in sorted(connectome_obj.coords)
+            }
+            matryoshka_obj = MatryoshkaSliceRuntime(
+                laminar_mask=remapped_mask,
+                lobe_map=lobe_map_pack,
+                top_k=top_k,
+                min_experts_per_layer=top_k,
+            )
+
         # Stage current student weights and physically pack via CheckpointSurgicalPacker.pack_directory
         with tempfile.TemporaryDirectory(prefix=f"armstrong_stage4_{gen_key}_src_") as tmp_stage:
             stage_src_dir = _stage_substrate_to_dir(
@@ -1332,11 +1416,14 @@ def run_stage4_gen2_gen3_cut(
                 source_ckpt_dir=source_ckpt_dir,
                 raw_config_override=base_raw_cfg,
             )
-            packer = CheckpointSurgicalPacker(packed_mask, surgery_generation=gen_num)
+            packer = CheckpointSurgicalPacker(
+                packed_mask,
+                surgery_generation=gen_num,
+                connectome_3d=connectome_obj,
+                matryoshka_runtime=matryoshka_obj,
+            )
             pack_stats = packer.pack_directory(stage_src_dir, gen_out_dir, num_workers=1)
 
-        # Restore intact original full router bank (e.g. [256, 2048]) & remapped laminar mask
-        remapped_mask = _remap_packed_mask_to_original_space(packed_mask, orig_gen1_mask)
         remapped_mask.save_json(gen_out_dir / "armstrong_laminar_mask.json")
         if orig_ghost_routers:
             save_file(
@@ -1346,6 +1433,18 @@ def run_stage4_gen2_gen3_cut(
                 },
                 str(gen_out_dir / "ghost_receptors.safetensors"),
             )
+
+        connectome_meta_packed = False
+        matryoshka_meta_packed = False
+        if enable_connectome:
+            packed_cfg_json = json.loads((gen_out_dir / "config.json").read_text(encoding="utf-8"))
+            surg_section = packed_cfg_json.get("armstrong_surgery", {})
+            connectome_meta_packed = isinstance(surg_section.get("connectome_3d"), dict)
+            matryoshka_meta_packed = isinstance(surg_section.get("matryoshka_order"), dict)
+            if not (connectome_meta_packed and matryoshka_meta_packed):
+                raise RuntimeError(
+                    f"Stage 4 {gen_key} missing connectome_3d / matryoshka_order in config.json!"
+                )
 
         # Verify required packed artifacts exist
         required_files = [
@@ -1416,6 +1515,10 @@ def run_stage4_gen2_gen3_cut(
             },
             "artifacts_verified": [p.name for p in required_files],
         }
+        if enable_connectome:
+            generations_report[gen_key]["ridge_compensation"] = ridge_heal_summary
+            generations_report[gen_key]["connectome_metadata_packed"] = bool(connectome_meta_packed)
+            generations_report[gen_key]["matryoshka_metadata_packed"] = bool(matryoshka_meta_packed)
 
         del reloaded
         gc.collect()
@@ -1490,6 +1593,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help=(
             "Run Stage 4 Gen-2 (~11.8B equiv) & Gen-3 (~9B equiv) Iterative CHAP + SVD + "
             "Boundary Distillation surgery, safetensors packing, and reload verification."
+        ),
+    )
+    parser.add_argument(
+        "--enable-connectome",
+        action="store_true",
+        help=(
+            "Enable v0.7.0 Brain Layout 2.0 verification in Stage 3 (--enable-connectome) "
+            "and Closed-Form Ridge healing + 3D Connectome & Matryoshka metadata packing in Stage 4."
         ),
     )
     parser.add_argument(
@@ -1624,6 +1735,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             device=device,
         )
 
+        enable_connectome = bool(getattr(args, "enable_connectome", False))
+
         # Stage 3 — Full Omega Verification (09_verify_real_checkpoint.py --enable-omega)
         stage3_res = run_stage3_omega_verification(
             proof2_mod=proof2_mod,
@@ -1636,6 +1749,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             eval_seed=eval_seed,
             eval_per_track=eval_per_track,
             device=device,
+            enable_connectome=enable_connectome,
         )
 
         # Stage 4 — Optional Gen-2 (~11.8B) & Gen-3 (~9B) Iterative CHAP + SVD + Distillation + Packing
@@ -1650,6 +1764,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 heal_steps_per_gen=2 if args.synthetic_smoke else 4,
                 lr=args.lr,
                 device=device,
+                enable_connectome=enable_connectome,
             )
         else:
             stage4_res = {
@@ -1675,6 +1790,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             "cpu_threads_enforced": int(cpu_threads),
             "eval_seed": int(eval_seed),
             "calibration_seed": int(CALIBRATION_SEED),
+            "enable_connectome": enable_connectome,
             "overall_passed": overall_passed,
             "total_elapsed_sec": round(time.perf_counter() - t_total, 3),
             "initial_invariants": initial_invariants,

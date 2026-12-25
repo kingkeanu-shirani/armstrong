@@ -75,3 +75,23 @@ omega:
   enable_null_space_plasticity: false
   enable_conformal_epistemic: false
   enable_varentropy_deepconf: false
+
+connectome:
+  enable_connectome_3d: false
+  default_thalamic_mode: "BALANCED"
+  trn_beta_core: 0.90
+  trn_beta_matrix: 0.10
+  tau_core: 0.78
+  tau_matrix: 1.25
+  enable_matryoshka_slicing: false
+  default_slice_tier: "SLICE_FULL_22P9B"
+  enable_ridge_compensation: false
+  ridge_lambda: 0.01
+
+endogenous_rsi:
+  enable_endogenous_rsi: false
+  airgap_enforced: true
+  accept_alpha_mid_p: 0.05
+  max_nullspace_kl: 0.00001
+  max_mtp_kl_spike: 0.05
+  generations_per_epoch: 5

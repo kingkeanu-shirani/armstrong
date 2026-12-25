@@ -261,6 +261,8 @@ class ArmstrongLiveDecoder:
         case_router: Optional[Any] = None,
         recurrent_engine: Optional[Any] = None,
         inplace_ttt: Optional[Any] = None,
+        trn_controller: Optional[Any] = None,
+        matryoshka_runtime: Optional[Any] = None,
     ) -> None:
         if interrupt_cooldown_steps < 0:
             raise ValueError("interrupt_cooldown_steps must be non-negative.")
@@ -294,6 +296,8 @@ class ArmstrongLiveDecoder:
         self.case_router = case_router
         self.recurrent_engine = recurrent_engine
         self.inplace_ttt = inplace_ttt
+        self.trn_controller = trn_controller
+        self.matryoshka_runtime = matryoshka_runtime
         self._recurrent_steps_log: List[int] = []
         self.tree_verifier: InformationGainTreeVerifier = (
             tree_verifier
@@ -353,6 +357,8 @@ class ArmstrongLiveDecoder:
         case_router: Optional[Any] = None,
         recurrent_engine: Optional[Any] = None,
         inplace_ttt: Optional[Any] = None,
+        trn_controller: Optional[Any] = None,
+        matryoshka_runtime: Optional[Any] = None,
     ) -> "ArmstrongLiveDecoder":
         """Constructs a live decoder directly from an initialized `ArmstrongBrainOrchestrator`."""
         resolved_auto_compile = (
@@ -384,6 +390,14 @@ class ArmstrongLiveDecoder:
             if inplace_ttt is not None
             else (getattr(orchestrator, "fast_weight_coord", None) or getattr(orchestrator, "inplace_ttt", None))
         )
+        resolved_trn = (
+            trn_controller if trn_controller is not None else getattr(orchestrator, "trn_controller", None)
+        )
+        resolved_mat = (
+            matryoshka_runtime
+            if matryoshka_runtime is not None
+            else getattr(orchestrator, "matryoshka_runtime", None)
+        )
         return cls(
             substrate=orchestrator.substrate,
             cale_runtime=orchestrator.mask_runtime,
@@ -411,7 +425,29 @@ class ArmstrongLiveDecoder:
             case_router=resolved_case,
             recurrent_engine=resolved_rec,
             inplace_ttt=resolved_ttt,
+            trn_controller=resolved_trn,
+            matryoshka_runtime=resolved_mat,
         )
+
+    def set_thalamic_mode(self, mode: Union[str, Any]) -> Any:
+        """Switches the active TRN Core/Matrix gain mode when a TRN controller is attached."""
+        if self.trn_controller is None:
+            raise RuntimeError(
+                "ThalamicReticularController is not attached to this ArmstrongLiveDecoder."
+            )
+        from armstrong.cortex.connectome_3d import ThalamicGainMode
+
+        resolved = mode if isinstance(mode, ThalamicGainMode) else ThalamicGainMode(str(mode))
+        self.trn_controller.set_mode(resolved)
+        return self.trn_controller.mode
+
+    def set_matryoshka_slice(self, tier: Union[str, float, Any]) -> Any:
+        """Switches the active Matryoshka capacity slice tier (<1ms) when a slice runtime is attached."""
+        if self.matryoshka_runtime is None:
+            raise RuntimeError(
+                "MatryoshkaSliceRuntime is not attached to this ArmstrongLiveDecoder."
+            )
+        return self.matryoshka_runtime.set_slice(tier)
 
     def _resolve_ghost_router_weights(self) -> Dict[int, torch.Tensor]:
         if self.ghost_router_weights:
@@ -430,7 +466,7 @@ class ArmstrongLiveDecoder:
         if self.cale_runtime is None:
             full_e = self.acc.mask.num_experts_per_layer
 
-            def _acc_only_intercept(layer_idx: int, router_logits: torch.Tensor) -> torch.Tensor:
+            def _base_intercept(layer_idx: int, router_logits: torch.Tensor) -> torch.Tensor:
                 if (
                     not self._in_passive_prefill
                     and layer_idx not in skip_set
@@ -439,41 +475,78 @@ class ArmstrongLiveDecoder:
                 ):
                     self.acc.observe_layer_logits(layer_idx, router_logits)
                 return router_logits
-
-            return _acc_only_intercept
-
-        if hasattr(self.cale_runtime, "make_router_interceptor"):
-            cale_fn = self.cale_runtime.make_router_interceptor()
-        elif hasattr(self.cale_runtime, "mask_router_logits"):
-            cale_fn = self.cale_runtime.mask_router_logits
         else:
-            raise AttributeError(
-                "cale_runtime must expose `make_router_interceptor()` or `mask_router_logits(layer_idx, logits)`."
-            )
+            if hasattr(self.cale_runtime, "make_router_interceptor"):
+                cale_fn = self.cale_runtime.make_router_interceptor()
+            elif hasattr(self.cale_runtime, "mask_router_logits"):
+                cale_fn = self.cale_runtime.mask_router_logits
+            else:
+                raise AttributeError(
+                    "cale_runtime must expose `make_router_interceptor()` or `mask_router_logits(layer_idx, logits)`."
+                )
 
-        def _intercept(layer_idx: int, router_logits: torch.Tensor) -> torch.Tensor:
-            if layer_idx in skip_set:
-                # Physically packed layer is monitored by its pre-hook against full ghost_router_weights
-                # and already has excised experts removed from its router.
-                return router_logits
+            def _base_intercept(layer_idx: int, router_logits: torch.Tensor) -> torch.Tensor:
+                if layer_idx in skip_set:
+                    # Physically packed layer is monitored by its pre-hook against full ghost_router_weights
+                    # and already has excised experts removed from its router.
+                    return router_logits
 
-            cale_acc = getattr(self.cale_runtime, "acc_monitor", None)
-            if self._in_passive_prefill:
-                # Apply Cale masking without mutating ACC nociceptor state during observation prefill.
-                if cale_acc is not None:
-                    self.cale_runtime.acc_monitor = None
-                    try:
-                        return cale_fn(layer_idx, router_logits)
-                    finally:
-                        self.cale_runtime.acc_monitor = cale_acc
+                cale_acc = getattr(self.cale_runtime, "acc_monitor", None)
+                if self._in_passive_prefill:
+                    # Apply Cale masking without mutating ACC nociceptor state during observation prefill.
+                    if cale_acc is not None:
+                        self.cale_runtime.acc_monitor = None
+                        try:
+                            return cale_fn(layer_idx, router_logits)
+                        finally:
+                            self.cale_runtime.acc_monitor = cale_acc
+                    return cale_fn(layer_idx, router_logits)
+
+                # Observe raw pre-mask router logits once via self.acc before Cale masking.
+                if cale_acc is not self.acc:
+                    self.acc.observe_layer_logits(layer_idx, router_logits)
                 return cale_fn(layer_idx, router_logits)
 
-            # Observe raw pre-mask router logits once via self.acc before Cale masking.
-            if cale_acc is not self.acc:
-                self.acc.observe_layer_logits(layer_idx, router_logits)
-            return cale_fn(layer_idx, router_logits)
+        if self.trn_controller is None and self.matryoshka_runtime is None:
+            return _base_intercept
 
-        return _intercept
+        def _connectome_intercept(layer_idx: int, router_logits: torch.Tensor) -> torch.Tensor:
+            if layer_idx in skip_set:
+                return router_logits
+            out = router_logits
+            if self.trn_controller is not None:
+                topo_e = int(self.trn_controller.topology.num_experts_per_layer)
+                if isinstance(out, torch.Tensor) and int(out.shape[-1]) == topo_e:
+                    prev_acc = self.trn_controller.acc_monitor
+                    prev_cale = self.trn_controller.cale_mask_runtime
+                    prev_cale_acc = (
+                        getattr(prev_cale, "acc_monitor", None) if prev_cale is not None else None
+                    )
+                    try:
+                        if self._in_passive_prefill:
+                            self.trn_controller.acc_monitor = None
+                            if prev_cale is not None:
+                                prev_cale.acc_monitor = None
+                        elif prev_acc is not self.acc:
+                            self.acc.observe_layer_logits(layer_idx, router_logits)
+                        out = self.trn_controller.modulate_layer_logits(layer_idx, router_logits)
+                    finally:
+                        self.trn_controller.acc_monitor = prev_acc
+                        if prev_cale is not None:
+                            prev_cale.acc_monitor = prev_cale_acc
+                else:
+                    out = _base_intercept(layer_idx, router_logits)
+            else:
+                out = _base_intercept(layer_idx, router_logits)
+
+            if self.matryoshka_runtime is not None:
+                mat_e = int(self.matryoshka_runtime.laminar_mask.num_experts_per_layer)
+                if isinstance(out, torch.Tensor) and int(out.shape[-1]) == mat_e:
+                    mat_fn = self.matryoshka_runtime.make_router_interceptor(acc_monitor=None)
+                    out = mat_fn(layer_idx, out)
+            return out
+
+        return _connectome_intercept
 
     def attach_hooks(self) -> None:
         """
@@ -527,7 +600,14 @@ class ArmstrongLiveDecoder:
 
         self.packed_ghost_layers = set(packed_layers)
 
-        if unpacked_layers or (not packed_layers and self.cale_runtime is not None):
+        if unpacked_layers or (
+            not packed_layers
+            and (
+                self.cale_runtime is not None
+                or self.trn_controller is not None
+                or self.matryoshka_runtime is not None
+            )
+        ):
             self.substrate.attach_router_hooks(
                 interceptor=self._make_router_interceptor(packed_layers=packed_layers)
             )
