@@ -64,6 +64,30 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "mutate_genome": ("armstrong.rsi.evolve_engine", "mutate_genome"),
     "build_solver_from_genome": ("armstrong.rsi.evolve_engine", "build_solver_from_genome"),
     "evaluate_genome_dev_and_cal": ("armstrong.rsi.evolve_engine", "evaluate_genome_dev_and_cal"),
+    # statistical_gate (v0.7.0 4-split McNemar mid-p)
+    "SCREEN_SEED": ("armstrong.rsi.statistical_gate", "SCREEN_SEED"),
+    "SELECT_SEED": ("armstrong.rsi.statistical_gate", "SELECT_SEED"),
+    "ACCEPT_SEED": ("armstrong.rsi.statistical_gate", "ACCEPT_SEED"),
+    "VAULT_SEED": ("armstrong.rsi.statistical_gate", "VAULT_SEED"),
+    "RsiEvalSplit": ("armstrong.rsi.statistical_gate", "RsiEvalSplit"),
+    "split_to_seed": ("armstrong.rsi.statistical_gate", "split_to_seed"),
+    "seed_to_split": ("armstrong.rsi.statistical_gate", "seed_to_split"),
+    "validate_rsi_split_seed": ("armstrong.rsi.statistical_gate", "validate_rsi_split_seed"),
+    "generate_split_tasks": ("armstrong.rsi.statistical_gate", "generate_split_tasks"),
+    "FourSplitOverlapReport": ("armstrong.rsi.statistical_gate", "FourSplitOverlapReport"),
+    "verify_four_split_zero_overlap": ("armstrong.rsi.statistical_gate", "verify_four_split_zero_overlap"),
+    "mcnemar_mid_p_from_counts": ("armstrong.rsi.statistical_gate", "mcnemar_mid_p_from_counts"),
+    "McNemarMidPResult": ("armstrong.rsi.statistical_gate", "McNemarMidPResult"),
+    "mcnemar_mid_p_one_sided": ("armstrong.rsi.statistical_gate", "mcnemar_mid_p_one_sided"),
+    "PairedPromotionDecision": ("armstrong.rsi.statistical_gate", "PairedPromotionDecision"),
+    "AcceptPairedReport": ("armstrong.rsi.statistical_gate", "AcceptPairedReport"),
+    "StatisticalPromotionGate": ("armstrong.rsi.statistical_gate", "StatisticalPromotionGate"),
+    "evaluate_accept_paired": ("armstrong.rsi.statistical_gate", "evaluate_accept_paired"),
+    # error_book (v0.7.0 two-ledger ErrorBook)
+    "compute_failure_signature": ("armstrong.rsi.error_book", "compute_failure_signature"),
+    "OpenDiagnosticEntry": ("armstrong.rsi.error_book", "OpenDiagnosticEntry"),
+    "BlindAuditEntry": ("armstrong.rsi.error_book", "BlindAuditEntry"),
+    "ErrorBook": ("armstrong.rsi.error_book", "ErrorBook"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())
