@@ -50,8 +50,16 @@ class RidgeCompensationConfig:
         validate_calibration_seed(self.calibration_seed)
         if self.target_mode not in ("shared_expert", "same_lobe_experts"):
             raise ValueError(f"Invalid target_mode: {self.target_mode!r}.")
-        if self.ridge_lambda < 0.0 or self.trust_region_ratio < 0.0 or self.max_joint_experts < 1:
-            raise ValueError("ridge_lambda >= 0, trust_region_ratio >= 0, max_joint_experts >= 1 required.")
+        if (
+            not math.isfinite(float(self.ridge_lambda))
+            or float(self.ridge_lambda) < 0.0
+            or not math.isfinite(float(self.trust_region_ratio))
+            or float(self.trust_region_ratio) < 0.0
+            or not math.isfinite(float(self.dead_channel_eps))
+            or float(self.dead_channel_eps) < 0.0
+            or self.max_joint_experts < 1
+        ):
+            raise ValueError("Finite ridge_lambda >= 0, trust_region_ratio >= 0, dead_channel_eps >= 0, max_joint_experts >= 1 required.")
 
 
 @dataclass
@@ -138,6 +146,18 @@ def solve_ridge_delta_down_proj(
     Optionally scales Tikhonov damping via trace/max-diagonal anisotropy when `G` is
     poorly conditioned (`condition_aware_damping=True`).
     """
+    lam_val = float(ridge_lambda)
+    if not math.isfinite(lam_val) or lam_val < 0.0:
+        raise ValueError(f"ridge_lambda must be finite and >= 0, got {ridge_lambda!r}.")
+    if trust_region_ratio is not None:
+        tr_val = float(trust_region_ratio)
+        if not math.isfinite(tr_val) or tr_val < 0.0:
+            raise ValueError(f"trust_region_ratio must be finite and >= 0, got {trust_region_ratio!r}.")
+    if base_weight_norm is not None:
+        bw_val = float(base_weight_norm)
+        if not math.isfinite(bw_val) or bw_val < 0.0:
+            raise ValueError(f"base_weight_norm must be finite and >= 0, got {base_weight_norm!r}.")
+
     z_2d = Z.detach().reshape(-1, Z.shape[-1])
     dy_2d = delta_Y.detach().reshape(-1, delta_Y.shape[-1])
     if int(z_2d.shape[0]) != int(dy_2d.shape[0]):
@@ -169,6 +189,8 @@ def solve_ridge_delta_down_proj(
 
     diag_g = torch.diagonal(G)
     dead = (diag_g <= float(dead_channel_eps)) | (~torch.isfinite(diag_g))
+    G = torch.nan_to_num(G, nan=0.0, posinf=0.0, neginf=0.0)
+    B = torch.nan_to_num(B, nan=0.0, posinf=0.0, neginf=0.0)
     dead_count = int(dead.sum().item())
     stats["dead_channels_clamped"] = dead_count
     if dead_count > 0:
@@ -191,11 +213,13 @@ def solve_ridge_delta_down_proj(
         spread_ratio = max_diag / max(min_diag, 1e-12) if (math.isfinite(min_diag) and min_diag > 0.0) else anisotropy
         spread_term = math.log1p(max(0.0, spread_ratio - 1.0))
         cond_scale = min(10.0, 1.0 + 0.15 * (anisotropy - 1.0) + 0.05 * max(0.0, spread_term - 1.0))
-    lam_eff = float(ridge_lambda) * max(mean_diag if math.isfinite(mean_diag) else 1e-8, 1e-8) * cond_scale
+    lam_eff = lam_val * max(mean_diag if math.isfinite(mean_diag) else 1e-8, 1e-8) * cond_scale
+    if not math.isfinite(lam_eff):
+        lam_eff = lam_val
     stats["diag_anisotropy"] = anisotropy
     stats["condition_damping_scale"] = cond_scale
     stats["lambda_eff"] = lam_eff
-    G_reg = G + lam_eff * torch.eye(inter_dim, dtype=torch.float64, device=G.device)
+    G_reg = torch.nan_to_num(G + lam_eff * torch.eye(inter_dim, dtype=torch.float64, device=G.device), nan=0.0, posinf=0.0, neginf=0.0)
 
     X: Optional[torch.Tensor] = None
     solver_used = "cholesky_fp64"
@@ -240,8 +264,11 @@ def solve_ridge_delta_down_proj(
             stats["trust_region_clamped"] = True
 
     delta_W = torch.nan_to_num(delta_W, nan=0.0, posinf=0.0, neginf=0.0)
+    if out_dtype in (torch.float16, torch.bfloat16, torch.float32):
+        fmax = float(torch.finfo(out_dtype).max)
+        delta_W = delta_W.clamp(min=-fmax, max=fmax)
     stats["delta_fro_norm"] = float(delta_W.norm().item())
-    result = delta_W.to(device=Z.device, dtype=out_dtype)
+    result = torch.nan_to_num(delta_W.to(device=Z.device, dtype=out_dtype), nan=0.0, posinf=0.0, neginf=0.0)
     return (result, stats) if return_stats else result
 
 
@@ -355,6 +382,10 @@ def _resolve_3d_down_proj_tensor(experts: nn.Module) -> Tuple[torch.Tensor, bool
     gu_t = gu_attr.weight if isinstance(gu_attr, nn.Module) else gu_attr
     if isinstance(gu_t, torch.Tensor) and gu_t.ndim == 3:
         d1, d2, g1, g2 = int(tensor.shape[1]), int(tensor.shape[2]), int(gu_t.shape[1]), int(gu_t.shape[2])
+        if g1 == 2 * d2 and g2 == d1:
+            return tensor, False
+        if g2 == 2 * d1 and g1 == d2:
+            return tensor, True
         if g2 == 2 * d1 or g1 == 2 * d1:
             return tensor, True
     return tensor, False

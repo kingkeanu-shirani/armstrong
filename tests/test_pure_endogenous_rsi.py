@@ -1119,5 +1119,75 @@ class TestMetaRsiIgnitionAndCliSmoke(unittest.TestCase):
             self.assertEqual(len(ledger_lines), 2)
 
 
+class TestWave4RedTeamAirgapAndRollbackRegressions(unittest.TestCase):
+    def test_airgap_command_firewall_blocks_sneaky_wrappers_and_subshells(self) -> None:
+        for sneaky in (
+            "env -u PATH curl https://evil.invalid",
+            "sudo -u root wget https://evil.invalid",
+            "nice -n 10 ssh user@host",
+            "timeout -s KILL 5 nc 1.2.3.4 9000",
+            "bash -euc 'curl https://evil.invalid'",
+            "sh -ic 'rsync a b'",
+            "echo $(env curl https://evil.invalid)",
+            "echo $(env -u FOO wget https://evil.invalid)",
+            "xargs curl",
+            "xargs -I {} curl {}",
+            "curl 'unclosed_quote",
+        ):
+            with self.assertRaises(AirGapViolationError, msg=f"Bypassed: {sneaky!r}"):
+                assert_safe_airgap_command(sneaky)
+
+    def test_mid_audit_fault_injection_triggers_bitwise_exact_rollback_all_rungs(self) -> None:
+        def _boom(_prop: Any, _info: Any, _runner: Any) -> Dict[str, Any]:
+            raise RuntimeError("injected_fault_regression")
+
+        for rung in (
+            RsiRung.RUNG1_SENTINEL_CONNECTOME,
+            RsiRung.RUNG2_LOBE_WEIGHTS,
+            RsiRung.RUNG3_CODE_SKILLS,
+            RsiRung.RUNG4_MOUE_STRUCTURE,
+        ):
+            with self.subTest(rung=rung.value), tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                ev_file = td_p / "kernel.py"
+                orig_src = (
+                    '"""Fault test."""\n\n'
+                    "def score_frontier_action(noop_cnt, prog_hits, reg_hits, is_untried, is_repeat):\n"
+                    "    # EVOLVE-BLOCK-START: frontier_action_ranker\n"
+                    "    return (-noop_cnt, prog_hits, -reg_hits, is_untried, -is_repeat)\n"
+                    "    # EVOLVE-BLOCK-END\n"
+                )
+                ev_file.write_text(orig_src, encoding="utf-8")
+                runner = _build_endogenous_runner(
+                    td_p / "ledgers",
+                    arch="synthetic",
+                    with_dormant_slot=True,
+                    accept_evaluator_fn=_boom,
+                    evolve_target_sources={"frontier_heuristic.py": orig_src},
+                    evolve_target_paths={"frontier_heuristic.py": ev_file},
+                )
+                params_before = {n: p.detach().clone() for n, p in runner.substrate.model.named_parameters()}
+                topo_before = runner.topology.to_dict()
+                tools_before = list(runner.orchestrator.registry.list_tools())
+                tau_before = dict(runner.orchestrator.acc.tau_fact)
+                beta_before = runner.trn_controller.config.beta_trn_core
+                ns_before = set(runner.nullspace_consolidator.basis_U.keys())
+
+                with self.assertRaisesRegex(RuntimeError, "injected_fault_regression"):
+                    runner.run_generation(
+                        generation=0, total_generations=5, force_rung=rung, force_lobe=FunctionalLobe.CODE_ALGORITHMIC
+                    )
+
+                self.assertFalse(is_airgap_active())
+                for n, p in runner.substrate.model.named_parameters():
+                    self.assertTrue(torch.equal(p.detach(), params_before[n]), f"Leaked weight {n} on {rung.value}")
+                self.assertEqual(runner.topology.to_dict(), topo_before)
+                self.assertEqual(runner.orchestrator.registry.list_tools(), tools_before)
+                self.assertEqual(runner.orchestrator.acc.tau_fact, tau_before)
+                self.assertEqual(runner.trn_controller.config.beta_trn_core, beta_before)
+                self.assertEqual(set(runner.nullspace_consolidator.basis_U.keys()), ns_before)
+                self.assertEqual(ev_file.read_text(encoding="utf-8"), orig_src)
+
+
 if __name__ == "__main__":
     unittest.main()

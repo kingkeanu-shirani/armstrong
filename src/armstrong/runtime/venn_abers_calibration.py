@@ -34,7 +34,10 @@ class VennAbersPrediction(NamedTuple):
 
 
 def _clip_prob(p: float, eps: float = 1e-6) -> float:
-    return min(1.0 - eps, max(eps, float(p)))
+    fp = float(p)
+    if not math.isfinite(fp):
+        return 0.5
+    return min(1.0 - eps, max(eps, fp))
 
 
 def _sigmoid(z: float) -> float:
@@ -227,7 +230,13 @@ class InductiveVennAbersCalibrator:
         if not scores:
             raise ValueError("Cannot fit InductiveVennAbersCalibrator on empty calibration set.")
 
-        pairs = sorted((float(s), 1.0 if int(y) > 0 else 0.0) for s, y in zip(scores, labels))
+        pairs: List[Tuple[float, float]] = []
+        for s_raw, y_raw in zip(scores, labels):
+            s_val = float(s_raw)
+            if not math.isfinite(s_val):
+                raise ValueError(f"Calibration scores must be finite, got {s_raw!r}.")
+            pairs.append((s_val, 1.0 if int(y_raw) > 0 else 0.0))
+        pairs.sort()
         u_scores: List[float] = []
         weights: List[float] = []
         label_sums: List[float] = []
@@ -256,8 +265,15 @@ class InductiveVennAbersCalibrator:
             s = float(raw_s)
             pos = float(raw_pos)
             neg = float(raw_neg)
-            if pos < 0.0 or neg < 0.0 or (pos + neg) <= 0.0:
-                raise ValueError("Each summary entry must have pos >= 0, neg >= 0, and pos + neg > 0.")
+            if (
+                not math.isfinite(s)
+                or not math.isfinite(pos)
+                or not math.isfinite(neg)
+                or pos < 0.0
+                or neg < 0.0
+                or (pos + neg) <= 0.0
+            ):
+                raise ValueError("Each summary entry must have finite score, pos >= 0, neg >= 0, and pos + neg > 0.")
             acc = grouped.get(s)
             if acc is None:
                 grouped[s] = [pos + neg, pos]
@@ -274,6 +290,8 @@ class InductiveVennAbersCalibrator:
         if not self._fitted:
             raise RuntimeError("InductiveVennAbersCalibrator must be fitted before prediction.")
         s = float(score)
+        if math.isnan(s):
+            return 0.0, 1.0
         idx0 = bisect_right(self._unique_scores, s)
         idx1 = bisect_left(self._unique_scores, s)
         p0 = self._f0[idx0]
@@ -290,8 +308,11 @@ class InductiveVennAbersCalibrator:
         merge_mode: str = "log_minimax",
         eps: float = 1e-6,
     ) -> float:
-        p0_c = min(1.0, max(0.0, float(p0)))
-        p1_c = min(1.0, max(0.0, float(p1)))
+        fp0, fp1 = float(p0), float(p1)
+        if not math.isfinite(fp0) or not math.isfinite(fp1):
+            return 0.5
+        p0_c = min(1.0, max(0.0, fp0))
+        p1_c = min(1.0, max(0.0, fp1))
         if merge_mode == "log_minimax":
             denom = 1.0 - p0_c + p1_c
             merged = (p1_c / denom) if denom > 1e-12 else 0.5
@@ -385,6 +406,8 @@ def extract_trajectory_features(
     """
     _ = track_name  # strictly track-agnostic extraction from execution signals
     raw_conf = float(getattr(response, "confidence", 0.5))
+    if not math.isfinite(raw_conf):
+        raw_conf = 0.5
     abstained = bool(getattr(response, "abstained", False))
     used_tools = getattr(response, "used_tools", None) or []
     ghost_delegated = bool(getattr(response, "ghost_delegated", False))
@@ -623,7 +646,7 @@ class HolisticTrajectoryCalibrator:
 
         old_meta = getattr(response, "metadata", None)
         new_meta = dict(old_meta) if isinstance(old_meta, dict) else {}
-        new_meta["raw_confidence"] = round(raw_conf, 6)
+        new_meta["raw_confidence"] = round(raw_conf, 6) if math.isfinite(raw_conf) else None
         new_meta["venn_abers_calibrated"] = True
         new_meta["venn_abers_p0"] = pred.p0
         new_meta["venn_abers_p1"] = pred.p1

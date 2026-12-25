@@ -99,7 +99,7 @@ def _compute_layer_affinities(
         aff = probe_affinities[layer_idx].detach().to(device="cpu", dtype=torch.float32)
         if aff.shape != (num_experts, n_p):
             raise ValueError(f"Expected affinity shape ({num_experts}, {n_p}), got {tuple(aff.shape)}.")
-        return aff
+        return torch.nan_to_num(aff, nan=0.0, posinf=1e6, neginf=-1e6)
 
     w_layer = router_weights.get(layer_idx) if router_weights is not None else None
     if w_layer is None and ghost_router_weights is not None and layer_idx < ghost_router_weights.shape[0]:
@@ -322,12 +322,25 @@ class ThalamicGainConfig:
     renormalize_surviving: bool = True
 
     def __post_init__(self) -> None:
-        if min(self.tau_balanced, self.tau_matrix, self.tau_core) <= 0.0:
-            raise ValueError("All thalamic temperatures must be positive.")
+        temps = (self.tau_balanced, self.tau_matrix, self.tau_core)
+        if any(not math.isfinite(float(t)) or float(t) <= 0.0 for t in temps):
+            raise ValueError("All thalamic temperatures must be finite and positive.")
         if self.tau_matrix <= 1.0 or self.tau_core >= 1.0:
             raise ValueError("Require tau_core < 1.0 < tau_matrix.")
-        if not (0.0 < self.late_layer_min_scale <= 1.0):
-            raise ValueError("late_layer_min_scale must be in (0, 1].")
+        non_neg = (
+            self.beta_trn_balanced,
+            self.beta_trn_matrix,
+            self.beta_trn_core,
+            self.diffuse_gain,
+            self.surprise_scale,
+            self.core_override_drive,
+        )
+        if any(not math.isfinite(float(v)) or float(v) < 0.0 for v in non_neg):
+            raise ValueError("All TRN gain/inhibition parameters must be finite and >= 0.")
+        if not math.isfinite(float(self.late_layer_min_scale)) or not (0.0 < self.late_layer_min_scale <= 1.0):
+            raise ValueError("late_layer_min_scale must be finite and in (0, 1].")
+        if not math.isfinite(float(self.late_layer_taper_start)) or not (0.0 <= self.late_layer_taper_start <= 1.0):
+            raise ValueError("late_layer_taper_start must be finite and in [0, 1].")
 
 
 def _apply_reap_renormalization(
@@ -545,13 +558,13 @@ class ThalamicReticularController:
             self._record_telemetry(layer_idx, router_logits, router_logits, lobe_masks)
             return router_logits
 
-        z_raw = router_logits.reshape(-1, num_e).float()
+        z_raw = torch.nan_to_num(router_logits.reshape(-1, num_e).float(), nan=0.0, posinf=1e4, neginf=-1e4)
         tau_mode, beta_eff, diffuse_gain = self._mode_parameters(layer_idx)
-        z_tilde = z_raw / tau_mode
+        z_tilde = torch.clamp(z_raw / tau_mode, min=-1e4, max=1e4)
 
         if lobe_masks is not None and (beta_eff > 0.0 or diffuse_gain > 0.0):
             e_lobes, z_std = self._compute_lobe_energies(z_raw, lobe_masks)
-            logit_scale = torch.clamp(z_std / tau_mode, min=1.0).unsqueeze(-1)
+            logit_scale = torch.clamp(z_std / tau_mode, min=1.0, max=1e3).unsqueeze(-1)
             e_max = torch.nan_to_num(e_lobes, neginf=-1e4).max(dim=-1).values
             if self._active_lobe_override is not None:
                 c_idx_star = PLASTIC_LOBES.index(self._active_lobe_override)
@@ -575,12 +588,12 @@ class ThalamicReticularController:
                     continue
                 gap = F.relu(e_star - e_lobes[:, c_idx])
                 shift = -beta_eff * gap + (diffuse_gain * g_surprise * gap if g_surprise is not None else 0.0)
-                delta[:, m] = shift.unsqueeze(-1) * logit_scale
+                delta[:, m] = torch.clamp(shift.unsqueeze(-1) * logit_scale, min=-1e4, max=1e4)
 
             bb_mask = lobe_masks[FunctionalLobe.SHARED_BACKBONE].to(device=dev)
             if bb_mask.any():
                 delta[:, bb_mask] = 0.0
-            z_tilde = z_tilde + delta
+            z_tilde = torch.clamp(z_tilde + delta, min=-1e4, max=1e4)
 
         z_out = _apply_reap_renormalization(z_tilde, additive_mask, self.config.renormalize_surviving)
         mod_logits = z_out.reshape(orig_shape).to(dtype=router_logits.dtype)

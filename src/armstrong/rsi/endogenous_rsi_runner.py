@@ -867,7 +867,9 @@ class EndogenousRsiRunner:
             snap["weights"] = self._snapshot_model_weights()
         elif rung == RsiRung.RUNG2_LOBE_WEIGHTS:
             snap["weights"] = self._snapshot_model_weights()
-            snap["nullspace_keys"] = set(self.nullspace_consolidator.basis_U.keys())
+            snap["nullspace_basis_U"] = {
+                k: v.detach().clone() for k, v in self.nullspace_consolidator.basis_U.items()
+            }
         elif rung == RsiRung.RUNG3_CODE_SKILLS:
             snap["evolve_sources"] = dict(self.evolve_target_sources)
             snap["evolve_files"] = {
@@ -875,6 +877,7 @@ class EndogenousRsiRunner:
             }
             snap["registry_tools"] = set(self.orchestrator.registry.list_tools())
             snap["compiled_skills"] = list(self.orchestrator.compiled_skills)
+            snap["skill_counter"] = int(self._skill_counter)
             snap["weights"] = self._snapshot_model_weights()
         elif rung == RsiRung.RUNG4_MOUE_STRUCTURE:
             snap["weights"] = self._snapshot_model_weights()
@@ -918,6 +921,12 @@ class EndogenousRsiRunner:
 
         elif rung == RsiRung.RUNG2_LOBE_WEIGHTS:
             exact = self._restore_model_weights(snap["weights"])
+            saved_basis: Dict[str, torch.Tensor] = snap["nullspace_basis_U"]
+            self.nullspace_consolidator.basis_U = {
+                k: v.detach().clone() for k, v in saved_basis.items()
+            }
+            if set(self.nullspace_consolidator.basis_U.keys()) != set(saved_basis.keys()):
+                exact = False
 
         elif rung == RsiRung.RUNG3_CODE_SKILLS:
             self.evolve_target_sources = dict(snap["evolve_sources"])
@@ -932,6 +941,8 @@ class EndogenousRsiRunner:
             for t_name in sorted(added_tools):
                 self.orchestrator.registry.unregister(t_name)
             self.orchestrator.compiled_skills = list(snap["compiled_skills"])
+            self._skill_counter = int(snap["skill_counter"])
+            exact = self._restore_model_weights(snap["weights"])
             if set(self.orchestrator.registry.list_tools()) != snap["registry_tools"]:
                 exact = False
             if self.evolve_target_sources != snap["evolve_sources"]:
@@ -941,6 +952,8 @@ class EndogenousRsiRunner:
             exact = self._restore_model_weights(snap["weights"])
             saved_mask: BrodmannLaminarMask = snap["laminar_mask"]
             self.orchestrator.laminar_mask.layers = copy.deepcopy(saved_mask.layers)
+            if self.orchestrator.mask_runtime is not None:
+                self.orchestrator.mask_runtime._build_masks()
             restored_topo = Connectome3DTopology.from_dict(snap["topology_dict"])
             self.topology.coords = restored_topo.coords
             self.topology._version = int(snap["topology_version"]) + 1
@@ -2009,67 +2022,72 @@ class EndogenousRsiRunner:
             active_before = _total_active_experts(self.orchestrator.laminar_mask)
             snapshot = self._capture_full_snapshot(finalist.rung)
 
-            # Switch to CORE_AUDITOR + SLICE_FULL_22P9B for audit
-            self.trn_controller.set_mode(ThalamicGainMode.CORE_AUDITOR)
-            self.trn_controller.set_active_lobe_override(finalist.target_lobe)
-            self.matryoshka.set_slice(MatryoshkaSliceTier.SLICE_FULL_22P9B)
+            # Switch to CORE_AUDITOR + SLICE_FULL_22P9B for audit with exception-safe atomic rollback
+            try:
+                self.trn_controller.set_mode(ThalamicGainMode.CORE_AUDITOR)
+                self.trn_controller.set_active_lobe_override(finalist.target_lobe)
+                self.matryoshka.set_slice(MatryoshkaSliceTier.SLICE_FULL_22P9B)
 
-            apply_info = self._apply_proposal(finalist, ref_d_logits, ref_d_mtp)
+                apply_info = self._apply_proposal(finalist, ref_d_logits, ref_d_mtp)
 
-            # Measure exact weight isolation & D_reason / MTP KL after edit
-            iso = self._audit_weight_isolation(snapshot["weights"], finalist.target_lobe)
-            if "reason_nullspace_kl" in apply_info and "mtp_kl_spike" in apply_info:
-                ns_kl = float(apply_info["reason_nullspace_kl"])
-                mtp_kl = float(apply_info["mtp_kl_spike"])
-            else:
-                ns_kl, mtp_kl = self._measure_d_reason_kl(ref_d_logits, ref_d_mtp)
+                # Measure exact weight isolation & D_reason / MTP KL after edit
+                iso = self._audit_weight_isolation(snapshot["weights"], finalist.target_lobe)
+                if "reason_nullspace_kl" in apply_info and "mtp_kl_spike" in apply_info:
+                    ns_kl = float(apply_info["reason_nullspace_kl"])
+                    mtp_kl = float(apply_info["mtp_kl_spike"])
+                else:
+                    ns_kl, mtp_kl = self._measure_d_reason_kl(ref_d_logits, ref_d_mtp)
 
-            active_after = _total_active_experts(self.orchestrator.laminar_mask)
+                active_after = _total_active_experts(self.orchestrator.laminar_mask)
 
-            # Run audit forward pass under CORE_AUDITOR + SLICE_FULL_22P9B
-            _, _, audit_tel = self._forward_outputs(
-                self.probe_inputs_by_lobe.get(finalist.target_lobe, self.d_reason_inputs),
-                mode=ThalamicGainMode.CORE_AUDITOR,
-                tier=MatryoshkaSliceTier.SLICE_FULL_22P9B,
-                active_lobe_override=finalist.target_lobe,
-            )
-
-            # Evaluate paired outcomes via custom hook or built-in local evaluator
-            if self.accept_evaluator_fn is not None:
-                eval_pack = self.accept_evaluator_fn(finalist, apply_info, self)
-            else:
-                eval_pack = self._build_default_paired_accept_outcomes(
-                    finalist, apply_info, iso, ns_kl, mtp_kl
+                # Run audit forward pass under CORE_AUDITOR + SLICE_FULL_22P9B
+                _, _, audit_tel = self._forward_outputs(
+                    self.probe_inputs_by_lobe.get(finalist.target_lobe, self.d_reason_inputs),
+                    mode=ThalamicGainMode.CORE_AUDITOR,
+                    tier=MatryoshkaSliceTier.SLICE_FULL_22P9B,
+                    active_lobe_override=finalist.target_lobe,
                 )
 
-            inc_outcomes = eval_pack["incumbent_outcomes"]
-            cand_outcomes = eval_pack["candidate_outcomes"]
-            group_labels = eval_pack.get("group_labels")
-            cost_ratio_delta = eval_pack.get("cost_ratio_delta", finalist.estimated_cost_ratio_delta)
+                # Evaluate paired outcomes via custom hook or built-in local evaluator
+                if self.accept_evaluator_fn is not None:
+                    eval_pack = self.accept_evaluator_fn(finalist, apply_info, self)
+                else:
+                    eval_pack = self._build_default_paired_accept_outcomes(
+                        finalist, apply_info, iso, ns_kl, mtp_kl
+                    )
 
-            # For Rung 4 structural healing (which intentionally updates weights of a moved/evicted expert),
-            # use a bounded nullspace ceiling unless explicitly overridden; Rung 2 ALWAYS enforces strict max_nullspace_kl (1e-6).
-            eff_max_ns_kl = (
-                self.cfg.max_nullspace_kl
-                if finalist.rung != RsiRung.RUNG4_MOUE_STRUCTURE
-                else max(self.cfg.max_nullspace_kl, 0.25)
-            )
-            eff_max_mtp_kl = (
-                self.cfg.max_mtp_kl_spike
-                if finalist.rung != RsiRung.RUNG4_MOUE_STRUCTURE
-                else max(self.cfg.max_mtp_kl_spike, 0.25)
-            )
+                inc_outcomes = eval_pack["incumbent_outcomes"]
+                cand_outcomes = eval_pack["candidate_outcomes"]
+                group_labels = eval_pack.get("group_labels")
+                cost_ratio_delta = eval_pack.get("cost_ratio_delta", finalist.estimated_cost_ratio_delta)
 
-            decision = self.promotion_gate.evaluate(
-                inc_outcomes,
-                cand_outcomes,
-                group_labels=group_labels,
-                reason_nullspace_kl=ns_kl,
-                mtp_kl_spike=mtp_kl,
-                cost_ratio_delta=cost_ratio_delta,
-                max_nullspace_kl=eff_max_ns_kl,
-                max_mtp_kl_spike=eff_max_mtp_kl,
-            )
+                # For Rung 4 structural healing (which intentionally updates weights of a moved/evicted expert),
+                # use a bounded nullspace ceiling unless explicitly overridden; Rung 2 ALWAYS enforces strict max_nullspace_kl (1e-6).
+                eff_max_ns_kl = (
+                    self.cfg.max_nullspace_kl
+                    if finalist.rung != RsiRung.RUNG4_MOUE_STRUCTURE
+                    else max(self.cfg.max_nullspace_kl, 0.25)
+                )
+                eff_max_mtp_kl = (
+                    self.cfg.max_mtp_kl_spike
+                    if finalist.rung != RsiRung.RUNG4_MOUE_STRUCTURE
+                    else max(self.cfg.max_mtp_kl_spike, 0.25)
+                )
+
+                decision = self.promotion_gate.evaluate(
+                    inc_outcomes,
+                    cand_outcomes,
+                    group_labels=group_labels,
+                    reason_nullspace_kl=ns_kl,
+                    mtp_kl_spike=mtp_kl,
+                    cost_ratio_delta=cost_ratio_delta,
+                    max_nullspace_kl=eff_max_ns_kl,
+                    max_mtp_kl_spike=eff_max_mtp_kl,
+                )
+            except Exception:
+                self.substrate.clear_hooks()
+                self._restore_full_snapshot(snapshot)
+                raise
 
             extra_rejections: List[str] = list(decision.rejection_reasons)
 

@@ -725,14 +725,18 @@ class StatisticalPromotionGate:
         cost_beta1: float = 1.0,
         max_cost_ratio_delta: Optional[float] = None,
     ) -> None:
-        if not (0.0 < float(alpha_accept) <= 1.0):
-            raise ValueError(f"alpha_accept must lie in (0, 1], got {alpha_accept!r}.")
-        if int(max_lobe_regressions) < 0:
+        if not math.isfinite(float(alpha_accept)) or not (0.0 < float(alpha_accept) <= 1.0):
+            raise ValueError(f"alpha_accept must be finite and lie in (0, 1], got {alpha_accept!r}.")
+        if isinstance(max_lobe_regressions, bool) or int(max_lobe_regressions) < 0:
             raise ValueError(f"max_lobe_regressions must be >= 0, got {max_lobe_regressions!r}.")
-        if float(max_nullspace_kl) < 0.0:
-            raise ValueError(f"max_nullspace_kl must be >= 0, got {max_nullspace_kl!r}.")
-        if float(max_mtp_kl_spike) < 0.0:
-            raise ValueError(f"max_mtp_kl_spike must be >= 0, got {max_mtp_kl_spike!r}.")
+        if not math.isfinite(float(max_nullspace_kl)) or float(max_nullspace_kl) < 0.0:
+            raise ValueError(f"max_nullspace_kl must be finite and >= 0, got {max_nullspace_kl!r}.")
+        if not math.isfinite(float(max_mtp_kl_spike)) or float(max_mtp_kl_spike) < 0.0:
+            raise ValueError(f"max_mtp_kl_spike must be finite and >= 0, got {max_mtp_kl_spike!r}.")
+        if not math.isfinite(float(cost_beta0)) or not math.isfinite(float(cost_beta1)):
+            raise ValueError("cost_beta0 and cost_beta1 must be finite.")
+        if max_cost_ratio_delta is not None and not math.isfinite(float(max_cost_ratio_delta)):
+            raise ValueError(f"max_cost_ratio_delta must be finite, got {max_cost_ratio_delta!r}.")
 
         self.alpha_accept = float(alpha_accept)
         self.max_lobe_regressions = int(max_lobe_regressions)

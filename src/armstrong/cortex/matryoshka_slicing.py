@@ -645,7 +645,7 @@ class MatryoshkaSliceRuntime:
             frac = float(tier_or_fraction)
             if not (0.0 < frac <= 1.0):
                 raise ValueError(f"Slice fraction must be in (0, 1], got {frac}.")
-            key = f"SLICE_CUSTOM_{round(frac, 4):.4f}"
+            key = f"SLICE_CUSTOM_{frac:.6f}" if frac < 1e-3 else f"SLICE_CUSTOM_{round(frac, 4):.4f}"
             if key not in self._slice_specs:
                 self._register_tier_masks(
                     tier_key=key,
@@ -744,11 +744,19 @@ class MatryoshkaSliceRuntime:
             return logits_2d, top_w, top_i
 
         active_bool, active_add = self._get_device_masks(tier_key, layer_idx, device)
-        if int(active_bool.shape[0]) != num_e:
+        if int(active_bool.shape[0]) > num_e:
             active_bool = active_bool[:num_e]
             active_add = active_add[:num_e]
+        elif int(active_bool.shape[0]) < num_e:
+            pad_len = num_e - int(active_bool.shape[0])
+            active_bool = torch.cat([active_bool, torch.zeros((pad_len,), device=device, dtype=torch.bool)], dim=0)
+            active_add = torch.cat([active_add, torch.full((pad_len,), float("-inf"), device=device, dtype=torch.float32)], dim=0)
 
-        f_logits = logits_2d.float()
+        f_logits = torch.nan_to_num(logits_2d.float(), nan=0.0, posinf=1e4, neginf=-1e4)
+        if not bool(active_bool.any().item()):
+            active_bool = torch.ones((num_e,), device=device, dtype=torch.bool)
+            active_add = torch.zeros((num_e,), device=device, dtype=torch.float32)
+
         full_lp = F.log_softmax(f_logits, dim=-1)
         masked_lp = full_lp + active_add.unsqueeze(0)
         surviving_log_z = torch.logsumexp(masked_lp, dim=-1, keepdim=True)
@@ -768,8 +776,13 @@ class MatryoshkaSliceRuntime:
         # Zero-GEMM Sentinel Dispatch: evaluate full-tier top-k routing, replace deactivated suffix
         # slots with sentinel `expert_id = num_experts, weight = 0.0`, and renormalize surviving mass.
         _, full_add = self._get_device_masks(MatryoshkaSliceTier.SLICE_FULL_22P9B.value, layer_idx, device)
-        if int(full_add.shape[0]) != num_e:
+        if int(full_add.shape[0]) > num_e:
             full_add = full_add[:num_e]
+        elif int(full_add.shape[0]) < num_e:
+            pad_len = num_e - int(full_add.shape[0])
+            full_add = torch.cat([full_add, torch.full((pad_len,), float("-inf"), device=device, dtype=torch.float32)], dim=0)
+        if bool(torch.isneginf(full_add).all().item()):
+            full_add = torch.zeros((num_e,), device=device, dtype=torch.float32)
         full_tier_logits = f_logits + full_add.unsqueeze(0)
         full_probs = F.softmax(full_tier_logits, dim=-1)
         raw_w, raw_idx = torch.topk(full_probs, k=k_eff, dim=-1)

@@ -74,8 +74,19 @@ FORBIDDEN_NETWORK_BINARIES: FrozenSet[str] = frozenset(
 )
 
 _SHELL_WRAPPERS: FrozenSet[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
-_PREFIX_WRAPPERS: FrozenSet[str] = frozenset({"env", "sudo", "nohup", "time", "timeout", "nice", "command", "exec"})
+_PREFIX_WRAPPERS: FrozenSet[str] = frozenset(
+    {"env", "sudo", "nohup", "time", "timeout", "nice", "command", "exec", "xargs"}
+)
+_PREFIX_VALUE_FLAGS: Dict[str, FrozenSet[str]] = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "sudo": frozenset({"-u", "-g", "-C", "-p", "-r", "-t", "-U", "-h"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
+    "xargs": frozenset({"-I", "-L", "-n", "-P", "-d", "-E", "-s", "-a"}),
+}
 _SHELL_SPLIT_RE = re.compile(r"[|;&`]+|\$\(|\)")
+_SHELL_C_FLAG_RE = re.compile(r"^-[A-Za-z]*c$")
+_CMD_SUBST_RE = re.compile(r"\$\(([^()]+)\)|`([^`]+)`")
 
 _MISSING = object()
 _GUARD_LOCK = threading.RLock()
@@ -362,31 +373,33 @@ def _check_tokens_for_network_binaries(tokens: Sequence[str], original_cmd: str)
                     f"in command: {original_cmd!r}"
                 )
             if bin_name in _PREFIX_WRAPPERS:
+                value_flags = _PREFIX_VALUE_FLAGS.get(bin_name, frozenset())
                 idx += 1
-                # Skip options/arguments to wrappers like `env -i` or `timeout 30`
-                while idx < n and (tokens[idx].startswith("-") or "=" in tokens[idx]):
-                    idx += 1
+                # Skip options (including option-argument pairs like `env -u VAR`, `sudo -u root`, `nice -n 10`)
+                while idx < n:
+                    cur = tokens[idx]
+                    if cur == "--":
+                        idx += 1
+                        break
+                    if cur in value_flags:
+                        idx += 2
+                        continue
+                    if cur.startswith("-") or "=" in cur:
+                        idx += 1
+                        continue
+                    break
                 if bin_name == "timeout" and idx < n and re.match(r"^\d+(?:\.\d+)?[smhd]?$", tokens[idx]):
                     idx += 1
                 expect_cmd = True
                 continue
             if bin_name in _SHELL_WRAPPERS:
-                # Inspect `-c` / `-lc` shell script payloads recursively
+                # Inspect `-c` / `-lc` / `-euc` / `-ic` shell script payloads recursively
                 j = idx + 1
                 while j < n:
                     arg = tokens[j]
-                    if arg in {"-c", "-lc", "-ec", "-xc"} and (j + 1) < n:
+                    if _SHELL_C_FLAG_RE.match(arg) and (j + 1) < n:
                         script_payload = tokens[j + 1]
-                        for segment in _SHELL_SPLIT_RE.split(script_payload):
-                            seg = segment.strip()
-                            if not seg:
-                                continue
-                            try:
-                                sub_tokens = shlex.split(seg)
-                            except ValueError:
-                                sub_tokens = seg.split()
-                            if sub_tokens:
-                                _check_tokens_for_network_binaries(sub_tokens, original_cmd)
+                        _inspect_shell_string(script_payload, original_cmd)
                         j += 2
                         continue
                     j += 1
@@ -403,12 +416,34 @@ def _check_tokens_for_network_binaries(tokens: Sequence[str], original_cmd: str)
         idx += 1
 
 
+def _split_shell_tokens(segment: str) -> List[str]:
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return segment.split()
+
+
+def _inspect_shell_string(cmd_str: str, original_cmd: str) -> None:
+    """Recursively inspects command substitutions `$(...)` / backticks and compound shell segments."""
+    for match in _CMD_SUBST_RE.finditer(cmd_str):
+        inner = (match.group(1) or match.group(2) or "").strip()
+        if inner:
+            _inspect_shell_string(inner, original_cmd)
+    for segment in _SHELL_SPLIT_RE.split(cmd_str):
+        seg = segment.strip()
+        if not seg:
+            continue
+        sub_tokens = _split_shell_tokens(seg)
+        if sub_tokens:
+            _check_tokens_for_network_binaries(sub_tokens, original_cmd)
+
+
 def assert_safe_airgap_command(cmd: Union[str, Sequence[str]]) -> List[str]:
     """
     Validates a local command before subprocess execution, raising ``AirGapViolationError``
     if it invokes any forbidden network binary (``curl``, ``wget``, ``ssh``, ``scp``,
     ``rsync``, ``gh``, ``nc``, ``ncat``, ``telnet``, ``ftp``), including via ``bash -c``
-    or ``env`` / ``sudo`` wrappers.
+    or ``env`` / ``sudo`` / ``nice`` / ``timeout`` / ``xargs`` wrappers or ``$(...)`` subshells.
 
     Returns the parsed argv list when safe.
     """
@@ -417,12 +452,14 @@ def assert_safe_airgap_command(cmd: Union[str, Sequence[str]]) -> List[str]:
         if not stripped:
             raise ValueError("Command string must be non-empty.")
         original_cmd = stripped
-        tokens = shlex.split(stripped)
+        tokens = _split_shell_tokens(stripped)
+        _inspect_shell_string(stripped, original_cmd)
     else:
         tokens = [str(part) for part in cmd]
         if not tokens or not tokens[0].strip():
             raise ValueError("Command sequence must be non-empty.")
         original_cmd = " ".join(tokens)
+        _inspect_shell_string(original_cmd, original_cmd)
 
     _check_tokens_for_network_binaries(tokens, original_cmd)
     return tokens

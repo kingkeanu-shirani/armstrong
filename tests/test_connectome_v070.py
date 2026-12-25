@@ -2343,5 +2343,149 @@ class TestRazorSalienceAdaptiveRidgeAndCrossover(unittest.TestCase):
         self.assertEqual(child.parent_id, "elite_a+elite_b")
 
 
+class TestWave4RedTeamRegressionsV070(unittest.TestCase):
+    def test_ridge_matryoshka_connectome_venn_abers_errorbook_gate_hardening(self) -> None:
+        from types import SimpleNamespace
+        from armstrong.runtime.venn_abers_calibration import (
+            HolisticTrajectoryCalibrator,
+            InductiveVennAbersCalibrator,
+        )
+
+        # 1. Ridge: reject NaN/Inf/negative hyperparams, prevent FP16 Inf cast, fix H==I 3D layout
+        for bad in (float("nan"), float("inf"), -1e-4):
+            with self.assertRaises(ValueError):
+                RidgeCompensationConfig(ridge_lambda=bad)
+            with self.assertRaises(ValueError):
+                RidgeCompensationConfig(trust_region_ratio=bad)
+            with self.assertRaises(ValueError):
+                solve_ridge_delta_down_proj(torch.ones((4, 4)), torch.ones((4, 4)), ridge_lambda=bad)
+
+        dw_fp16 = solve_ridge_delta_down_proj(
+            torch.eye(4, dtype=torch.float16) * 1e-2,
+            torch.ones((4, 4), dtype=torch.float16) * 1e3,
+            ridge_lambda=0.0,
+            trust_region_ratio=None,
+            base_weight_norm=None,
+        )
+        self.assertTrue(torch.isfinite(dw_fp16).all())
+
+        mod_std = torch.nn.Module()
+        mod_std.down_proj = torch.nn.Parameter(torch.zeros((4, 24, 24)))
+        mod_std.gate_up_proj = torch.nn.Parameter(torch.zeros((4, 48, 24)))
+        self.assertFalse(_resolve_3d_down_proj_tensor(mod_std)[1])
+
+        mod_tr = torch.nn.Module()
+        mod_tr.down_proj = torch.nn.Parameter(torch.zeros((4, 24, 24)))
+        mod_tr.gate_up_proj = torch.nn.Parameter(torch.zeros((4, 24, 48)))
+        self.assertTrue(_resolve_3d_down_proj_tensor(mod_tr)[1])
+
+        # 2. Matryoshka: distinct tiny custom fractions, empty active mask NaN-free, wider num_e pad
+        mask, lobe_map = rm__make_laminar_mask(num_layers=1, num_experts=8, active_count=6)
+        rt = MatryoshkaSliceRuntime(mask, lobe_map=lobe_map, top_k=2, min_experts_per_layer=2)
+        s1 = rt.set_slice(1e-5)
+        s2 = rt.set_slice(2e-5)
+        self.assertAlmostEqual(s1.retention_fraction, 1e-5, places=9)
+        self.assertAlmostEqual(s2.retention_fraction, 2e-5, places=9)
+
+        empty_mask = BrodmannLaminarMask(
+            "empty",
+            1,
+            8,
+            {
+                0: LayerMaskSpec(
+                    layer_idx=0, active_experts=[], super_experts=[], outlier_experts=[],
+                    ghost_fact_experts=[], ghost_calc_experts=[], ghost_dormant_experts=list(range(8)),
+                    chap_scores=[0.0] * 8,
+                )
+            },
+        )
+        rt_empty = MatryoshkaSliceRuntime(empty_mask, top_k=2, min_experts_per_layer=2)
+        rlg, rw, _ = rt_empty._compute_masked_routing(0, torch.randn((3, 8)), 2)
+        self.assertTrue(torch.isfinite(rlg).all())
+        self.assertTrue(torch.isfinite(rw).all())
+
+        rlg_wide, rw_wide, _ = rt._compute_masked_routing(0, torch.randn((3, 12)), 2)
+        self.assertFalse(torch.isnan(rlg_wide).any())
+        self.assertTrue(torch.isfinite(rw_wide).all())
+
+        # 3. Connectome 3D & TRN: reject NaN/Inf/negative config, clamp extreme finite tau/beta, sanitize affinities
+        for bad_kw in (
+            dict(tau_matrix=float("inf")),
+            dict(tau_core=float("nan")),
+            dict(beta_trn_core=-0.5),
+            dict(beta_trn_core=float("inf")),
+            dict(diffuse_gain=float("nan")),
+        ):
+            with self.assertRaises(ValueError):
+                ThalamicGainConfig(**bad_kw)  # type: ignore[arg-type]
+
+        aff_bad = torch.full((1, 8, 4), float("nan"))
+        aff_bad[0, :, 0] = float("inf")
+        topo_san = Connectome3DTopology.from_laminar_mask(mask, probe_affinities=aff_bad, seed=1969)
+        ctrl_ext = ThalamicReticularController(
+            topo_san,
+            config=ThalamicGainConfig(tau_core=1e-30, tau_matrix=1e12, beta_trn_core=1e30),
+            mode=ThalamicGainMode.CORE_AUDITOR,
+        )
+        mod_ext = ctrl_ext.modulate_layer_logits(0, torch.randn((3, 8)) * 1e3)
+        self.assertFalse(torch.isnan(mod_ext).any())
+        self.assertFalse(torch.isposinf(mod_ext).any())
+
+        # 4. StatisticalPromotionGate rejects NaN/Inf thresholds
+        for bad_gate in (
+            dict(max_nullspace_kl=float("nan")),
+            dict(max_mtp_kl_spike=float("inf")),
+            dict(alpha_accept=float("nan")),
+        ):
+            with self.assertRaises(ValueError):
+                StatisticalPromotionGate(**bad_gate)  # type: ignore[arg-type]
+
+        # 5. ErrorBook malformed JSONL reload resilience & additional smuggling checks
+        with tempfile.TemporaryDirectory() as td:
+            eb = ErrorBook(td)
+            eb.record_diagnostic(
+                generation=0, split="SCREEN", track="arc_fluid_grid", lobe="SPATIAL_GRID",
+                rung=1, diagnostic_summary="ok", mutation_hash="h0", outcome="REGRESSION",
+            )
+            for bad_raw in ([], "str", 123, None, {}, {"generation": True}):
+                with self.assertRaises(ValueError):
+                    OpenDiagnosticEntry.from_dict(bad_raw)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    BlindAuditEntry.from_dict(bad_raw)  # type: ignore[arg-type]
+            eb.open_ledger_path.write_text("[1, 2, 3]\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                eb.reload()
+            self.assertEqual(len(eb.open_entries), 1)
+            for smuggle in ('File "secret.py", line 1', "prompt: leak", "task_id=1", "cand\x85x", "cand\x00x"):
+                with self.assertRaises(ValueError):
+                    eb.record_blind_audit(
+                        generation=0, rung=1, split="ACCEPT", candidate_id=smuggle,
+                        n00=1, n01=5, n10=0, n11=5, mid_p=0.015625, delta_score=0.2,
+                        reason_nullspace_kl=0.0, mtp_kl_spike=0.0, promoted=True,
+                    )
+
+        # 6. InductiveVennAbersCalibrator & HolisticTrajectoryCalibrator NaN/Inf defense
+        for bad_s in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                InductiveVennAbersCalibrator().fit([0.1, bad_s], [0, 1])
+            with self.assertRaises(ValueError):
+                InductiveVennAbersCalibrator().fit_summary([(0.5, bad_s, 1.0)])
+
+        ivap = InductiveVennAbersCalibrator().fit([0.1, 0.5, 0.9], [1, 1, 1])
+        nan_pred = ivap.predict(float("nan"))
+        self.assertEqual((nan_pred.p0, nan_pred.p1), (0.0, 1.0))
+        self.assertAlmostEqual(nan_pred.p_cal, 0.5, places=5)
+        for q in (float("-inf"), float("inf")):
+            qp = ivap.predict(q)
+            self.assertTrue(0.0 <= qp.p_cal <= 1.0)
+
+        cal = HolisticTrajectoryCalibrator()
+        r_nan = cal.calibrate_response(
+            SimpleNamespace(answer=42, confidence=float("nan"), abstained=False, used_tools=[], metadata={})
+        )
+        self.assertTrue(math.isfinite(r_nan.confidence) and 0.0 <= r_nan.confidence <= 1.0)
+        self.assertEqual(r_nan.answer, 42)
+
+
 if __name__ == "__main__":
     unittest.main()

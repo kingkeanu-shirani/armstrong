@@ -93,6 +93,10 @@ _FORBIDDEN_BLIND_SUBSTRINGS: Tuple[str, ...] = (
     "traceback",
     "stack_trace",
     "ground_truth",
+    'file "',
+    "prompt:",
+    "prompt=",
+    "task_id",
 )
 
 
@@ -152,9 +156,9 @@ def _validate_blind_string(value: Any, name: str) -> str:
             f"Anti-leakage violation: BlindAuditEntry.{name} length {len(value)} exceeds "
             f"max {MAX_BLIND_STRING_LEN} chars."
         )
-    if any(ch in value for ch in ("\n", "\r", "\u2028", "\u2029")):
+    if any(ch in value for ch in ("\n", "\r", "\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x00")):
         raise ValueError(
-            f"Anti-leakage violation: BlindAuditEntry.{name} must not contain newline/line-separator characters."
+            f"Anti-leakage violation: BlindAuditEntry.{name} must not contain newline/control characters."
         )
     lowered = value.lower()
     for forbidden in _FORBIDDEN_BLIND_SUBSTRINGS:
@@ -254,18 +258,38 @@ class OpenDiagnosticEntry:
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "OpenDiagnosticEntry":
+        if not isinstance(raw, dict):
+            raise ValueError(f"OpenDiagnosticEntry row must be a JSON object, got {type(raw).__name__}.")
+        required = (
+            "timestamp_utc",
+            "generation",
+            "split",
+            "track",
+            "lobe",
+            "rung",
+            "failure_signature",
+            "diagnostic_summary",
+            "mutation_hash",
+            "outcome",
+        )
+        missing = [k for k in required if k not in raw]
+        if missing:
+            raise ValueError(f"OpenDiagnosticEntry missing required field(s): {missing}.")
+        gen = _validate_non_bool_int(raw["generation"], "generation", min_value=0)
+        rung = _validate_non_bool_int(raw["rung"], "rung", min_value=0)
+        ttl = _validate_non_bool_int(raw.get("tabu_ttl", 3), "tabu_ttl", min_value=0)
         return cls(
             timestamp_utc=str(raw["timestamp_utc"]),
-            generation=int(raw["generation"]),
+            generation=gen,
             split=str(raw["split"]),
             track=str(raw["track"]),
             lobe=str(raw["lobe"]),
-            rung=int(raw["rung"]),
+            rung=rung,
             failure_signature=str(raw["failure_signature"]),
             diagnostic_summary=str(raw["diagnostic_summary"]),
             mutation_hash=str(raw["mutation_hash"]),
             outcome=str(raw["outcome"]),
-            tabu_ttl=int(raw.get("tabu_ttl", 3)),
+            tabu_ttl=ttl,
         )
 
 
@@ -351,7 +375,12 @@ class BlindAuditEntry:
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "BlindAuditEntry":
+        if not isinstance(raw, dict):
+            raise ValueError(f"BlindAuditEntry row must be a JSON object, got {type(raw).__name__}.")
         _assert_clean_blind_kwargs(raw)
+        missing = sorted(_ALLOWED_BLIND_KEYS - set(raw.keys()))
+        if missing:
+            raise ValueError(f"BlindAuditEntry missing required field(s): {missing}.")
         return cls(
             timestamp_utc=raw["timestamp_utc"],
             generation=raw["generation"],
