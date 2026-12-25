@@ -3295,6 +3295,11 @@ def run_proof2_verification(args: argparse.Namespace) -> Dict[str, Any]:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+    else:
+        del pruned_substrate
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     delta_tool_vs_closed = round(
         float(neuromorphic_tool_pruned["overall"]) - float(closed_book_pruned["overall"]),

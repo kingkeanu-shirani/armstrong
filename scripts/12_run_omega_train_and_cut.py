@@ -1054,6 +1054,7 @@ def run_stage3_omega_verification(
     enable_connectome: bool = False,
     sentinel_thresholds: Optional[str] = None,
     save_trained_checkpoint: Optional[Path] = None,
+    reload_substrate_after: bool = True,
 ) -> Dict[str, Any]:
     """
     Stage 3: Executes Proof-2 closed-book vs. Ghost-interrupted neuromorphic arm PLUS
@@ -1099,7 +1100,23 @@ def run_stage3_omega_verification(
         if enable_connectome:
             proof2_argv.append("--enable-connectome")
         proof2_args = proof2_mod.parse_args(proof2_argv)
-        full_report = proof2_mod.run_proof2_verification(proof2_args)
+
+        # Offload in-process Stage-2 weights from GPU VRAM before Proof-2 loads stage2_ckpt_dir
+        # so an 80 GB H100 never holds two 42.7 GiB copies simultaneously.
+        offloaded_to_cpu = False
+        if device.type == "cuda":
+            substrate.model.to("cpu")
+            offloaded_to_cpu = True
+            gc.collect()
+            torch.cuda.empty_cache()
+        try:
+            full_report = proof2_mod.run_proof2_verification(proof2_args)
+        finally:
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if offloaded_to_cpu and reload_substrate_after:
+                substrate.model.to(device)
     else:
         if save_trained_checkpoint is not None:
             _stage_substrate_to_dir(
@@ -1955,6 +1972,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 if getattr(args, "save_trained_checkpoint", None)
                 else None
             ),
+            reload_substrate_after=run_gen2_gen3,
         )
 
         # Stage 4 — Optional Gen-2 (~11.8B) & Gen-3 (~9B) Iterative CHAP + SVD + Distillation + Packing
