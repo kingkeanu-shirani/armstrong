@@ -682,9 +682,11 @@ def _audit_weight_mutation(
         bb_set = set(topology.experts_in_lobe(l_idx, FunctionalLobe.SHARED_BACKBONE))
         for name, param in mlp.named_parameters():
             if name.startswith(("shared_expert", "gate")):
-                max_bb = max(max_bb, float((param.detach() - layer_snap[name]).abs().max().item()))
+                ref_p = layer_snap[name].to(device=param.device, dtype=param.dtype)
+                max_bb = max(max_bb, float((param.detach() - ref_p).abs().max().item()))
         for eid, key, tensor in _iter_expert_param_slices(mlp):
-            ref = layer_snap[key][eid] if key in ("experts.gate_up_proj", "experts.down_proj") else layer_snap[key]
+            ref_cpu = layer_snap[key][eid] if key in ("experts.gate_up_proj", "experts.down_proj") else layer_snap[key]
+            ref = ref_cpu.to(device=tensor.device, dtype=tensor.dtype)
             diff = float((tensor.detach() - ref).abs().max().item())
             if eid in target_set:
                 max_t = max(max_t, diff)
@@ -728,7 +730,13 @@ def _make_random_null_interceptor(
         z_tilde = z_raw / tau_core
 
         lobe_masks = controller._layer_lobe_masks.get(layer_idx)
-        inh_m = rand_masks.get(layer_idx)
+        inh_m_raw = rand_masks.get(layer_idx)
+        num_e_cur = int(orig_shape[-1])
+        inh_m = (
+            controller._align_lobe_mask(inh_m_raw, num_e_cur, z_raw.device)
+            if inh_m_raw is not None
+            else None
+        )
         if lobe_masks is not None and inh_m is not None and inh_m.any() and beta_eff > 0.0:
             e_lobes, z_std = controller._compute_lobe_energies(z_raw, lobe_masks)
             scale = torch.clamp(z_std / tau_core, min=1.0).unsqueeze(-1)
@@ -736,13 +744,15 @@ def _make_random_null_interceptor(
             e_star = torch.maximum(e_lobes[:, PLASTIC_LOBES.index(probe_lobe)], e_max) + controller.config.core_override_drive
             gap = F.relu(e_star - torch.nan_to_num(e_lobes, neginf=0.0).mean(dim=-1))
             z_tilde = z_tilde.clone()
-            z_tilde[:, inh_m.to(device=z_raw.device)] -= beta_eff * gap.unsqueeze(-1) * scale
+            z_tilde[:, inh_m] -= beta_eff * gap.unsqueeze(-1) * scale
 
-        add_m = controller._build_additive_mask(layer_idx, int(orig_shape[-1]), router_logits.device)
+        add_m = controller._build_additive_mask(layer_idx, num_e_cur, router_logits.device)
         z_out = _apply_reap_renormalization(z_tilde, add_m, controller.config.renormalize_surviving)
-        if lobe_masks is not None and lobe_masks[target_lobe].any():
-            probs = F.softmax(z_out.detach(), dim=-1)
-            mass_sink.append(float(probs[:, lobe_masks[target_lobe].to(device=probs.device)].sum(dim=-1).mean().item()))
+        if lobe_masks is not None:
+            tgt_m = controller._align_lobe_mask(lobe_masks[target_lobe], num_e_cur, z_out.device)
+            if tgt_m.any():
+                probs = F.softmax(z_out.detach(), dim=-1)
+                mass_sink.append(float(probs[:, tgt_m].sum(dim=-1).mean().item()))
         return z_out.reshape(orig_shape).to(dtype=router_logits.dtype)
 
     return _intercept
@@ -777,7 +787,7 @@ def _collect_regime_outputs(
                 dest[lb] = []
                 for batch in batches:
                     controller.reset_telemetry()
-                    dest[lb].append(_forward_logits(substrate.model, batch).detach().clone())
+                    dest[lb].append(_forward_logits(substrate.model, batch).detach().cpu().clone())
                     masses[regime].extend(m.get(target_lobe, 0.0) for m in controller.latest_lobe_mass.values())
 
         for lb, batches in off_probes.items():
@@ -786,7 +796,7 @@ def _collect_regime_outputs(
                 draw_seed = int(seed) + 10007 * (draw + 1) + 97 * PLASTIC_LOBES.index(lb)
                 fn = _make_random_null_interceptor(controller, lb, target_lobe, draw_seed, masses["random_null"])
                 substrate.attach_router_hooks(interceptor=fn)
-                out_null[lb].append([_forward_logits(substrate.model, b).detach().clone() for b in batches])
+                out_null[lb].append([_forward_logits(substrate.model, b).detach().cpu().clone() for b in batches])
 
     return out_bal, out_core, out_null, {k: float(sum(v) / max(len(v), 1)) for k, v in masses.items()}
 
@@ -816,7 +826,8 @@ def measure_cross_lobe_drift(
         raise ValueError("probe_inputs_by_lobe must include at least one off-lobe plastic lobe.")
 
     moe_blocks = substrate.discover_moe_blocks()
-    snaps = {l_idx: {n: p.detach().clone() for n, p in mlp.named_parameters()} for l_idx, mlp, _ in moe_blocks}
+    # Offload snapshots to host CPU RAM so 22.89B BF16 checkpoints never duplicate 38+ GiB on cuda:0
+    snaps = {l_idx: {n: p.detach().cpu().clone() for n, p in mlp.named_parameters()} for l_idx, mlp, _ in moe_blocks}
     prev_state = (controller.mode, controller.active_lobe_override, controller.isolated_lobes)
 
     try:
@@ -834,7 +845,7 @@ def measure_cross_lobe_drift(
         with torch.no_grad():
             for l_idx, mlp, _ in moe_blocks:
                 for n, p in mlp.named_parameters():
-                    p.data.copy_(snaps[l_idx][n])
+                    p.data.copy_(snaps[l_idx][n].to(device=p.device, dtype=p.dtype))
         controller.set_mode(prev_state[0])
         controller.set_active_lobe_override(prev_state[1])
         controller.set_isolated_lobes(prev_state[2])
