@@ -88,6 +88,22 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "OpenDiagnosticEntry": ("armstrong.rsi.error_book", "OpenDiagnosticEntry"),
     "BlindAuditEntry": ("armstrong.rsi.error_book", "BlindAuditEntry"),
     "ErrorBook": ("armstrong.rsi.error_book", "ErrorBook"),
+    # airgap_guard (v0.7.0 air-gapped execution guard)
+    "AirGapViolationError": ("armstrong.rsi.airgap_guard", "AirGapViolationError"),
+    "AirGapReport": ("armstrong.rsi.airgap_guard", "AirGapReport"),
+    "AirGappedExecutionGuard": ("armstrong.rsi.airgap_guard", "AirGappedExecutionGuard"),
+    "is_airgap_active": ("armstrong.rsi.airgap_guard", "is_airgap_active"),
+    "build_airgapped_subprocess_env": ("armstrong.rsi.airgap_guard", "build_airgapped_subprocess_env"),
+    "assert_safe_airgap_command": ("armstrong.rsi.airgap_guard", "assert_safe_airgap_command"),
+    # endogenous_rsi_runner (v0.7.0 4-rung endogenous RSI)
+    "RsiRung": ("armstrong.rsi.endogenous_rsi_runner", "RsiRung"),
+    "cosine_annealed_l0_budget": ("armstrong.rsi.endogenous_rsi_runner", "cosine_annealed_l0_budget"),
+    "topology_to_lobe_map": ("armstrong.rsi.endogenous_rsi_runner", "topology_to_lobe_map"),
+    "EndogenousRsiConfig": ("armstrong.rsi.endogenous_rsi_runner", "EndogenousRsiConfig"),
+    "EndogenousEditProposal": ("armstrong.rsi.endogenous_rsi_runner", "EndogenousEditProposal"),
+    "GenerationOutcome": ("armstrong.rsi.endogenous_rsi_runner", "GenerationOutcome"),
+    "EndogenousCampaignResult": ("armstrong.rsi.endogenous_rsi_runner", "EndogenousCampaignResult"),
+    "EndogenousRsiRunner": ("armstrong.rsi.endogenous_rsi_runner", "EndogenousRsiRunner"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())
