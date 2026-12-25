@@ -1774,5 +1774,142 @@ class TestRing0IntegrityAndFirewallCompatibility(unittest.TestCase):
                 verified = verify_integrity(m_path, repo_root=WORKTREE_ROOT)
                 self.assertEqual(len(verified), 4)
 
+
+class TestBoundedBayesianFrontierGraphV070(unittest.TestCase):
+    def test_bounded_bayesian_active_pool_invariants_and_evolve_block(self) -> None:
+        from armstrong.rsi.agi_gauntlet import InteractiveFrontierEnv
+        from armstrong.rsi.evolve_engine import EvolveBlockParser
+        from armstrong.runtime.frontier_graph import (
+            FrontierGraph,
+            MAX_DP_STATES_VISITED,
+            MAX_SHORT_HORIZON_REM,
+            MAX_STEP_DECISION_SEC,
+        )
+
+        # 1. Verify hard anti-hang caps clamp any oversized parameters
+        fg_clamped = FrontierGraph(
+            num_actions=24,
+            max_dp_horizon=99,
+            max_dp_states=999_999,
+            max_step_budget_sec=10.0,
+        )
+        self.assertLessEqual(fg_clamped.max_dp_horizon, MAX_SHORT_HORIZON_REM)
+        self.assertEqual(fg_clamped.max_dp_horizon, 4)
+        self.assertLessEqual(fg_clamped.max_dp_states, MAX_DP_STATES_VISITED)
+        self.assertEqual(fg_clamped.max_dp_states, 256)
+        self.assertLessEqual(fg_clamped.max_step_budget_sec, MAX_STEP_DECISION_SEC)
+
+        # Verify large action space short-horizon DP respects <=256 states and <50ms/step
+        k0_big = fg_clamped.reset_episode({"state_hash": "s0", "zone": "chamber_0", "inventory_size": 0})
+        k1_big, _ = fg_clamped.record_transition(
+            k0_big, 0, {"state_hash": "s1", "zone": "chamber_1", "inventory_size": 1}
+        )
+        fg_clamped._steps_remaining = 4
+        t_dec = time.perf_counter()
+        chosen_big = fg_clamped.select_local_frontier_action(k1_big)
+        dec_elapsed = time.perf_counter() - t_dec
+        self.assertIsNotNone(chosen_big)
+        self.assertLessEqual(fg_clamped.last_dp_states_visited, 256)
+        self.assertLess(dec_elapsed, 0.05)
+
+        # 2. Verify 4-tier active-pool invariants:
+        #    - _last_entry_action preserved across no-ops
+        #    - segment_staleness resets to 0 on new max depth
+        #    - proven-active backtracker ranks strictly above 1-hit & 2-hit noops
+        env_bt = InteractiveFrontierEnv(
+            num_actions=7,
+            step_budget=16,
+            progress_actions=[0, 2, 1],
+            noop_actions=[3, 4],
+            trap_actions=[5, 6],
+            backtrack_actions=[1],
+            state_salt="v070_bounded_bayes_invariants",
+        )
+        g = FrontierGraph(num_actions=env_bt.num_actions)
+        k0 = g.reset_episode(env_bt.reset())
+        k1, kind1 = g.record_transition(k0, 0, env_bt.step(0))
+        self.assertEqual(kind1, "progress")
+        self.assertEqual(g._last_entry_action, 0)
+        self.assertEqual(g.segment_staleness(), 0)
+
+        k1_same, kind_noop = g.record_transition(k1, 3, env_bt.step(3))
+        self.assertEqual(kind_noop, "noop")
+        self.assertEqual(k1_same, k1)
+        self.assertEqual(g._last_entry_action, 0)
+
+        k0_back, kind_reg = g.record_transition(k1, 1, env_bt.step(1))
+        self.assertEqual(kind_reg, "regress")
+        self.assertEqual(k0_back, k0)
+        k1_re, _ = g.record_transition(k0_back, 0, env_bt.step(0))
+        k2, kind2 = g.record_transition(k1_re, 2, env_bt.step(2))
+        self.assertEqual(kind2, "progress")
+        self.assertEqual(g.segment_staleness(), 0)
+
+        g.action_noop_states[4].update({k0, k1})
+        g.action_try_count[4] = 2
+        key_bt_active = g._action_curiosity_key(1, node_key=k2)
+        key_1hit_noop = g._action_curiosity_key(3, node_key=k2)
+        key_2hit_noop = g._action_curiosity_key(4, node_key=k2)
+        self.assertGreater(key_bt_active, key_1hit_noop)
+        self.assertGreater(key_1hit_noop, key_2hit_noop)
+
+        # 3. Verify EVOLVE-BLOCK-START: frontier_curiosity_key intact for EvolveBlockParser & AST < 10k
+        fg_path = WORKTREE_ROOT / "src" / "armstrong" / "runtime" / "frontier_graph.py"
+        fg_src = fg_path.read_text(encoding="utf-8")
+        blocks = EvolveBlockParser.parse_source(fg_src)
+        self.assertIn("frontier_curiosity_key", [b.block_id for b in blocks])
+        ast_nodes = sum(1 for _ in ast.walk(ast.parse(fg_src, filename=str(fg_path))))
+        self.assertLess(ast_nodes, 10_000)
+
+    def test_bounded_bayesian_frontier_graph_speed_and_open_seed_accuracy(self) -> None:
+        from armstrong.rsi.agi_gauntlet import (
+            CALIBRATION_VAL_SEED,
+            OPEN_DEV_SEED,
+            InteractiveFrontierEnv,
+            _generate_env_task,
+        )
+        from armstrong.runtime.frontier_graph import FrontierGraph
+
+        t0 = time.perf_counter()
+        max_dp_seen = 0
+        max_step_sec = 0.0
+        total_envs = 0
+
+        def _eval_split(seed: int, sub_seed: int, count: int) -> float:
+            nonlocal max_dp_seen, max_step_sec, total_envs
+            passed = 0
+            for idx in range(count):
+                task = _generate_env_task(seed, sub_seed, idx)
+                env = InteractiveFrontierEnv.from_spec(task._ground_truth["env_spec"])
+                g = FrontierGraph(num_actions=env.num_actions)
+                res = g.solve_interactive_env(env)
+                total_envs += 1
+                max_dp_seen = max(max_dp_seen, g.max_dp_states_visited)
+                max_step_sec = max(max_step_sec, g.max_decision_elapsed_sec)
+                if res.goal_reached:
+                    passed += 1
+            return passed / float(count)
+
+        dev_2027_12 = _eval_split(OPEN_DEV_SEED, 0, 12)
+        dev_2027_24 = _eval_split(OPEN_DEV_SEED, 0, 24)
+        cal_2028_12 = _eval_split(CALIBRATION_VAL_SEED, 0, 12)
+        cal_2028_24 = _eval_split(CALIBRATION_VAL_SEED, 0, 24)
+        multi_2027 = [_eval_split(OPEN_DEV_SEED, ss, 12) for ss in (0, 1, 2)]
+        elapsed = time.perf_counter() - t0
+
+        # Strictly improves over 0.750 incumbent on seed=2027 (per_track=12) with 0 regressions on 2028
+        self.assertGreater(dev_2027_12, 0.75)
+        self.assertGreaterEqual(dev_2027_24, 0.833)
+        self.assertGreaterEqual(sum(multi_2027) / len(multi_2027), 0.86)
+        self.assertGreaterEqual(cal_2028_12, 1.0)
+        self.assertGreaterEqual(cal_2028_24, 0.916)
+
+        # Anti-hang guarantees: >= 50 envs solved in < 2.0s, <= 256 DP states, < 50 ms per step
+        self.assertGreaterEqual(total_envs, 50)
+        self.assertLess(elapsed, 2.0)
+        self.assertLessEqual(max_dp_seen, 256)
+        self.assertLess(max_step_sec, 0.05)
+
+
 if __name__ == "__main__":
     unittest.main()

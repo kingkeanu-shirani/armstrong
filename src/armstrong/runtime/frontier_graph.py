@@ -23,6 +23,7 @@ from collections import deque
 from dataclasses import dataclass, field
 import hashlib
 import json
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
@@ -30,6 +31,12 @@ UNKNOWN: int = -1
 BLOCKED_NOOP: str = "__NOOP__"
 BLOCKED_TRAP: str = "__TRAP__"
 BLOCKED_REGRESS: str = "__REGRESS__"
+
+# Strict anti-hang caps for short-horizon Bayesian action-outcome DP
+MAX_SHORT_HORIZON_REM: int = 4
+MAX_DP_STATES_VISITED: int = 256
+MAX_DP_CANDIDATES: int = 6
+MAX_STEP_DECISION_SEC: float = 0.05
 
 _VOLATILE_OBS_KEYS: Set[str] = {
     "step",
@@ -152,10 +159,22 @@ class FrontierGraph:
     transition divergence, and plans shortest safe BFS paths to maximum-curiosity frontiers.
     """
 
-    def __init__(self, num_actions: int) -> None:
+    def __init__(
+        self,
+        num_actions: int,
+        *,
+        curiosity_tiebreak_mode: str = "default",
+        max_dp_horizon: int = MAX_SHORT_HORIZON_REM,
+        max_dp_states: int = MAX_DP_STATES_VISITED,
+        max_step_budget_sec: float = MAX_STEP_DECISION_SEC,
+    ) -> None:
         if num_actions < 1:
             raise ValueError("num_actions must be >= 1.")
         self.num_actions = int(num_actions)
+        self.curiosity_tiebreak_mode = str(curiosity_tiebreak_mode or "default")
+        self.max_dp_horizon: int = max(0, min(int(max_dp_horizon), MAX_SHORT_HORIZON_REM))
+        self.max_dp_states: int = max(1, min(int(max_dp_states), MAX_DP_STATES_VISITED))
+        self.max_step_budget_sec: float = min(max(float(max_step_budget_sec), 1e-4), MAX_STEP_DECISION_SEC)
         self.nodes: Dict[str, FrontierNode] = {}
         self.start_key: Optional[str] = None
         self.start_obs_hash: Optional[str] = None
@@ -163,8 +182,10 @@ class FrontierGraph:
         # Global action diagnostics across discovered states
         self.global_trap_actions: Set[int] = set()
         self.action_noop_states: Dict[int, Set[str]] = {a: set() for a in range(self.num_actions)}
+        self.action_safe_depth_noops: Dict[int, Set[str]] = {a: set() for a in range(self.num_actions)}
         self.action_progress_count: Dict[int, int] = {a: 0 for a in range(self.num_actions)}
         self.action_regress_count: Dict[int, int] = {a: 0 for a in range(self.num_actions)}
+        self.action_lateral_count: Dict[int, int] = {a: 0 for a in range(self.num_actions)}
         self.action_try_count: Dict[int, int] = {a: 0 for a in range(self.num_actions)}
 
         # Latent-state splitting ledger (maps obs_hash -> list of known distinguishing action tags)
@@ -172,10 +193,25 @@ class FrontierGraph:
         self.latent_splits: int = 0
         self.noops_detected: int = 0
 
-        # Active episode latent trajectory
+        # Active episode latent trajectory & clean entry-action tracking (preserved across no-ops)
         self._episode_actions: List[int] = []
         self._active_latent_tag: str = ""
         self._current_key: Optional[str] = None
+        self._node_entry_action: Dict[str, int] = {}
+        self._last_entry_action: Optional[int] = None
+        self._steps_remaining: int = 64
+
+        # Measurable Explore-Exploit no-progress segment staleness tracking (S_t = c_t + e_t + n_t)
+        self._max_depth_seen: int = 0
+        self._max_inv_seen: int = 0
+        self._seg_nodes: Set[str] = set()
+        self._seg_edge_counts: Dict[Tuple[str, str], int] = {}
+        self._seg_node_counts: Dict[str, int] = {}
+
+        # Bounded DP telemetry
+        self.last_dp_states_visited: int = 0
+        self.max_dp_states_visited: int = 0
+        self.max_decision_elapsed_sec: float = 0.0
 
     def _ensure_node(
         self,
@@ -208,16 +244,38 @@ class FrontierGraph:
                 node.inventory_hint = inventory_hint
         return node
 
+    def _reset_no_progress_segment(self, anchor_key: str) -> None:
+        self._seg_nodes = {anchor_key}
+        self._seg_edge_counts = {}
+        self._seg_node_counts = {anchor_key: 1}
+
+    def segment_staleness(self) -> int:
+        """
+        Computes explore-exploit cyclomatic + repeat staleness ``S_t = c_t + e_t + n_t``
+        since the most recent max-depth or inventory progress event.
+        """
+        v_cnt = len(self._seg_nodes)
+        e_cnt = len(self._seg_edge_counts)
+        c_t = max(e_cnt - v_cnt + 1, 0) if v_cnt > 0 else 0
+        e_t = sum(max(m - 2, 0) for m in self._seg_edge_counts.values())
+        n_t = sum(max(c - 2, 0) for c in self._seg_node_counts.values())
+        return c_t + e_t + n_t
+
     def reset_episode(self, initial_obs: Any) -> str:
         """Registers episode start observation and resets current latent trace."""
         obs_h = canonical_obs_hash(initial_obs)
+        inv0 = _obs_inventory(initial_obs)
         self._episode_actions = []
         self._active_latent_tag = ""
-        node = self._ensure_node(obs_h, latent_tag="", depth=0, inventory_hint=_obs_inventory(initial_obs))
+        self._last_entry_action = None
+        node = self._ensure_node(obs_h, latent_tag="", depth=0, inventory_hint=inv0)
         if self.start_key is None:
             self.start_key = node.node_key
             self.start_obs_hash = obs_h
         self._current_key = node.node_key
+        if inv0 > self._max_inv_seen:
+            self._max_inv_seen = inv0
+        self._reset_no_progress_segment(node.node_key)
         return node.node_key
 
     def _distinguishing_tag(self, prev_actions: Sequence[int]) -> str:
@@ -297,17 +355,24 @@ class FrontierGraph:
             src_node.transitions[action_id] = self.start_key
             self._episode_actions = []
             self._active_latent_tag = ""
+            self._last_entry_action = None
             assert self.start_key is not None
             self._current_key = self.start_key
+            self._seg_nodes.add(self.start_key)
+            self._seg_node_counts[self.start_key] = self._seg_node_counts.get(self.start_key, 0) + 1
             return self.start_key, "trap"
 
-        # 3. Classify dead self-loop (s' == s)
+        # 3. Classify dead self-loop (s' == s) — NEVER overwrite _last_entry_action on no-ops!
         if next_obs_h == src_node.obs_hash and not _obs_goal_reached(next_obs):
             self.noops_detected += 1
             self.action_noop_states[action_id].add(src_key)
+            if src_node.depth > 0:
+                self.action_safe_depth_noops[action_id].add(src_key)
             src_node.blocked_actions[action_id] = BLOCKED_NOOP
             src_node.transitions[action_id] = src_key
             self._current_key = src_key
+            self._seg_nodes.add(src_key)
+            self._seg_node_counts[src_key] = self._seg_node_counts.get(src_key, 0) + 1
             return src_key, "noop"
 
         # 4. Resolve destination node (keeping current latent tag if non-empty & not reset)
@@ -319,7 +384,12 @@ class FrontierGraph:
             src_node.blocked_actions[action_id] = BLOCKED_REGRESS
             src_node.transitions[action_id] = dst_node.node_key
             self.action_regress_count[action_id] = self.action_regress_count.get(action_id, 0) + 1
+            self._last_entry_action = action_id
             self._current_key = dst_node.node_key
+            edge = (src_key, dst_node.node_key) if src_key <= dst_node.node_key else (dst_node.node_key, src_key)
+            self._seg_nodes.add(dst_node.node_key)
+            self._seg_edge_counts[edge] = self._seg_edge_counts.get(edge, 0) + 1
+            self._seg_node_counts[dst_node.node_key] = self._seg_node_counts.get(dst_node.node_key, 0) + 1
             return dst_node.node_key, "regress"
 
         dst_node = self._ensure_node(
@@ -331,15 +401,27 @@ class FrontierGraph:
         src_node.transitions[action_id] = dst_node.node_key
         if dst_node.depth > src_node.depth or _obs_goal_reached(next_obs):
             self.action_progress_count[action_id] = self.action_progress_count.get(action_id, 0) + 1
+            self._node_entry_action[dst_node.node_key] = action_id
             kind = "progress"
         elif dst_node.depth < src_node.depth:
             src_node.blocked_actions[action_id] = BLOCKED_REGRESS
             self.action_regress_count[action_id] = self.action_regress_count.get(action_id, 0) + 1
             kind = "regress"
         else:
+            self.action_lateral_count[action_id] = self.action_lateral_count.get(action_id, 0) + 1
             kind = "lateral"
 
+        self._last_entry_action = action_id
         self._current_key = dst_node.node_key
+        if dst_node.depth > self._max_depth_seen or next_inv > self._max_inv_seen:
+            self._max_depth_seen = max(self._max_depth_seen, dst_node.depth)
+            self._max_inv_seen = max(self._max_inv_seen, next_inv)
+            self._reset_no_progress_segment(dst_node.node_key)
+        else:
+            edge = (src_key, dst_node.node_key) if src_key <= dst_node.node_key else (dst_node.node_key, src_key)
+            self._seg_nodes.add(dst_node.node_key)
+            self._seg_edge_counts[edge] = self._seg_edge_counts.get(edge, 0) + 1
+            self._seg_node_counts[dst_node.node_key] = self._seg_node_counts.get(dst_node.node_key, 0) + 1
         return dst_node.node_key, kind
 
     def unknown_actions(self, node_key: str) -> List[int]:
@@ -354,44 +436,254 @@ class FrontierGraph:
         ]
 
     # EVOLVE-BLOCK-START: frontier_curiosity_key
-    def _action_curiosity_key(self, action_id: int, last_action: Optional[int] = None) -> Tuple[int, int, int, int, int]:
+    def _action_posterior_profile(
+        self,
+        action_id: int,
+        *,
+        depth: int = 0,
+        entry_action: Optional[int] = None,
+    ) -> Tuple[float, float, List[Tuple[float, int]], int, int, int, int, int]:
         """
-        Ranks unexplored actions at a frontier node (higher tuple = higher priority):
-          1. Push confirmed global no-ops (self-looped in >=2 states with 0 active transitions)
-             to the very back (Tycho ``joint_noop`` pruning).
-          2. Deprioritize actions already known to cause costly backtracks/regressions.
-          3. Maximize epistemic curiosity: prefer completely untried actions (``try_count == 0``)
-             and fewer self-loops (``-noop_cnt``).
-          4. Among actions with equal self-loop history, prefer proven-active non-repeating
-             actions before repeating the immediately preceding entry action.
+        Computes the 4-tier Bayesian active-pool posterior weight and expected failure
+        recovery cost ``(weight, c_fail, cost_dist, active_hits, noop_cnt, try_cnt,
+        safe_at_depth, is_entry)`` for an unexplored action at ``depth``.
+
+        4-Tier Active-Pool Ranking (never locks out proven-active actions):
+          - Tier 0/1: Proven Active actions (``active_hits > 0``, including earlier-stage
+            backtrackers, ordered by safe non-regressing -> untested entry -> regressing)
+            and shallow-depth globally Untried actions (``try_cnt == 0`` with early trap
+            screening Value-of-Information at ``depth <= 1``).
+          - Tier 2: 1-hit No-op actions (``noop_cnt == 1, active_hits == 0``), empirically
+            proven non-traps (cost ~1 step) that outrank high-trap-risk untried actions
+            at ``depth >= 2``.
+          - Tier 3: Confirmed Global No-ops (``noop_cnt >= 2, active_hits == 0``),
+            exponentially down-weighted by ``(1 - theta)^noop_cnt``.
         """
         noop_cnt = len(self.action_noop_states.get(action_id, set()))
         prog_hits = self.action_progress_count.get(action_id, 0)
         reg_hits = self.action_regress_count.get(action_id, 0)
-        active_hits = prog_hits + reg_hits
-        is_untried = 1 if self.action_try_count.get(action_id, 0) == 0 else 0
-        suspected_global_noop = 1 if (noop_cnt >= 2 and active_hits == 0) else 0
-        known_backtrack = 1 if (reg_hits > 0 and prog_hits == 0) else 0
-        is_repeat_entry = 1 if (last_action is not None and action_id == last_action) else 0
+        lat_hits = self.action_lateral_count.get(action_id, 0)
+        active_hits = prog_hits + reg_hits + lat_hits
+        try_cnt = self.action_try_count.get(action_id, 0)
+        is_entry = 1 if (entry_action is not None and action_id == entry_action) else 0
+        safe_at_depth = 1 if len(self.action_safe_depth_noops.get(action_id, set())) > 0 else 0
+
+        n_known_traps = len(self.global_trap_actions)
+        n_known_active = sum(
+            1
+            for x in range(self.num_actions)
+            if (
+                self.action_progress_count.get(x, 0)
+                + self.action_regress_count.get(x, 0)
+                + self.action_lateral_count.get(x, 0)
+            )
+            > 0
+        )
+        n_known_reg = sum(1 for x in range(self.num_actions) if self.action_regress_count.get(x, 0) > 0)
+        n_tried = sum(1 for x in range(self.num_actions) if self.action_try_count.get(x, 0) > 0)
+        n_untried = max(1, self.num_actions - n_tried)
+
+        v_est = max(float(n_known_active), 0.5 * self.num_actions)
+        theta = 1.0 / max(v_est, 2.0)
+        p_back_prior = 0.05 if n_known_reg > 0 else (1.0 / max(v_est, 2.0))
+
+        exp_traps_total = max(1.0, 0.25 * self.num_actions)
+        t_rem = max(0.10, exp_traps_total - n_known_traps)
+        g_rem = max(1.5, 0.28 * self.num_actions)
+        v_rem = max(0.35, v_est - n_known_active)
+
+        if active_hits > 0:
+            weight = 1.0
+            if depth == 0 or safe_at_depth:
+                c_fail = 1.0
+                cost_dist = [(1.0, 1)]
+            elif reg_hits > 0:
+                c_fail = 2.0
+                cost_dist = [(1.0, 2)]
+            else:
+                pb = min(0.85, p_back_prior * (1.35 if (is_entry and depth >= 2 and n_known_reg == 0) else 0.7))
+                c_fail = 1.0 + pb
+                cost_dist = [(1.0 - pb, 1), (pb, 2)]
+        elif try_cnt == 0:
+            p_trap = min(0.65, t_rem / max(n_untried, 1))
+            p_act = (1.0 - p_trap) * (v_rem / max(v_rem + g_rem, 1e-6))
+            p_back = (p_act * p_back_prior) if depth >= 1 else 0.0
+            p_noop_f = max(0.0, 1.0 - p_trap - p_back)
+            norm_f = max(p_noop_f + p_back + p_trap, 1e-9)
+            if depth == 1:
+                weight = p_act * 1.65
+                c_fail = 1.0 + 0.5 * p_trap + p_back
+            else:
+                weight = p_act
+                c_fail = 1.0 + p_trap * depth + p_back
+            cost_dist = [
+                (p_noop_f / norm_f, 1),
+                (p_back / norm_f, 2),
+                (p_trap / norm_f, 1 + depth),
+            ]
+        else:
+            like_act = (1.0 - theta) ** noop_cnt
+            p_act = (v_rem * like_act) / (v_rem * like_act + g_rem)
+            weight = p_act
+            if depth == 0 or safe_at_depth:
+                c_fail = 1.0
+                cost_dist = [(1.0, 1)]
+            else:
+                pb = p_act * p_back_prior
+                c_fail = 1.0 + pb
+                cost_dist = [(1.0 - pb, 1), (pb, 2)]
+
+        return weight, c_fail, cost_dist, active_hits, noop_cnt, try_cnt, safe_at_depth, is_entry
+
+    def _action_curiosity_key(
+        self,
+        action_id: int,
+        last_action: Optional[int] = None,
+        *,
+        node_key: Optional[str] = None,
+    ) -> Tuple[float, int, int, int, int]:
+        """
+        Smith's-Rule Bayesian 4-tier active-pool curiosity ranking (higher tuple = higher
+        priority). Never locks out proven-active actions behind 1-hit/2-hit no-ops while
+        deprioritizing confirmed global no-ops and high-replay-cost traps at deeper stages.
+        """
+        depth = self.nodes[node_key].depth if (node_key is not None and node_key in self.nodes) else 0
+        entry_act = (
+            self._node_entry_action.get(node_key, self._last_entry_action)
+            if node_key is not None
+            else (last_action if last_action is not None else self._last_entry_action)
+        )
+        weight, c_fail, _, active_hits, _, try_cnt, safe_at_depth, is_entry = self._action_posterior_profile(
+            action_id,
+            depth=depth,
+            entry_action=entry_act,
+        )
+        score = weight if self._steps_remaining <= 1 else (weight / max(c_fail, 1e-6))
+        if self.curiosity_tiebreak_mode == "anti_repeat" and is_entry:
+            score *= 0.92
         return (
-            -suspected_global_noop,
-            -known_backtrack,
-            -noop_cnt,
-            is_untried + (1 if prog_hits > 0 and not is_repeat_entry else 0),
-            -is_repeat_entry,
+            round(score, 6),
+            1 if active_hits > 0 else 0,
+            safe_at_depth,
+            -is_entry,
+            -try_cnt,
         )
     # EVOLVE-BLOCK-END
 
     def select_local_frontier_action(self, node_key: str) -> Optional[int]:
-        """Selects the highest-curiosity ``UNKNOWN`` action at ``node_key``, or ``None``."""
+        """
+        Selects the highest-value ``UNKNOWN`` action at ``node_key`` using Smith's-Rule
+        Bayesian 4-tier active-pool ranking, upgraded to strictly bounded short-horizon
+        Bayesian search DP when ``2 <= steps_remaining <= max_dp_horizon`` (hard-capped at
+        ``rem <= 4``, ``<= 256`` visited DP states, and ``< 50 ms`` per decision step).
+        """
         unknowns = self.unknown_actions(node_key)
         if not unknowns:
             return None
-        last_act = self._episode_actions[-1] if self._episode_actions else None
-        return max(
+
+        t0 = time.perf_counter()
+        depth = self.nodes[node_key].depth
+        rem = self._steps_remaining
+        entry_act = self._node_entry_action.get(node_key, self._last_entry_action)
+
+        if (
+            self.max_dp_horizon >= 2
+            and 2 <= rem <= self.max_dp_horizon
+            and depth >= 1
+            and len(unknowns) >= 2
+        ):
+            deadline = t0 + self.max_step_budget_sec
+            profiles = {
+                a: self._action_posterior_profile(a, depth=depth, entry_action=entry_act)
+                for a in unknowns
+            }
+            w_sum = sum(p[0] for p in profiles.values())
+            norm = {a: (p[0] / max(w_sum, 1e-9),) + p[1:] for a, p in profiles.items()}
+            cands = sorted(
+                unknowns,
+                key=lambda a: (
+                    round(norm[a][0] / max(norm[a][1], 1e-6), 6),
+                    1 if norm[a][3] > 0 else 0,
+                    -a,
+                ),
+                reverse=True,
+            )[:MAX_DP_CANDIDATES]
+
+            memo: Dict[Tuple[int, int], float] = {}
+            states_visited = 0
+            state_cap = self.max_dp_states
+
+            def _dp_uncond(r: int, mask: int) -> float:
+                nonlocal states_visited
+                if r <= 0:
+                    return 0.0
+                st = (r, mask)
+                cached = memo.get(st)
+                if cached is not None:
+                    return cached
+                if states_visited >= state_cap or time.perf_counter() >= deadline:
+                    best_fallback = 0.0
+                    for idx_c, act in enumerate(cands):
+                        if not (mask & (1 << idx_c)):
+                            p_act = norm[act][0]
+                            if p_act > best_fallback:
+                                best_fallback = p_act
+                    return best_fallback
+                states_visited += 1
+                best = 0.0
+                for idx_c, act in enumerate(cands):
+                    if mask & (1 << idx_c):
+                        continue
+                    pa, _, cdist, *_ = norm[act]
+                    if r == 1:
+                        val = pa
+                    else:
+                        nmask = mask | (1 << idx_c)
+                        cont = 0.0
+                        for pr, cost in cdist:
+                            if pr > 0.0 and r > cost:
+                                cont += pr * _dp_uncond(r - cost, nmask)
+                        val = pa + cont
+                    if val > best:
+                        best = val
+                memo[st] = best
+                return best
+
+            best_a = cands[0]
+            best_key = (-1.0, -1, -1, -2, -self.num_actions - 1)
+            for idx_c, act in enumerate(cands):
+                pa, _, cdist, act_hits, _, _, safe_d, is_ent = norm[act]
+                nmask = 1 << idx_c
+                cont = 0.0
+                for pr, cost in cdist:
+                    if pr > 0.0 and rem > cost:
+                        cont += pr * _dp_uncond(rem - cost, nmask)
+                win_p = pa + cont
+                cand_key = (round(win_p, 6), 1 if act_hits > 0 else 0, safe_d, -is_ent, -act)
+                if cand_key > best_key:
+                    best_key = cand_key
+                    best_a = act
+
+            self.last_dp_states_visited = states_visited
+            if states_visited > self.max_dp_states_visited:
+                self.max_dp_states_visited = states_visited
+            elapsed = time.perf_counter() - t0
+            if elapsed > self.max_decision_elapsed_sec:
+                self.max_decision_elapsed_sec = elapsed
+            return best_a
+
+        self.last_dp_states_visited = 0
+        chosen = max(
             unknowns,
-            key=lambda a: (self._action_curiosity_key(a, last_action=last_act), -self.action_try_count.get(a, 0), -a),
+            key=lambda a: (
+                self._action_curiosity_key(a, last_action=entry_act, node_key=node_key),
+                -a,
+            ),
         )
+        elapsed = time.perf_counter() - t0
+        if elapsed > self.max_decision_elapsed_sec:
+            self.max_decision_elapsed_sec = elapsed
+        return chosen
 
     def shortest_path_to_frontier(self, start_key: str) -> Optional[Tuple[str, List[int]]]:
         """
@@ -406,15 +698,39 @@ class FrontierGraph:
         # Collect all reachable frontier candidates with their shortest BFS path
         visited: Set[str] = {start_key}
         q: deque[Tuple[str, List[int]]] = deque([(start_key, [])])
-        candidates: List[Tuple[int, int, int, str, List[int]]] = []
+        candidates: List[Tuple[int, int, int, int, int, str, List[int]]] = []
 
         while q:
             cur_key, path = q.popleft()
             unk = self.unknown_actions(cur_key)
             if unk:
                 cur_node = self.nodes[cur_key]
-                # Prefer highest-depth frontier first (deepest progress), then shortest path, then most unknowns
-                candidates.append((-cur_node.depth, len(path), -len(unk), cur_key, path))
+                non_global_unk = sum(
+                    1
+                    for a in unk
+                    if not (
+                        len(self.action_noop_states.get(a, set())) >= 2
+                        and (
+                            self.action_progress_count.get(a, 0)
+                            + self.action_regress_count.get(a, 0)
+                            + self.action_lateral_count.get(a, 0)
+                        )
+                        == 0
+                    )
+                )
+                # Prefer highest-depth frontier first (deepest progress), then nodes with
+                # Tier 0/1/2 actions remaining, then shortest path, then most unexplored actions
+                candidates.append(
+                    (
+                        -cur_node.depth,
+                        0 if non_global_unk > 0 else 1,
+                        len(path),
+                        -non_global_unk,
+                        -len(unk),
+                        cur_key,
+                        path,
+                    )
+                )
 
             cur_node = self.nodes[cur_key]
             for a, dst in cur_node.transitions.items():
@@ -429,8 +745,8 @@ class FrontierGraph:
 
         if not candidates:
             return None
-        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-        _, _, _, best_key, best_path = candidates[0]
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4], item[5]))
+        _, _, _, _, _, best_key, best_path = candidates[0]
         return best_key, best_path
 
     def plan_next_action(self, current_key: str) -> Optional[int]:
@@ -488,8 +804,14 @@ class FrontierGraph:
 
         steps_taken = 0
         while not _obs_done(obs) and not _obs_goal_reached(obs) and steps_taken < budget:
-            if isinstance(obs, dict) and obs.get("steps_remaining", 1) <= 0:
+            rem = (
+                int(obs.get("steps_remaining", budget - steps_taken))
+                if isinstance(obs, dict)
+                else (budget - steps_taken)
+            )
+            if rem <= 0:
                 break
+            self._steps_remaining = rem
             action = self.plan_next_action(cur_key)
             if action is None:
                 break
@@ -519,15 +841,23 @@ class FrontierGraph:
         )
 
     @classmethod
-    def solve_env(cls, env: Any, *, max_steps: Optional[int] = None) -> FrontierSolveResult:
+    def solve_env(
+        cls,
+        env: Any,
+        *,
+        max_steps: Optional[int] = None,
+        curiosity_tiebreak_mode: str = "default",
+    ) -> FrontierSolveResult:
         num_actions = int(getattr(env, "num_actions", 6))
-        graph = cls(num_actions=num_actions)
+        graph = cls(num_actions=num_actions, curiosity_tiebreak_mode=curiosity_tiebreak_mode)
         return graph.solve_interactive_env(env, max_steps=max_steps)
 
     @classmethod
     def as_env_solver(
         cls,
         response_cls: Optional[Callable[..., Any]] = None,
+        *,
+        curiosity_tiebreak_mode: str = "default",
     ) -> Callable[[Any, Any], Any]:
         """
         Returns a clean hook compatible with ``ArmstrongGauntletSolver(env_solver=...)``.
@@ -536,7 +866,7 @@ class FrontierGraph:
 
         def _hook(task: Any, env: Any) -> Any:
             num_actions = int(getattr(env, "num_actions", task.payload.get("num_actions", 6)))
-            graph = cls(num_actions=num_actions)
+            graph = cls(num_actions=num_actions, curiosity_tiebreak_mode=curiosity_tiebreak_mode)
             result = graph.solve_interactive_env(env)
             if response_cls is not None:
                 return response_cls(
