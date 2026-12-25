@@ -643,6 +643,13 @@ class CorticalSubstrate:
         else:
             import transformers
 
+            # Pre-initialize torch._dynamo BEFORE entering `with torch.device("meta"):` to avoid
+            # PyTorch 2.8 + transformers 5.x circular import in torch._dynamo.variables.torch_function.
+            try:
+                import torch._dynamo  # noqa: F401
+            except Exception:
+                pass
+
             hf_cfg = transformers.AutoConfig.from_pretrained(str(ckpt_path), trust_remote_code=True)
             with torch.device("meta"):
                 mm_cls = getattr(transformers, "AutoModelForMultimodalLM", None)
