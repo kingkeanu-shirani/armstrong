@@ -95,6 +95,7 @@ META_IGNITION_OPERATORS: Tuple[str, ...] = (
     "mutate_rung_schedule",
     "mutate_budget_funnel",
     "crossover_elites",
+    "adaptive_lobe_rung_crossover",
     "joint_explore",
 )
 
@@ -211,6 +212,15 @@ class MetaRsiGenome:
             cand_per_gen = int(round(_clamp(cand_per_gen + rng.choice([-1, 1, 2]), 3, 8)))
             l0_max = int(round(_clamp(l0_max + rng.choice([-1, 0, 1]), 2, 4)))
             mat_frac = _clamp(mat_frac + rng.uniform(-0.08, 0.08), 0.40, 0.70)
+        elif operator_name == "adaptive_lobe_rung_crossover":
+            # Single-parent fallback: spread-aware TRN + rung-attribution perturbation
+            spread = tau_mat / max(tau_c, 1e-6)
+            spread_bias = 0.04 if spread < 1.65 else -0.02
+            tau_mat = _clamp(tau_mat + spread_bias + rng.uniform(-0.08, 0.10), 1.05, 1.60)
+            tau_c = _clamp(tau_c - 0.5 * spread_bias + rng.uniform(-0.06, 0.06), 0.55, 0.95)
+            beta_core = _clamp(beta_core + rng.uniform(-0.14, 0.16), 0.50, 1.40)
+            for idx_r in range(4):
+                rw[idx_r] = max(0.06, rw[idx_r] * (1.0 + rng.uniform(-0.12, 0.15)))
         else:
             # joint_explore or fallback: perturb multiple orthogonal operator axes
             cand_per_gen = int(round(_clamp(cand_per_gen + rng.choice([-1, 0, 1]), 3, 8)))
@@ -313,6 +323,108 @@ class MetaRsiGenome:
             matryoshka_screen_fraction=mat_frac,
             tabu_ttl=tabu,
             operator_origin="crossover_elites",
+        )
+
+    def adaptive_lobe_rung_crossover(
+        self,
+        other: "MetaRsiGenome",
+        rng: random.Random,
+        generation: int,
+        *,
+        self_rung_hit_rates: Optional[Mapping[str, float]] = None,
+        other_rung_hit_rates: Optional[Mapping[str, float]] = None,
+        self_hit_rate: float = 0.5,
+        other_hit_rate: float = 0.5,
+    ) -> "MetaRsiGenome":
+        """
+        Error-weighted rung-attribution crossover combining two elite parents weighted by
+        per-rung Promotion Hit Rate + `tau_matrix / tau_core` spread.
+        """
+        spread_self = self.tau_matrix / max(self.tau_core, 1e-6)
+        spread_other = other.tau_matrix / max(other.tau_core, 1e-6)
+        q_self = min(spread_self, 2.5) / 2.5
+        q_other = min(spread_other, 2.5) / 2.5
+
+        hr_self = max(0.05, float(self_hit_rate))
+        hr_other = max(0.05, float(other_hit_rate))
+        score_self = 0.65 * hr_self + 0.35 * q_self
+        score_other = 0.65 * hr_other + 0.35 * q_other
+        w_base = _clamp(score_self / max(score_self + score_other, 1e-9), 0.20, 0.80)
+
+        per_rung_w: List[float] = []
+        blended_rw: List[float] = []
+        for idx, rung in enumerate(ALL_FOUR_RUNGS):
+            r_self = float((self_rung_hit_rates or {}).get(rung.value, hr_self))
+            r_other = float((other_rung_hit_rates or {}).get(rung.value, hr_other))
+            w_r = _clamp((r_self + 0.15) / max(r_self + r_other + 0.30, 1e-9), 0.15, 0.85)
+            per_rung_w.append(w_r)
+            eff_hit = 0.5 + 0.5 * max(r_self, r_other)
+            raw_w = (w_r * self.rung_weights[idx] + (1.0 - w_r) * other.rung_weights[idx]) * eff_hit
+            blended_rw.append(max(0.06, raw_w + rng.uniform(-0.015, 0.015)))
+
+        w_spread = _clamp(q_self / max(q_self + q_other, 1e-9), 0.15, 0.85)
+        w_trn = _clamp(0.5 * per_rung_w[0] + 0.5 * w_spread, 0.15, 0.85)
+        w_ridge = per_rung_w[1]
+        w_funnel = _clamp(0.5 * w_base + 0.25 * per_rung_w[2] + 0.25 * per_rung_w[3], 0.15, 0.85)
+
+        cand_per_gen = (
+            self.candidates_per_generation
+            if rng.random() < w_funnel
+            else other.candidates_per_generation
+        )
+        l0_max = self.l0_budget_max if rng.random() < w_funnel else other.l0_budget_max
+        tabu = self.tabu_ttl if rng.random() < w_base else other.tabu_ttl
+
+        log_lam = w_ridge * math.log10(self.ridge_lambda) + (1.0 - w_ridge) * math.log10(other.ridge_lambda)
+        ridge_lam = _clamp(10.0 ** log_lam, 1e-3, 1e-1)
+        ridge_tr = _clamp(
+            w_ridge * self.ridge_trust_region_ratio + (1.0 - w_ridge) * other.ridge_trust_region_ratio,
+            0.15,
+            0.75,
+        )
+        ns_energy = _clamp(
+            w_ridge * self.nullspace_energy_threshold + (1.0 - w_ridge) * other.nullspace_energy_threshold,
+            0.85,
+            0.99,
+        )
+        beta_core = _clamp(w_trn * self.trn_beta_core + (1.0 - w_trn) * other.trn_beta_core, 0.50, 1.40)
+        tau_mat = _clamp(w_trn * self.tau_matrix + (1.0 - w_trn) * other.tau_matrix, 1.05, 1.60)
+        tau_c = _clamp(w_trn * self.tau_core + (1.0 - w_trn) * other.tau_core, 0.55, 0.95)
+        mat_frac = _clamp(
+            w_funnel * self.matryoshka_screen_fraction + (1.0 - w_funnel) * other.matryoshka_screen_fraction,
+            0.40,
+            0.70,
+        )
+        rw = _normalize_rung_weights(blended_rw)
+
+        child_fields = {
+            "p1": self.genome_id,
+            "p2": other.genome_id,
+            "w_base": round(w_base, 6),
+            "w_trn": round(w_trn, 6),
+            "w_ridge": round(w_ridge, 6),
+            "cand": cand_per_gen,
+            "l0_max": l0_max,
+            "nonce": rng.randint(0, 1_000_000_000),
+        }
+        gid = _make_genome_id(generation, "adaptive_lobe_rung_crossover", child_fields)
+        return MetaRsiGenome(
+            genome_id=gid,
+            parent_id=f"{self.genome_id}+{other.genome_id}",
+            generation=int(generation),
+            candidates_per_generation=cand_per_gen,
+            l0_budget_max=l0_max,
+            l0_budget_min=1,
+            ridge_lambda=ridge_lam,
+            ridge_trust_region_ratio=ridge_tr,
+            nullspace_energy_threshold=ns_energy,
+            trn_beta_core=beta_core,
+            tau_matrix=tau_mat,
+            tau_core=tau_c,
+            rung_weights=rw,
+            matryoshka_screen_fraction=mat_frac,
+            tabu_ttl=tabu,
+            operator_origin="adaptive_lobe_rung_crossover",
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -2024,6 +2136,108 @@ class MetaGenomeAggregateEval:
     total_airgap_blocked_attempts: int
     per_seed_summaries: List[Dict[str, Any]] = field(default_factory=list)
 
+    def adaptive_lobe_rung_crossover(
+        self,
+        other: "MetaRsiGenome",
+        rng: random.Random,
+        generation: int,
+        *,
+        self_rung_hit_rates: Optional[Mapping[str, float]] = None,
+        other_rung_hit_rates: Optional[Mapping[str, float]] = None,
+        self_hit_rate: float = 0.5,
+        other_hit_rate: float = 0.5,
+    ) -> "MetaRsiGenome":
+        """
+        Error-weighted rung-attribution crossover combining two elite parents weighted by
+        per-rung Promotion Hit Rate + `tau_matrix / tau_core` spread.
+        """
+        spread_self = self.tau_matrix / max(self.tau_core, 1e-6)
+        spread_other = other.tau_matrix / max(other.tau_core, 1e-6)
+        q_self = min(spread_self, 2.5) / 2.5
+        q_other = min(spread_other, 2.5) / 2.5
+
+        hr_self = max(0.05, float(self_hit_rate))
+        hr_other = max(0.05, float(other_hit_rate))
+        score_self = 0.65 * hr_self + 0.35 * q_self
+        score_other = 0.65 * hr_other + 0.35 * q_other
+        w_base = _clamp(score_self / max(score_self + score_other, 1e-9), 0.20, 0.80)
+
+        per_rung_w: List[float] = []
+        blended_rw: List[float] = []
+        for idx, rung in enumerate(ALL_FOUR_RUNGS):
+            r_self = float((self_rung_hit_rates or {}).get(rung.value, hr_self))
+            r_other = float((other_rung_hit_rates or {}).get(rung.value, hr_other))
+            w_r = _clamp((r_self + 0.15) / max(r_self + r_other + 0.30, 1e-9), 0.15, 0.85)
+            per_rung_w.append(w_r)
+            eff_hit = 0.5 + 0.5 * max(r_self, r_other)
+            raw_w = (w_r * self.rung_weights[idx] + (1.0 - w_r) * other.rung_weights[idx]) * eff_hit
+            blended_rw.append(max(0.06, raw_w + rng.uniform(-0.015, 0.015)))
+
+        w_spread = _clamp(q_self / max(q_self + q_other, 1e-9), 0.15, 0.85)
+        w_trn = _clamp(0.5 * per_rung_w[0] + 0.5 * w_spread, 0.15, 0.85)
+        w_ridge = per_rung_w[1]
+        w_funnel = _clamp(0.5 * w_base + 0.25 * per_rung_w[2] + 0.25 * per_rung_w[3], 0.15, 0.85)
+
+        cand_per_gen = (
+            self.candidates_per_generation
+            if rng.random() < w_funnel
+            else other.candidates_per_generation
+        )
+        l0_max = self.l0_budget_max if rng.random() < w_funnel else other.l0_budget_max
+        tabu = self.tabu_ttl if rng.random() < w_base else other.tabu_ttl
+
+        log_lam = w_ridge * math.log10(self.ridge_lambda) + (1.0 - w_ridge) * math.log10(other.ridge_lambda)
+        ridge_lam = _clamp(10.0 ** log_lam, 1e-3, 1e-1)
+        ridge_tr = _clamp(
+            w_ridge * self.ridge_trust_region_ratio + (1.0 - w_ridge) * other.ridge_trust_region_ratio,
+            0.15,
+            0.75,
+        )
+        ns_energy = _clamp(
+            w_ridge * self.nullspace_energy_threshold + (1.0 - w_ridge) * other.nullspace_energy_threshold,
+            0.85,
+            0.99,
+        )
+        beta_core = _clamp(w_trn * self.trn_beta_core + (1.0 - w_trn) * other.trn_beta_core, 0.50, 1.40)
+        tau_mat = _clamp(w_trn * self.tau_matrix + (1.0 - w_trn) * other.tau_matrix, 1.05, 1.60)
+        tau_c = _clamp(w_trn * self.tau_core + (1.0 - w_trn) * other.tau_core, 0.55, 0.95)
+        mat_frac = _clamp(
+            w_funnel * self.matryoshka_screen_fraction + (1.0 - w_funnel) * other.matryoshka_screen_fraction,
+            0.40,
+            0.70,
+        )
+        rw = _normalize_rung_weights(blended_rw)
+
+        child_fields = {
+            "p1": self.genome_id,
+            "p2": other.genome_id,
+            "w_base": round(w_base, 6),
+            "w_trn": round(w_trn, 6),
+            "w_ridge": round(w_ridge, 6),
+            "cand": cand_per_gen,
+            "l0_max": l0_max,
+            "nonce": rng.randint(0, 1_000_000_000),
+        }
+        gid = _make_genome_id(generation, "adaptive_lobe_rung_crossover", child_fields)
+        return MetaRsiGenome(
+            genome_id=gid,
+            parent_id=f"{self.genome_id}+{other.genome_id}",
+            generation=int(generation),
+            candidates_per_generation=cand_per_gen,
+            l0_budget_max=l0_max,
+            l0_budget_min=1,
+            ridge_lambda=ridge_lam,
+            ridge_trust_region_ratio=ridge_tr,
+            nullspace_energy_threshold=ns_energy,
+            trn_beta_core=beta_core,
+            tau_matrix=tau_mat,
+            tau_core=tau_c,
+            rung_weights=rw,
+            matryoshka_screen_fraction=mat_frac,
+            tabu_ttl=tabu,
+            operator_origin="adaptive_lobe_rung_crossover",
+        )
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "genome": self.genome.to_dict(),
@@ -2276,9 +2490,39 @@ class MetaRsiIgnitionEngine:
             self.elite_archive.append(self.incumbent_eval)
         return self.incumbent_eval
 
+    @staticmethod
+    def _extract_per_rung_hit_rates(eval_obj: MetaGenomeAggregateEval) -> Dict[str, float]:
+        attempts: Dict[str, int] = {r.value: 0 for r in ALL_FOUR_RUNGS}
+        promos: Dict[str, int] = {r.value: 0 for r in ALL_FOUR_RUNGS}
+        for summary in eval_obj.per_seed_summaries:
+            for r_name in summary.get("rungs_attempted", []):
+                if r_name in attempts:
+                    attempts[r_name] += 1
+            for r_name in summary.get("rungs_promoted", []):
+                if r_name in promos:
+                    promos[r_name] += 1
+        default_hr = float(eval_obj.proposal_hit_rate_stats.get("mean", 0.5))
+        return {
+            r.value: (promos[r.value] / float(attempts[r.value]) if attempts[r.value] > 0 else default_hr)
+            for r in ALL_FOUR_RUNGS
+        }
+
     def propose_candidate(self) -> Tuple[MetaRsiGenome, str]:
         op_name = self.bandit.select_operator(mode="hybrid")
         next_gen = self.iteration + 1
+        if op_name == "adaptive_lobe_rung_crossover" and len(self.elite_archive) >= 2:
+            e1 = self.elite_archive[0]
+            e2 = self._rng.choice(self.elite_archive[1:])
+            child = e1.genome.adaptive_lobe_rung_crossover(
+                e2.genome,
+                self._rng,
+                generation=next_gen,
+                self_rung_hit_rates=self._extract_per_rung_hit_rates(e1),
+                other_rung_hit_rates=self._extract_per_rung_hit_rates(e2),
+                self_hit_rate=float(e1.proposal_hit_rate_stats.get("mean", 0.5)),
+                other_hit_rate=float(e2.proposal_hit_rate_stats.get("mean", 0.5)),
+            )
+            return child, op_name
         if op_name == "crossover_elites" and len(self.elite_archive) >= 2:
             p1 = self.elite_archive[0].genome
             p2 = self._rng.choice(self.elite_archive[1:]).genome

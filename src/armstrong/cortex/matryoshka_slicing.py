@@ -14,6 +14,10 @@ from armstrong.cortex.ridge_compensation import (
     ClosedFormRidgeCompensator,
     ModelRidgeHealReport,
     RidgeCompensationConfig,
+    _get_block_num_experts_and_topk,
+    _resolve_3d_down_proj_tensor,
+    _run_model_forward,
+    validate_calibration_seed,
 )
 from armstrong.cortex.substrate import CorticalSubstrate
 from armstrong.subcortical.acc_ghost_monitor import AccGhostMonitor
@@ -121,9 +125,175 @@ class MatryoshkaTelemetry:
         }
 
 
+@torch.no_grad()
+def _eval_active_expert_outputs(
+    mlp: nn.Module,
+    x_flat: torch.Tensor,
+    active_ids: Sequence[int],
+) -> torch.Tensor:
+    """Evaluates routed expert outputs `f_j(x)` (`[M, N, H]`) for ModuleList & 3D fused experts."""
+    experts = mlp.experts
+    n_tok, h_dim = int(x_flat.shape[0]), int(x_flat.shape[1])
+    if not active_ids or n_tok == 0:
+        return torch.zeros((len(active_ids), n_tok, h_dim), device=x_flat.device, dtype=torch.float32)
+
+    if isinstance(experts, nn.ModuleList):
+        outs: List[torch.Tensor] = []
+        for e_id in active_ids:
+            exp = experts[e_id]
+            w_ref = exp.down_proj.weight
+            x_in = x_flat.to(device=w_ref.device, dtype=w_ref.dtype if w_ref.is_floating_point() else x_flat.dtype)
+            outs.append(exp(x_in).float())
+        return torch.stack(outs, dim=0)
+
+    gu_attr = getattr(experts, "gate_up_proj")
+    gu_proj = gu_attr.weight if isinstance(gu_attr, nn.Module) else gu_attr
+    d_proj, d_trans = _resolve_3d_down_proj_tensor(experts)
+    act_fn = getattr(experts, "act_fn", F.silu)
+    idx_t = torch.tensor(list(active_ids), device=gu_proj.device, dtype=torch.long)
+    x_in = x_flat.to(device=gu_proj.device, dtype=gu_proj.dtype if gu_proj.is_floating_point() else x_flat.dtype)
+
+    gu_w = gu_proj.index_select(0, idx_t)
+    if int(gu_w.shape[2]) == h_dim:
+        gu_out = torch.einsum("nh,mih->mni", x_in, gu_w)
+    else:
+        gu_out = torch.einsum("nh,mhi->mni", x_in, gu_w)
+    g_p, u_p = gu_out.chunk(2, dim=-1)
+    phi = act_fn(g_p) * u_p
+
+    d_w = d_proj.index_select(0, idx_t).to(device=phi.device, dtype=phi.dtype)
+    if d_trans:
+        f_all = torch.einsum("mni,mih->mnh", phi, d_w)
+    else:
+        f_all = torch.einsum("mni,mhi->mnh", phi, d_w)
+    return f_all.float()
+
+
+@torch.no_grad()
+def compute_razor_consensus_salience(
+    substrate: CorticalSubstrate,
+    calibration_input_ids: Union[torch.Tensor, Sequence[torch.Tensor]],
+    *,
+    laminar_mask: Optional[BrodmannLaminarMask] = None,
+    calibration_seed: int = 1969,
+    max_calibration_tokens: Optional[int] = 128,
+    eps: float = 1e-6,
+) -> Dict[int, List[float]]:
+    """
+    RAZOR Consensus-Residual Expert Salience (`arXiv:2609.30465v4`, §2.1 Eq. 2).
+
+    For each MoE layer `l` on calibration hidden states `X` (strictly rejecting eval
+    seeds `>= 2027`), computes every routed expert's output `f_j(x)`, routing-weighted
+    consensus `c(x) = sum_j p_j(x) f_j(x)`, residual uniqueness `r_j(x) = f_j(x) - c(x)`,
+    and redundancy-penalized salience:
+        razor_score_{l,j} = E_x[ p_{l,j}(x) * ||r_{l,j}(x)||_2 ] / (mean_cosine_redundancy_{l,j} + eps)
+    """
+    eff_seed = validate_calibration_seed(calibration_seed)
+    if isinstance(calibration_input_ids, torch.Tensor):
+        batches = [calibration_input_ids if calibration_input_ids.ndim >= 2 else calibration_input_ids.unsqueeze(0)]
+    else:
+        batches = [t if t.ndim >= 2 else t.unsqueeze(0) for t in calibration_input_ids]
+    if not batches:
+        raise ValueError("calibration_input_ids must contain at least one batch.")
+
+    blocks = substrate.discover_moe_blocks()
+    captured: Dict[int, List[torch.Tensor]] = {l_idx: [] for l_idx, _, _ in blocks}
+    pre_handles: List[torch.utils.hooks.RemovableHandle] = []
+
+    for l_idx, mlp, _ in blocks:
+        def _make_pre(lid: int):
+            def _pre(_mod: nn.Module, inputs: Tuple[Any, ...]) -> None:
+                h = inputs[0]
+                captured[lid].append(h.detach().reshape(-1, h.shape[-1]))
+            return _pre
+        pre_handles.append(mlp.register_forward_pre_hook(_make_pre(l_idx)))
+
+    first_p = next(substrate.model.parameters(), None)
+    dev = first_p.device if first_p is not None else torch.device("cpu")
+    try:
+        for batch in batches:
+            _run_model_forward(substrate.model, batch.to(device=dev))
+    finally:
+        for h in pre_handles:
+            h.remove()
+
+    gen = torch.Generator().manual_seed(eff_seed)
+    salience_by_layer: Dict[int, List[float]] = {}
+
+    for l_idx, mlp, gate in blocks:
+        num_e, top_k = _get_block_num_experts_and_topk(mlp, gate)
+        scores = [0.0] * num_e
+        chunks = captured.get(l_idx, [])
+        if not chunks or num_e <= 0:
+            salience_by_layer[int(l_idx)] = scores
+            continue
+
+        x_flat = torch.cat(chunks, dim=0)
+        if max_calibration_tokens is not None and int(x_flat.shape[0]) > int(max_calibration_tokens):
+            perm = torch.randperm(int(x_flat.shape[0]), generator=gen)[: int(max_calibration_tokens)]
+            x_flat = x_flat[perm.to(device=x_flat.device)]
+
+        if laminar_mask is not None and l_idx in laminar_mask.layers:
+            active_ids = sorted({int(e) for e in laminar_mask.layers[l_idx].active_experts if 0 <= int(e) < num_e})
+        else:
+            active_ids = list(range(num_e))
+        if not active_ids:
+            salience_by_layer[int(l_idx)] = scores
+            continue
+
+        gate_w = getattr(gate, "weight", None)
+        if isinstance(gate_w, torch.Tensor):
+            gate_b = getattr(gate, "bias", None)
+            x_gate = x_flat.to(
+                device=gate_w.device,
+                dtype=gate_w.dtype if gate_w.is_floating_point() else x_flat.dtype,
+            )
+            raw_logits = F.linear(x_gate, gate_w, gate_b).detach().reshape(int(x_flat.shape[0]), -1).float()
+        else:
+            gate_p = next(gate.parameters(), None)
+            x_gate = x_flat.to(
+                device=gate_p.device if gate_p is not None else x_flat.device,
+                dtype=gate_p.dtype if (gate_p is not None and gate_p.is_floating_point()) else x_flat.dtype,
+            )
+            g_out = gate(x_gate)
+            raw_logits = g_out[0] if isinstance(g_out, tuple) else g_out
+            raw_logits = raw_logits.detach().reshape(int(x_flat.shape[0]), -1).float()
+
+        act_idx = torch.tensor(active_ids, device=raw_logits.device, dtype=torch.long)
+        act_logits = raw_logits.index_select(-1, act_idx)  # [N, M]
+        full_probs = F.softmax(act_logits, dim=-1)
+        k_eff = min(int(top_k), len(active_ids))
+        top_w, top_pos = torch.topk(full_probs, k=k_eff, dim=-1)
+        top_w = top_w / top_w.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        p_act = torch.zeros_like(full_probs)
+        p_act.scatter_(-1, top_pos, top_w)
+
+        f_all = _eval_active_expert_outputs(mlp, x_flat, active_ids)  # [M, N, H]
+        p_act = p_act.to(device=f_all.device, dtype=torch.float32)
+
+        consensus = torch.einsum("nm,mnh->nh", p_act, f_all)  # [N, H]
+        residuals = f_all - consensus.unsqueeze(0)  # [M, N, H]
+        res_norms = torch.linalg.vector_norm(residuals, ord=2, dim=-1)  # [M, N]
+        expected_weighted_res = (p_act.T * res_norms).mean(dim=-1)  # [M]
+
+        n_tok = max(int(f_all.shape[1]), 1)
+        f_unit = F.normalize(f_all, p=2, dim=-1, eps=1e-12)
+        cos_mat = (torch.einsum("mnh,knh->mk", f_unit, f_unit) / float(n_tok)).clamp_min(0.0)
+        mean_cos_red = cos_mat.mean(dim=-1)  # [M], bounded in [1/M, 1.0]
+        razor_vals = expected_weighted_res / (mean_cos_red + float(eps))
+        razor_vals = torch.nan_to_num(razor_vals, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+
+        for pos, e_id in enumerate(active_ids):
+            scores[e_id] = float(razor_vals[pos].item())
+        salience_by_layer[int(l_idx)] = scores
+
+    return salience_by_layer
+
+
 def build_nested_order(
     laminar_mask: BrodmannLaminarMask,
     lobe_map: Optional[Dict[int, Dict[str, Sequence[int]]]] = None,
+    salience_override: Optional[Dict[int, Sequence[float]]] = None,
 ) -> Tuple[Dict[int, List[int]], Dict[int, List[int]]]:
     """
     Constructs a lobe-balanced nested Matryoshka expert ordering per layer:
@@ -131,7 +301,7 @@ def build_nested_order(
       - Tier 1..K: if `lobe_map` (`Dict[layer_idx, Dict[lobe_name, List[expert_id]]]`) is provided,
         interleaves `(intra_column_rank = 0, 1, ...)` round-robin across functional lobes so every
         prefix `S_9.5B ⊂ S_12B ⊂ S_22.89B` preserves balanced lobe coverage; otherwise orders by
-        descending `chap_scores`.
+        descending `salience_override` (if given, e.g. RAZOR) or `chap_scores`.
 
     Returns `(nested_order_per_layer, locked_tier0_per_layer)`.
     """
@@ -140,7 +310,11 @@ def build_nested_order(
 
     for l_idx, spec in sorted(laminar_mask.layers.items()):
         active_set = {int(e) for e in spec.active_experts}
-        scores = spec.chap_scores
+        scores = (
+            salience_override[l_idx]
+            if (salience_override is not None and l_idx in salience_override)
+            else spec.chap_scores
+        )
 
         def _score(e_id: int) -> float:
             return float(scores[e_id]) if 0 <= e_id < len(scores) else 0.0
@@ -227,6 +401,7 @@ class MatryoshkaSliceRuntime:
         initial_tier: MatryoshkaSliceTier = MatryoshkaSliceTier.SLICE_FULL_22P9B,
         nested_order_override: Optional[Dict[int, List[int]]] = None,
         locked_order_override: Optional[Dict[int, List[int]]] = None,
+        salience_override: Optional[Dict[int, Sequence[float]]] = None,
     ) -> None:
         self.laminar_mask = laminar_mask
         self.lobe_map: Optional[Dict[int, Dict[str, List[int]]]] = (
@@ -247,14 +422,23 @@ class MatryoshkaSliceRuntime:
                 tier_enum = k if isinstance(k, MatryoshkaSliceTier) else MatryoshkaSliceTier(str(k))
                 self.tier_fractions[tier_enum] = float(v)
 
+        self.salience_override: Optional[Dict[int, List[float]]] = (
+            {int(k): [float(x) for x in v] for k, v in salience_override.items()}
+            if salience_override is not None
+            else None
+        )
         if nested_order_override is not None:
             self.nested_order = {int(k): [int(e) for e in v] for k, v in nested_order_override.items()}
             if locked_order_override is not None:
                 self.locked_experts = {int(k): [int(e) for e in v] for k, v in locked_order_override.items()}
             else:
-                _, self.locked_experts = build_nested_order(laminar_mask, self.lobe_map)
+                _, self.locked_experts = build_nested_order(
+                    laminar_mask, self.lobe_map, salience_override=self.salience_override
+                )
         else:
-            self.nested_order, self.locked_experts = build_nested_order(laminar_mask, self.lobe_map)
+            self.nested_order, self.locked_experts = build_nested_order(
+                laminar_mask, self.lobe_map, salience_override=self.salience_override
+            )
 
         self._slice_specs: Dict[str, MatryoshkaSliceSpec] = {}
         self._bool_masks_cpu: Dict[str, Dict[int, torch.Tensor]] = {}
@@ -291,8 +475,46 @@ class MatryoshkaSliceRuntime:
     def build_nested_order(
         laminar_mask: BrodmannLaminarMask,
         lobe_map: Optional[Dict[int, Dict[str, Sequence[int]]]] = None,
+        salience_override: Optional[Dict[int, Sequence[float]]] = None,
     ) -> Tuple[Dict[int, List[int]], Dict[int, List[int]]]:
-        return build_nested_order(laminar_mask, lobe_map=lobe_map)
+        return build_nested_order(laminar_mask, lobe_map=lobe_map, salience_override=salience_override)
+
+    @classmethod
+    def from_substrate_razor(
+        cls,
+        substrate: CorticalSubstrate,
+        laminar_mask: BrodmannLaminarMask,
+        calibration_input_ids: Union[torch.Tensor, Sequence[torch.Tensor]],
+        *,
+        lobe_map: Optional[Dict[int, Dict[str, Sequence[int]]]] = None,
+        top_k: int = 8,
+        min_experts_per_layer: int = 8,
+        tier_fractions: Optional[Dict[MatryoshkaSliceTier, float]] = None,
+        use_sentinel_dispatch: bool = True,
+        initial_tier: MatryoshkaSliceTier = MatryoshkaSliceTier.SLICE_FULL_22P9B,
+        calibration_seed: int = 1969,
+        max_calibration_tokens: Optional[int] = 128,
+        eps: float = 1e-6,
+    ) -> "MatryoshkaSliceRuntime":
+        """Builds a RAZOR consensus-residual ordered `MatryoshkaSliceRuntime` from calibration data."""
+        razor_salience = compute_razor_consensus_salience(
+            substrate=substrate,
+            calibration_input_ids=calibration_input_ids,
+            laminar_mask=laminar_mask,
+            calibration_seed=calibration_seed,
+            max_calibration_tokens=max_calibration_tokens,
+            eps=eps,
+        )
+        return cls(
+            laminar_mask=laminar_mask,
+            lobe_map=lobe_map,
+            top_k=top_k,
+            min_experts_per_layer=min_experts_per_layer,
+            tier_fractions=tier_fractions,
+            use_sentinel_dispatch=use_sentinel_dispatch,
+            initial_tier=initial_tier,
+            salience_override=razor_salience,
+        )
 
     @property
     def active_tier_key(self) -> str:
@@ -843,4 +1065,5 @@ __all__ = [
     "MatryoshkaTelemetry",
     "MatryoshkaSliceRuntime",
     "build_nested_order",
+    "compute_razor_consensus_salience",
 ]

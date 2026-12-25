@@ -2127,5 +2127,221 @@ class TestInductiveVennAbersAndHolisticCalibrationV070(unittest.TestCase):
         self.assertTrue(fw.passed, msg=fw.summary())
 
 
+# ============================================================================
+# Part 6: RAZOR Consensus-Residual Salience, Adaptive Ridge & Lobe-Rung Crossover
+# ============================================================================
+
+
+class TestRazorSalienceAdaptiveRidgeAndCrossover(unittest.TestCase):
+    def test_razor_consensus_salience_seed_hygiene_and_dual_architecture(self) -> None:
+        from armstrong.cortex.matryoshka_slicing import compute_razor_consensus_salience
+
+        syn_sub = rm__make_synthetic_substrate(num_layers=2, num_experts=12, hidden_size=32, moe_inter=16, top_k=4)
+        hf_sub = rm__make_hf_qwen35_substrate(num_layers=2, num_experts=12, hidden_size=48, moe_inter=24, top_k=4)
+        mask, _ = rm__make_laminar_mask(num_layers=2, num_experts=12, active_count=8)
+        batches = _make_batches(vocab_size=64, num_batches=3, seq_len=12, seed=1969)
+
+        # Reject eval seeds >= 2027 and invalid seeds
+        for bad_seed in (2027, 2028, 2030, -1):
+            with self.assertRaises(ValueError):
+                compute_razor_consensus_salience(syn_sub, batches, laminar_mask=mask, calibration_seed=bad_seed)
+
+        for label, sub in (("synthetic_modulelist", syn_sub), ("hf_qwen35_3d_fused", hf_sub)):
+            with self.subTest(arch=label):
+                rng_before = torch.get_rng_state().clone()
+                sal = compute_razor_consensus_salience(
+                    sub, batches, laminar_mask=mask, calibration_seed=1969, max_calibration_tokens=64
+                )
+                self.assertTrue(torch.equal(rng_before, torch.get_rng_state()))
+                self.assertEqual(set(sal.keys()), {0, 1})
+                for l_idx in (0, 1):
+                    scores = sal[l_idx]
+                    self.assertEqual(len(scores), 12)
+                    self.assertTrue(all(math.isfinite(v) and v >= 0.0 for v in scores))
+                    # Inactive experts must have 0.0 salience
+                    for inactive_e in range(8, 12):
+                        self.assertEqual(scores[inactive_e], 0.0)
+                    # Active experts have non-trivial salience signal
+                    self.assertGreater(sum(scores[:8]), 0.0)
+
+    def test_razor_penalizes_redundant_clones_and_improves_fast_slice_kl(self) -> None:
+        from armstrong.cortex.matryoshka_slicing import compute_razor_consensus_salience
+        from armstrong.cortex.ridge_compensation import _compute_kl_divergence, _run_model_forward
+
+        sub = rm__make_hf_qwen35_substrate(num_layers=2, num_experts=12, hidden_size=48, moe_inter=24, top_k=4, seed=1969)
+        mask, _ = rm__make_laminar_mask(num_layers=2, num_experts=12, active_count=10)
+        cal_batches = _make_batches(vocab_size=64, num_batches=4, seq_len=16, seed=1969)
+        eval_batches = _make_batches(vocab_size=64, num_batches=3, seq_len=16, seed=2027)
+
+        # Construct realistic heterogeneous/redundant expert pool:
+        # Experts 2,3,4,5 are near-redundant weak clones (high CHAP ID priority but low residual uniqueness),
+        # while experts 6,7,8,9 are high-residual orthogonal specialists (low CHAP ID priority).
+        with torch.no_grad():
+            for _l, mlp, gate in sub.discover_moe_blocks():
+                base_gu = mlp.experts.gate_up_proj[2].clone() * 0.25
+                base_dn = mlp.experts.down_proj[2].clone() * 0.25
+                base_gw = gate.weight[2].clone() * 0.4
+                for clone_e in (2, 3, 4, 5):
+                    mlp.experts.gate_up_proj[clone_e].copy_(base_gu)
+                    mlp.experts.down_proj[clone_e].copy_(base_dn)
+                    gate.weight[clone_e].copy_(base_gw)
+                for spec_e in (6, 7, 8, 9):
+                    mlp.experts.down_proj[spec_e].mul_(3.0)
+                    gate.weight[spec_e].mul_(2.5)
+
+        sal = compute_razor_consensus_salience(sub, cal_batches, laminar_mask=mask, calibration_seed=1969)
+        for l_idx in (0, 1):
+            mean_clone = sum(sal[l_idx][e] for e in (2, 3, 4, 5)) / 4.0
+            mean_spec = sum(sal[l_idx][e] for e in (6, 7, 8, 9)) / 4.0
+            self.assertGreater(mean_spec, mean_clone * 2.0)
+
+        # Verify build_nested_order(salience_override=...) preserves Tier-0 locks and prioritizes RAZOR specialists
+        nested_razor, locked_razor = build_nested_order(mask, salience_override=sal)
+        for l_idx in (0, 1):
+            self.assertEqual(set(locked_razor[l_idx]), {0, 1})
+            self.assertEqual(nested_razor[l_idx][:2], locked_razor[l_idx])
+            # Top non-locked prefix slots must select the high-residual specialists (6..9), not redundant clones (2..5)
+            top_non_locked = set(nested_razor[l_idx][2:6])
+            self.assertEqual(top_non_locked, {6, 7, 8, 9})
+
+        # Verify MatryoshkaSliceRuntime.from_substrate_razor beats naive CHAP ordering on SLICE_FAST_9P5B KL
+        rt_chap = MatryoshkaSliceRuntime(mask, top_k=4, min_experts_per_layer=4)
+        rt_razor = MatryoshkaSliceRuntime.from_substrate_razor(
+            sub, mask, cal_batches, top_k=4, min_experts_per_layer=4, calibration_seed=1969
+        )
+        with torch.no_grad():
+            rt_chap.attach(sub)
+            rt_chap.set_slice(MatryoshkaSliceTier.SLICE_FULL_22P9B)
+            ref_logits = [_run_model_forward(sub.model, x)[0].detach() for x in eval_batches]
+            rt_chap.set_slice(MatryoshkaSliceTier.SLICE_FAST_9P5B)
+            chap_fast = [_run_model_forward(sub.model, x)[0].detach() for x in eval_batches]
+            rt_chap.detach()
+
+            rt_razor.attach(sub)
+            rt_razor.set_slice(MatryoshkaSliceTier.SLICE_FAST_9P5B)
+            razor_fast = [_run_model_forward(sub.model, x)[0].detach() for x in eval_batches]
+            rt_razor.detach()
+
+        kl_chap = sum(_compute_kl_divergence(r, c) for r, c in zip(ref_logits, chap_fast)) / len(eval_batches)
+        kl_razor = sum(_compute_kl_divergence(r, c) for r, c in zip(ref_logits, razor_fast)) / len(eval_batches)
+        self.assertLess(kl_razor, kl_chap)
+
+    def test_adaptive_ridge_condition_aware_damping_anisotropic_and_singular(self) -> None:
+        gen = torch.Generator().manual_seed(1969)
+        # Poorly conditioned anisotropic Z (100x scale spread across channels) + noisy target
+        scales = torch.logspace(-2.0, 2.0, steps=16, dtype=torch.float32)
+        Z_train = torch.randn((96, 16), generator=gen, dtype=torch.float32) * scales
+        Z_val = torch.randn((96, 16), generator=gen, dtype=torch.float32) * scales
+        W_true = torch.randn((16, 16), generator=gen, dtype=torch.float32) * 0.15
+        dY_train = Z_train @ W_true.T + torch.randn((96, 16), generator=gen, dtype=torch.float32) * 0.25
+        dY_val = Z_val @ W_true.T
+
+        dw_adapt, st_adapt = solve_ridge_delta_down_proj(
+            Z_train,
+            dY_train,
+            ridge_lambda=1e-2,
+            condition_aware_damping=True,
+            return_stats=True,
+        )
+        dw_fixed, st_fixed = solve_ridge_delta_down_proj(
+            Z_train,
+            dY_train,
+            ridge_lambda=1e-2,
+            condition_aware_damping=False,
+            return_stats=True,
+        )
+        self.assertTrue(torch.isfinite(dw_adapt).all())
+        self.assertEqual(st_adapt["solver_used"], "cholesky_fp64")
+        self.assertGreater(st_adapt["diag_anisotropy"], 2.0)
+        self.assertGreater(st_adapt["condition_damping_scale"], 1.0)
+        self.assertEqual(st_fixed["condition_damping_scale"], 1.0)
+        self.assertGreater(st_adapt["lambda_eff"], st_fixed["lambda_eff"])
+
+        # Singular rank-1 + dead channels remain finite with 0 NaN/Inf
+        z_sing = torch.randn((32, 1), generator=gen, dtype=torch.float32).repeat(1, 8)
+        z_sing[:, -2:] = 0.0
+        dy_sing = torch.randn((32, 8), generator=gen, dtype=torch.float32)
+        dw_sing = solve_ridge_delta_down_proj(z_sing, dy_sing, ridge_lambda=0.0, condition_aware_damping=True)
+        self.assertTrue(torch.isfinite(dw_sing).all())
+
+    def test_adaptive_lobe_rung_crossover_operator_and_engine_wiring(self) -> None:
+        import random
+        from armstrong.rsi.meta_ignition import (
+            ALL_FOUR_RUNGS,
+            META_IGNITION_OPERATORS,
+            MetaGenomeAggregateEval,
+            MetaRsiGenome,
+            MetaRsiIgnitionEngine,
+        )
+
+        self.assertIn("adaptive_lobe_rung_crossover", META_IGNITION_OPERATORS)
+
+        # Parent A: high Rung-1 & Rung-2 hit rate and wide tau_matrix / tau_core spread
+        p_a = MetaRsiGenome(
+            genome_id="elite_a",
+            ridge_lambda=0.005,
+            ridge_trust_region_ratio=0.55,
+            trn_beta_core=1.15,
+            tau_matrix=1.50,
+            tau_core=0.65,
+            rung_weights=(0.40, 0.30, 0.15, 0.15),
+        )
+        # Parent B: low Rung-1 & Rung-2 hit rate and narrow spread
+        p_b = MetaRsiGenome(
+            genome_id="elite_b",
+            ridge_lambda=0.080,
+            ridge_trust_region_ratio=0.20,
+            trn_beta_core=0.60,
+            tau_matrix=1.08,
+            tau_core=0.92,
+            rung_weights=(0.15, 0.15, 0.35, 0.35),
+        )
+        hr_a = {ALL_FOUR_RUNGS[0].value: 0.95, ALL_FOUR_RUNGS[1].value: 0.90, ALL_FOUR_RUNGS[2].value: 0.40, ALL_FOUR_RUNGS[3].value: 0.40}
+        hr_b = {ALL_FOUR_RUNGS[0].value: 0.10, ALL_FOUR_RUNGS[1].value: 0.10, ALL_FOUR_RUNGS[2].value: 0.85, ALL_FOUR_RUNGS[3].value: 0.85}
+
+        c1 = p_a.adaptive_lobe_rung_crossover(
+            p_b, random.Random(123), generation=3,
+            self_rung_hit_rates=hr_a, other_rung_hit_rates=hr_b, self_hit_rate=0.85, other_hit_rate=0.30,
+        )
+        c2 = p_a.adaptive_lobe_rung_crossover(
+            p_b, random.Random(123), generation=3,
+            self_rung_hit_rates=hr_a, other_rung_hit_rates=hr_b, self_hit_rate=0.85, other_hit_rate=0.30,
+        )
+        self.assertEqual(c1.to_dict(), c2.to_dict())
+        self.assertEqual(c1.operator_origin, "adaptive_lobe_rung_crossover")
+        self.assertAlmostEqual(sum(c1.rung_weights), 1.0, places=5)
+        # TRN & Ridge params pulled strictly closer to higher-hit-rate / wider-spread Parent A
+        self.assertGreater(c1.trn_beta_core, 0.5 * (p_a.trn_beta_core + p_b.trn_beta_core))
+        self.assertGreater(c1.tau_matrix / c1.tau_core, 1.4)
+        self.assertLess(c1.ridge_lambda, 0.025)
+
+        # Verify MetaRsiIgnitionEngine uses adaptive_lobe_rung_crossover cleanly with >=2 elites
+        eng = MetaRsiIgnitionEngine(workers=1, seeds_per_eval=1, num_layers=2, num_experts=16)
+        eval_a = MetaGenomeAggregateEval(
+            genome=p_a, seeds=[3001], n_seeds=1,
+            slope_stats={"mean": 0.05}, gen0_score_stats={"mean": 0.45}, gen5_score_stats={"mean": 0.70},
+            proposal_hit_rate_stats={"mean": 0.85}, screen_pass_rate_stats={"mean": 0.5},
+            aggregated_n01=12, aggregated_n10=0, aggregated_net_flips=12, aggregated_accept_mid_p=0.001,
+            max_reason_nullspace_kl=0.0, max_off_lobe_delta=0.0, max_mtp_kl_spike=0.0,
+            all_airgap_verified=True, total_airgap_blocked_attempts=0,
+            per_seed_summaries=[{"rungs_attempted": [r.value for r in ALL_FOUR_RUNGS], "rungs_promoted": [r.value for r in ALL_FOUR_RUNGS]}],
+        )
+        eval_b = MetaGenomeAggregateEval(
+            genome=p_b, seeds=[3001], n_seeds=1,
+            slope_stats={"mean": 0.02}, gen0_score_stats={"mean": 0.45}, gen5_score_stats={"mean": 0.55},
+            proposal_hit_rate_stats={"mean": 0.40}, screen_pass_rate_stats={"mean": 0.5},
+            aggregated_n01=5, aggregated_n10=0, aggregated_net_flips=5, aggregated_accept_mid_p=0.03,
+            max_reason_nullspace_kl=0.0, max_off_lobe_delta=0.0, max_mtp_kl_spike=0.0,
+            all_airgap_verified=True, total_airgap_blocked_attempts=0,
+            per_seed_summaries=[{"rungs_attempted": [r.value for r in ALL_FOUR_RUNGS], "rungs_promoted": [ALL_FOUR_RUNGS[2].value]}],
+        )
+        eng.elite_archive = [eval_a, eval_b]
+        eng.bandit.select_operator = lambda mode="hybrid": "adaptive_lobe_rung_crossover"  # type: ignore[method-assign]
+        child, op_name = eng.propose_candidate()
+        self.assertEqual(op_name, "adaptive_lobe_rung_crossover")
+        self.assertEqual(child.operator_origin, "adaptive_lobe_rung_crossover")
+        self.assertEqual(child.parent_id, "elite_a+elite_b")
+
+
 if __name__ == "__main__":
     unittest.main()

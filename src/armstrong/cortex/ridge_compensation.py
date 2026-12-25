@@ -44,6 +44,7 @@ class RidgeCompensationConfig:
     step_sizes: Tuple[float, ...] = (1.0, 0.5, 0.25, 0.0)
     max_joint_experts: int = 16
     max_calibration_tokens: Optional[int] = None
+    condition_aware_damping: bool = True
 
     def __post_init__(self) -> None:
         validate_calibration_seed(self.calibration_seed)
@@ -128,11 +129,14 @@ def solve_ridge_delta_down_proj(
     *,
     U_anchor: Optional[torch.Tensor] = None,
     dead_channel_eps: float = 1e-12,
+    condition_aware_damping: bool = True,
     return_stats: bool = False,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
     """
     Numerically bulletproof FP64 closed-form Tikhonov ridge solver for `down_proj`:
         min_{delta_W} || Z @ delta_W.T - delta_Y ||_F^2 + lam_eff * || delta_W ||_F^2
+    Optionally scales Tikhonov damping via trace/max-diagonal anisotropy when `G` is
+    poorly conditioned (`condition_aware_damping=True`).
     """
     z_2d = Z.detach().reshape(-1, Z.shape[-1])
     dy_2d = delta_Y.detach().reshape(-1, delta_Y.shape[-1])
@@ -145,6 +149,8 @@ def solve_ridge_delta_down_proj(
     stats: Dict[str, Any] = {
         "dead_channels_clamped": 0,
         "lambda_eff": 0.0,
+        "diag_anisotropy": 1.0,
+        "condition_damping_scale": 1.0,
         "solver_used": "noop",
         "trust_region_clamped": False,
         "nullspace_projected": False,
@@ -171,8 +177,23 @@ def solve_ridge_delta_down_proj(
         G[dead, dead] = 1.0
         B[dead, :] = 0.0
 
-    mean_diag = float(torch.diagonal(G).mean().item())
-    lam_eff = float(ridge_lambda) * max(mean_diag if math.isfinite(mean_diag) else 1e-8, 1e-8)
+    diag_live = torch.diagonal(G)[~dead] if dead_count < inter_dim else torch.diagonal(G)
+    mean_diag = float(diag_live.mean().item()) if diag_live.numel() > 0 else 1e-8
+    max_diag = float(diag_live.max().item()) if diag_live.numel() > 0 else mean_diag
+    min_diag = float(diag_live.min().item()) if diag_live.numel() > 0 else mean_diag
+    anisotropy = (
+        max_diag / max(mean_diag, 1e-12)
+        if (math.isfinite(mean_diag) and math.isfinite(max_diag) and mean_diag > 0.0)
+        else 1.0
+    )
+    cond_scale = 1.0
+    if condition_aware_damping and anisotropy > 1.0:
+        spread_ratio = max_diag / max(min_diag, 1e-12) if (math.isfinite(min_diag) and min_diag > 0.0) else anisotropy
+        spread_term = math.log1p(max(0.0, spread_ratio - 1.0))
+        cond_scale = min(10.0, 1.0 + 0.15 * (anisotropy - 1.0) + 0.05 * max(0.0, spread_term - 1.0))
+    lam_eff = float(ridge_lambda) * max(mean_diag if math.isfinite(mean_diag) else 1e-8, 1e-8) * cond_scale
+    stats["diag_anisotropy"] = anisotropy
+    stats["condition_damping_scale"] = cond_scale
     stats["lambda_eff"] = lam_eff
     G_reg = G + lam_eff * torch.eye(inter_dim, dtype=torch.float64, device=G.device)
 
@@ -582,6 +603,7 @@ class ClosedFormRidgeCompensator:
                 base_weight_norm=base_norm,
                 U_anchor=anchor_basis,
                 dead_channel_eps=self.cfg.dead_channel_eps,
+                condition_aware_damping=self.cfg.condition_aware_damping,
                 return_stats=True,
             )
             d_spec: Dict[str, Any] = {"base": base_w, "delta": delta_w.detach().clone(), "y_ref": y_ref, "x_flat": x_flat, "mse_before": mse_b}
@@ -636,6 +658,7 @@ class ClosedFormRidgeCompensator:
                 base_weight_norm=joint_norm,
                 U_anchor=sub_anchor,
                 dead_channel_eps=self.cfg.dead_channel_eps,
+                condition_aware_damping=self.cfg.condition_aware_damping,
                 return_stats=True,
             )
             total_dead += int(stats["dead_channels_clamped"])
