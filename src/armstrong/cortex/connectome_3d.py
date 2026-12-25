@@ -479,6 +479,15 @@ class ThalamicReticularController:
         if cale_acc is not None and cale_acc is not self.acc_monitor:
             cale_acc.observe_layer_logits(layer_idx, raw_router_logits)
 
+    @staticmethod
+    def _align_lobe_mask(mask: torch.Tensor, num_e: int, device: torch.device) -> torch.Tensor:
+        if int(mask.shape[0]) == num_e:
+            return mask.to(device=device)
+        if int(mask.shape[0]) > num_e:
+            return mask[:num_e].to(device=device)
+        pad = torch.zeros(num_e - int(mask.shape[0]), dtype=torch.bool, device=device)
+        return torch.cat([mask.to(device=device), pad], dim=0)
+
     def _build_additive_mask(self, layer_idx: int, num_experts: int, device: torch.device) -> torch.Tensor:
         mask = torch.zeros(num_experts, device=device, dtype=torch.float32)
         if self.cale_mask_runtime is not None:
@@ -489,8 +498,10 @@ class ThalamicReticularController:
         if self._isolated_lobes and lobe_masks is not None:
             for lb in self._isolated_lobes:
                 lb_m = lobe_masks.get(lb)
-                if lb != FunctionalLobe.SHARED_BACKBONE and lb_m is not None and lb_m.any():
-                    mask = mask.masked_fill(lb_m.to(device=device), float("-inf"))
+                if lb != FunctionalLobe.SHARED_BACKBONE and lb_m is not None:
+                    aligned = self._align_lobe_mask(lb_m, num_experts, device)
+                    if aligned.any():
+                        mask = mask.masked_fill(aligned, float("-inf"))
         return torch.zeros_like(mask) if torch.isneginf(mask).all() else mask
 
     def _compute_lobe_energies(
@@ -501,12 +512,14 @@ class ThalamicReticularController:
         z_std = z_raw.std(dim=-1, keepdim=True, unbiased=False).clamp_min(1e-6)
         z_norm = (z_raw - z_raw.mean(dim=-1, keepdim=True)) / z_std
         dev = z_raw.device
-        cols = [
-            z_norm[:, lobe_masks[lb].to(device=dev)].mean(dim=-1)
-            if lobe_masks[lb].any()
-            else torch.full((z_raw.shape[0],), float("-inf"), device=dev)
-            for lb in PLASTIC_LOBES
-        ]
+        num_e = int(z_raw.shape[-1])
+        cols = []
+        for lb in PLASTIC_LOBES:
+            m = self._align_lobe_mask(lobe_masks[lb], num_e, dev)
+            if m.any():
+                cols.append(z_norm[:, m].mean(dim=-1))
+            else:
+                cols.append(torch.full((z_raw.shape[0],), float("-inf"), device=dev))
         return torch.stack(cols, dim=-1), z_std.squeeze(-1)
 
     def _record_telemetry(
@@ -524,12 +537,13 @@ class ThalamicReticularController:
         )
         if lobe_masks is not None:
             dev = probs.device
-            self.latest_lobe_mass[layer_idx] = {
-                lb: float(probs[:, lobe_masks[lb].to(device=dev)].sum(dim=-1).mean().item())
-                if lobe_masks[lb].any()
-                else 0.0
-                for lb in _ALL_LOBES
-            }
+            num_e = int(probs.shape[-1])
+            self.latest_lobe_mass[layer_idx] = {}
+            for lb in _ALL_LOBES:
+                m = self._align_lobe_mask(lobe_masks[lb], num_e, dev)
+                self.latest_lobe_mass[layer_idx][lb] = (
+                    float(probs[:, m].sum(dim=-1).mean().item()) if m.any() else 0.0
+                )
 
     def _mode_parameters(self, layer_idx: int) -> Tuple[float, float, float]:
         cfg, taper = self.config, self.layer_taper(layer_idx)
@@ -583,14 +597,14 @@ class ThalamicReticularController:
             delta = torch.zeros_like(z_tilde)
             dev = z_raw.device
             for c_idx, lb in enumerate(PLASTIC_LOBES):
-                m = lobe_masks[lb].to(device=dev)
+                m = self._align_lobe_mask(lobe_masks[lb], num_e, dev)
                 if not m.any() or lb == self._active_lobe_override:
                     continue
                 gap = F.relu(e_star - e_lobes[:, c_idx])
                 shift = -beta_eff * gap + (diffuse_gain * g_surprise * gap if g_surprise is not None else 0.0)
                 delta[:, m] = torch.clamp(shift.unsqueeze(-1) * logit_scale, min=-1e4, max=1e4)
 
-            bb_mask = lobe_masks[FunctionalLobe.SHARED_BACKBONE].to(device=dev)
+            bb_mask = self._align_lobe_mask(lobe_masks[FunctionalLobe.SHARED_BACKBONE], num_e, dev)
             if bb_mask.any():
                 delta[:, bb_mask] = 0.0
             z_tilde = torch.clamp(z_tilde + delta, min=-1e4, max=1e4)

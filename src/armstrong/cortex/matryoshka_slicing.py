@@ -624,9 +624,9 @@ class MatryoshkaSliceRuntime:
                     continue
                 w = blocks[l_idx].shared_expert.down_proj.weight
                 if l_idx not in self._base_shared_down:
-                    self._base_shared_down[l_idx] = w.detach().clone()
-                base = self._base_shared_down[l_idx]
-                updated = base.float() + delta_w.to(device=base.device, dtype=torch.float32)
+                    self._base_shared_down[l_idx] = w.detach().cpu().clone()
+                base = self._base_shared_down[l_idx].to(device=w.device, dtype=torch.float32)
+                updated = base + delta_w.to(device=w.device, dtype=torch.float32)
                 w.data.copy_(updated.to(device=w.device, dtype=w.dtype))
             self._applied_ridge_tier = target_tier
 
@@ -666,7 +666,7 @@ class MatryoshkaSliceRuntime:
     ) -> None:
         """Registers precomputed per-layer `shared_expert.down_proj` ridge compensation deltas."""
         key = tier.value if isinstance(tier, MatryoshkaSliceTier) else str(tier)
-        self._ridge_deltas[key] = {int(l_idx): dw.detach().clone() for l_idx, dw in shared_down_deltas.items()}
+        self._ridge_deltas[key] = {int(l_idx): dw.detach().cpu().clone() for l_idx, dw in shared_down_deltas.items()}
         if self._substrate is not None and self._active_tier_key == key:
             self._applied_ridge_tier = None
             self._sync_ridge_compensation_weights()

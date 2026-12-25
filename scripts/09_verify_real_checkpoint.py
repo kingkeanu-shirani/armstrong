@@ -67,11 +67,13 @@ from armstrong.subcortical.roc_calibration import (
     DEFAULT_EVAL_SEED,
     GhostAurocCalibrator,
     apply_calibrated_thresholds,
+    build_sentinel_ghost_thresholds,
     validate_eval_seed,
 )
 from armstrong.subcortical.thalamus_gate import ThalamusSensoryGate
 
 DEFAULT_THRESHOLD_CAL_SEED = 2028
+DEFAULT_SENTINEL_CAL_SEED = 2026
 
 
 # =============================================================================
@@ -2098,6 +2100,90 @@ def _resolve_prefill_skip_range(num_layers: int) -> Tuple[int, int]:
     return (lo, hi)
 
 
+def calibrate_checkpoint_sentinel_thresholds(
+    pruned_substrate: CorticalSubstrate,
+    laminar_mask: BrodmannLaminarMask,
+    tokenizer: Any,
+    *,
+    threshold_cal_seed: int = DEFAULT_SENTINEL_CAL_SEED,
+    per_track: int = 20,
+    sentinel_filter: bool = True,
+    min_youden_j: float = 0.70,
+    max_fpr_at_85_tpr: float = 0.15,
+    mute_tau: float = 1.01,
+    out_path: Optional[Union[str, Path]] = None,
+    device: Optional[torch.device] = None,
+    eval_seed: Optional[int] = None,
+    threshold_splits: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    forbidden_seeds: Sequence[int] = (),
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """
+    Reusable live Ghost-Receptor calibrator for packed 40-layer (or synthetic) checkpoints.
+
+    Calibrates all layers directly from `pruned_substrate.ghost_router_weights`
+    (`ghost_receptors.safetensors`) on a strictly disjoint `threshold_cal_seed` (default `2026`,
+    disjoint from CHAP `1969` and eval seeds `2027..2030`). When `sentinel_filter=True`, any
+    layer/modality with `youden_j < min_youden_j` (`0.70`) or `fpr_at_85_tpr > max_fpr_at_85_tpr`
+    (`0.15`) has its `tau` muted to `mute_tau` (`1.01`). Atomically writes
+    `sentinel_ghost_thresholds.json` to `out_path` when supplied.
+    """
+    cal_seed = int(threshold_cal_seed)
+    validate_eval_seed(cal_seed)
+    if eval_seed is not None and cal_seed == int(eval_seed):
+        raise ValueError(
+            f"threshold_cal_seed ({cal_seed}) must be disjoint from eval_seed ({eval_seed})."
+        )
+    if cal_seed in {int(s) for s in forbidden_seeds}:
+        raise ValueError(
+            f"threshold_cal_seed ({cal_seed}) collides with forbidden seeds {sorted(set(forbidden_seeds))}."
+        )
+
+    eff_device = device
+    if eff_device is None:
+        first_p = next(pruned_substrate.model.parameters(), None)
+        eff_device = first_p.device if first_p is not None else torch.device("cpu")
+
+    splits = (
+        threshold_splits
+        if threshold_splits is not None
+        else build_disjoint_split_dataset(
+            "threshold_calibration",
+            per_track=max(1, int(per_track)),
+            seed=cal_seed,
+        )
+    )
+
+    calibrator = GhostAurocCalibrator(
+        mask=laminar_mask,
+        seed=cal_seed,
+        target_tpr=0.85,
+        max_fpr=0.10,
+        token_pooling="last",
+        ghost_router_weights=pruned_substrate.ghost_router_weights,
+    )
+    split_batches = {
+        split_name: _encode_split_rows_to_batches(
+            splits[split_name],
+            tokenizer=tokenizer,
+            device=eff_device,
+            use_prompt_only=True,
+        )
+        for split_name in ("reason", "trivia", "arith")
+    }
+    cal_report = calibrator.evaluate(pruned_substrate, split_batches)
+    thr_dict = build_sentinel_ghost_thresholds(
+        cal_report,
+        min_youden_j=min_youden_j,
+        max_fpr_at_85_tpr=max_fpr_at_85_tpr,
+        mute_tau=mute_tau,
+        sentinel_filter=sentinel_filter,
+    )
+    if out_path is not None:
+        atomic_write_json(out_path, thr_dict)
+    cal_summary = cal_report.to_report_dict().get("overall")
+    return thr_dict, cal_summary
+
+
 def _calibrate_or_load_thresholds(
     pruned_substrate: CorticalSubstrate,
     laminar_mask: BrodmannLaminarMask,
@@ -2108,17 +2194,25 @@ def _calibrate_or_load_thresholds(
     threshold_cal_seed: int,
     is_synthetic: bool,
     device: torch.device,
+    *,
+    sentinel_filter: bool = False,
+    min_youden_j: float = 0.70,
+    max_fpr_at_85_tpr: float = 0.15,
+    mute_tau: float = 1.01,
+    out_sentinel_path: Optional[Union[str, Path]] = None,
 ) -> Tuple[Dict[str, Any], str, Optional[Dict[str, Any]]]:
     """
     Loads `--thresholds` via `apply_calibrated_thresholds` compatibility check ONLY if:
       - Not `--synthetic`,
+      - Not `--sentinel-filter` (which explicitly requests live sentinel calibration),
       - File exists,
       - `num_layers` matches `laminar_mask.num_layers`,
       - `int(thresholds_data.get("seed", -1)) != int(eval_seed)` and `!= CALIBRATION_SEED`.
-    Otherwise (and always in `--synthetic` mode), calibrates thresholds strictly on the
-    disjoint `threshold_calibration` split (`seed=threshold_cal_seed`) using `GhostAurocCalibrator`.
+    Otherwise calibrates thresholds strictly on the disjoint `threshold_calibration` split
+    (`seed=threshold_cal_seed`) using `GhostAurocCalibrator` (and applies `--sentinel-filter`
+    when enabled, writing `sentinel_ghost_thresholds.json` to `out_sentinel_path`).
     """
-    if not is_synthetic and thresholds_path is not None:
+    if not is_synthetic and not sentinel_filter and thresholds_path is not None:
         t_path = Path(thresholds_path)
         if t_path.exists():
             data = json.loads(t_path.read_text(encoding="utf-8"))
@@ -2133,27 +2227,22 @@ def _calibrate_or_load_thresholds(
             ):
                 return data, f"loaded:{t_path}", None
 
-    calibrator = GhostAurocCalibrator(
-        mask=laminar_mask,
-        seed=threshold_cal_seed,
-        target_tpr=0.85,
-        max_fpr=0.10,
-        token_pooling="last",
-        ghost_router_weights=pruned_substrate.ghost_router_weights,
+    thr_dict, cal_summary = calibrate_checkpoint_sentinel_thresholds(
+        pruned_substrate=pruned_substrate,
+        laminar_mask=laminar_mask,
+        tokenizer=tokenizer,
+        threshold_cal_seed=threshold_cal_seed,
+        sentinel_filter=sentinel_filter,
+        min_youden_j=min_youden_j,
+        max_fpr_at_85_tpr=max_fpr_at_85_tpr,
+        mute_tau=mute_tau,
+        out_path=out_sentinel_path if sentinel_filter else None,
+        device=device,
+        eval_seed=eval_seed,
+        threshold_splits=threshold_splits,
     )
-    split_batches = {
-        split_name: _encode_split_rows_to_batches(
-            threshold_splits[split_name],
-            tokenizer=tokenizer,
-            device=device,
-            use_prompt_only=True,
-        )
-        for split_name in ("reason", "trivia", "arith")
-    }
-    cal_report = calibrator.evaluate(pruned_substrate, split_batches)
-    thr_dict = cal_report.to_thresholds_dict()
-    cal_summary = cal_report.to_report_dict().get("overall")
-    return thr_dict, f"calibrated_on_disjoint_seed_{threshold_cal_seed}", cal_summary
+    suffix = "_sentinel_filtered" if sentinel_filter else ""
+    return thr_dict, f"calibrated_on_disjoint_seed_{threshold_cal_seed}{suffix}", cal_summary
 
 
 class _TimedMcpRegistry(McpHotToolRegistry):
@@ -2463,11 +2552,48 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--sentinel-filter",
+        action="store_true",
+        help=(
+            "Live-calibrate all checkpoint layers from ghost_receptors.safetensors on "
+            "--threshold-calibration-seed (e.g. 2026) and mute noisy layers whose Youden J < 0.70 "
+            "or FPR@85%TPR > 0.15 to tau=1.01, saving sentinel_ghost_thresholds.json to --output-dir."
+        ),
+    )
+    parser.add_argument(
+        "--sentinel-min-youden-j",
+        type=float,
+        default=0.70,
+        help="Minimum per-layer Youden J required to keep a Ghost sentinel unmuted (default: 0.70).",
+    )
+    parser.add_argument(
+        "--sentinel-max-fpr85",
+        type=float,
+        default=0.15,
+        help="Maximum per-layer FPR@85%TPR allowed before muting a Ghost sentinel (default: 0.15).",
+    )
+    parser.add_argument(
+        "--sentinel-mute-tau",
+        type=float,
+        default=1.01,
+        help="Muted threshold written for noisy layers failing --sentinel-filter (default: 1.01).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Optional output directory for sentinel_ghost_thresholds.json and default Proof-2 report.",
+    )
+    parser.add_argument(
+        "--out-sentinel-thresholds",
+        default=None,
+        help="Optional explicit output path for sentinel_ghost_thresholds.json.",
+    )
+    parser.add_argument(
         "--out-report",
         "--output-json",
         dest="out_report",
-        default="artifacts/real_weight_proof2_report.json",
-        help="Output path for atomic Proof-2 JSON report.",
+        default=None,
+        help="Output path for atomic Proof-2 JSON report (default: <output-dir>/real_weight_proof2_report.json or artifacts/real_weight_proof2_report.json).",
     )
     return parser.parse_args(argv)
 
@@ -3062,6 +3188,15 @@ def run_proof2_verification(args: argparse.Namespace) -> Dict[str, Any]:
             )
 
     # 5. Calibrate or load disjoint Ghost-Receptor thresholds
+    sentinel_filter = bool(getattr(args, "sentinel_filter", False))
+    output_dir_arg = getattr(args, "output_dir", None)
+    out_sentinel_arg = getattr(args, "out_sentinel_thresholds", None)
+    out_sentinel_path: Optional[Path] = None
+    if out_sentinel_arg:
+        out_sentinel_path = Path(out_sentinel_arg)
+    elif sentinel_filter and output_dir_arg:
+        out_sentinel_path = Path(output_dir_arg) / "sentinel_ghost_thresholds.json"
+
     thresholds_dict, threshold_source, calibration_auroc = _calibrate_or_load_thresholds(
         pruned_substrate=pruned_substrate,
         laminar_mask=laminar_mask,
@@ -3072,6 +3207,11 @@ def run_proof2_verification(args: argparse.Namespace) -> Dict[str, Any]:
         threshold_cal_seed=args.threshold_calibration_seed,
         is_synthetic=bool(args.synthetic),
         device=device,
+        sentinel_filter=sentinel_filter,
+        min_youden_j=float(getattr(args, "sentinel_min_youden_j", 0.70)),
+        max_fpr_at_85_tpr=float(getattr(args, "sentinel_max_fpr85", 0.15)),
+        mute_tau=float(getattr(args, "sentinel_mute_tau", 1.01)),
+        out_sentinel_path=out_sentinel_path,
     )
 
     # 6. Evaluate closed-book pruned arm (`ghost_interrupts=False`)
@@ -3192,12 +3332,35 @@ def run_proof2_verification(args: argparse.Namespace) -> Dict[str, Any]:
         report["synthetic_pack_stats"] = pack_stats
     if calibration_auroc is not None:
         report["threshold_calibration_auroc"] = calibration_auroc
+    if sentinel_filter:
+        report["sentinel_ghost_calibration"] = {
+            "sentinel_filter_applied": True,
+            "threshold_calibration_seed": int(args.threshold_calibration_seed),
+            "num_layers": int(thresholds_dict.get("num_layers", laminar_mask.num_layers)),
+            "min_youden_j": float(getattr(args, "sentinel_min_youden_j", 0.70)),
+            "max_fpr_at_85_tpr": float(getattr(args, "sentinel_max_fpr85", 0.15)),
+            "mute_tau": float(getattr(args, "sentinel_mute_tau", 1.01)),
+            "muted_fact_layers": list(thresholds_dict.get("muted_fact_layers", [])),
+            "muted_calc_layers": list(thresholds_dict.get("muted_calc_layers", [])),
+            "active_fact_layers": list(thresholds_dict.get("active_fact_layers", [])),
+            "active_calc_layers": list(thresholds_dict.get("active_calc_layers", [])),
+            "out_sentinel_thresholds": str(out_sentinel_path) if out_sentinel_path is not None else None,
+        }
     if omega_verification is not None:
         report["omega_verification"] = omega_verification
     if connectome_v070 is not None:
         report["connectome_v070"] = connectome_v070
 
-    out_path = atomic_write_json(args.out_report, report)
+    resolved_out_report = (
+        args.out_report
+        if args.out_report
+        else (
+            str(Path(output_dir_arg) / "real_weight_proof2_report.json")
+            if output_dir_arg
+            else "artifacts/real_weight_proof2_report.json"
+        )
+    )
+    out_path = atomic_write_json(resolved_out_report, report)
     print(f"[Armstrong Proof-2] Saved atomic report -> {out_path}")
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return report

@@ -296,29 +296,184 @@ def _inspect_structural_invariants(substrate: CorticalSubstrate) -> Dict[str, An
     }
 
 
+def configure_vram_safe_trainable_params(
+    model: nn.Module,
+    device: torch.device,
+    *,
+    freeze_threshold_bytes: int = 4 * (1024 ** 3),
+    max_trainable_params: int = 1_200_000_000,
+) -> Tuple[List[nn.Parameter], Optional[Dict[str, bool]], Dict[str, Any]]:
+    """
+    80 GB H100 VRAM-safe trainable subset selector for Stage 1 SFT & Stage 2 AZR RLVR.
+
+    When running on CUDA with a large real checkpoint (`total_param_bytes > freeze_threshold_bytes`,
+    e.g. `22.89B` BF16 `~42.7 GiB`), freezes heavy 3D routed expert FFN blocks (`.experts.`),
+    token embeddings, and vision tower weights so `AdamW` only attaches to routing-critical &
+    boundary-healing parameters (`mlp.gate`, `shared_expert`, `shared_expert_gate`, norms, `mtp`,
+    and late-layer mixers capped at `<= max_trainable_params`). Keeps total VRAM well under
+    `74 GiB` on a single 80 GB H100 while leaving small synthetic/CPU models full-parameter.
+    """
+    total_params = sum(int(p.numel()) for p in model.parameters())
+    total_bytes = sum(int(p.numel()) * int(p.element_size()) for p in model.parameters())
+    weight_gib = total_bytes / float(1024 ** 3)
+
+    if device.type != "cuda" or total_bytes <= int(freeze_threshold_bytes):
+        params = [p for p in model.parameters() if p.requires_grad]
+        t_count = sum(int(p.numel()) for p in params)
+        # BF16/FP32 grads + FP32 AdamW (m + v) estimate
+        est_vram_gib = weight_gib + (t_count * 10.0) / float(1024 ** 3)
+        return params, None, {
+            "vram_safe_subset_active": False,
+            "trainable_param_count": int(t_count),
+            "total_param_count": int(total_params),
+            "trainable_fraction": round(t_count / max(total_params, 1), 6),
+            "weights_gib": round(weight_gib, 3),
+            "estimated_steady_state_vram_gib": round(est_vram_gib, 3),
+        }
+
+    orig_req_grad = {n: bool(p.requires_grad) for n, p in model.named_parameters()}
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    # Tier 1: Router gates, shared experts, norms, and NEXTN MTP head
+    # Tier 2: Late-layer token-mixer projections (if budget remains within max_trainable_params)
+    tier1: List[Tuple[str, nn.Parameter]] = []
+    tier2: List[Tuple[str, nn.Parameter]] = []
+    for name, p in model.named_parameters():
+        low = name.lower()
+        is_heavy_frozen = (
+            ".experts." in low
+            or low.endswith(".experts")
+            or "embed_tokens" in low
+            or low.startswith("visual.")
+            or ".visual." in low
+            or low.startswith("vision_")
+            or "lm_head" in low
+        )
+        if is_heavy_frozen:
+            continue
+        if (
+            ".mlp.gate" in low
+            or "shared_expert" in low
+            or "norm" in low
+            or "mtp" in low
+        ):
+            tier1.append((name, p))
+        else:
+            tier2.append((name, p))
+
+    selected: List[nn.Parameter] = []
+    selected_count = 0
+    for _name, p in tier1:
+        n_el = int(p.numel())
+        if selected_count + n_el <= int(max_trainable_params):
+            p.requires_grad_(True)
+            selected.append(p)
+            selected_count += n_el
+    # Add late-layer mixers from deepest layer backwards while remaining under budget
+    for _name, p in reversed(tier2):
+        n_el = int(p.numel())
+        if selected_count + n_el <= int(max_trainable_params):
+            p.requires_grad_(True)
+            selected.append(p)
+            selected_count += n_el
+
+    # BF16 grads (2B) + FP32 AdamW moments (8B) + ~5.5 GiB #47467-checkpointed activations
+    est_vram_gib = weight_gib + (selected_count * 10.0) / float(1024 ** 3) + 5.5
+    return selected, orig_req_grad, {
+        "vram_safe_subset_active": True,
+        "trainable_param_count": int(selected_count),
+        "total_param_count": int(total_params),
+        "trainable_fraction": round(selected_count / max(total_params, 1), 6),
+        "weights_gib": round(weight_gib, 3),
+        "estimated_steady_state_vram_gib": round(est_vram_gib, 3),
+    }
+
+
+def restore_trainable_params(model: nn.Module, orig_req_grad: Optional[Dict[str, bool]]) -> None:
+    if orig_req_grad is None:
+        return
+    for name, p in model.named_parameters():
+        if name in orig_req_grad:
+            p.requires_grad_(orig_req_grad[name])
+
+
 def _stage_substrate_to_dir(
     substrate: CorticalSubstrate,
     stage_dir: Path,
     *,
     source_ckpt_dir: Optional[Path] = None,
     raw_config_override: Optional[Dict[str, Any]] = None,
+    max_shard_bytes: int = 4_500_000_000,
 ) -> Path:
     """
     Writes `substrate.model` weights + `model.safetensors.index.json` + `config.json` +
-    ancillary tokenizer/processor assets to `stage_dir` so `CheckpointSurgicalPacker.pack_directory`
-    or `09_verify_real_checkpoint.py` can consume it cleanly.
+    `ghost_receptors.safetensors` + `armstrong_laminar_mask.json` + ancillary tokenizer assets
+    to `stage_dir`. Streams multi-shard `.safetensors` files shard-by-shard to keep host RAM
+    bounded on `22.89B` (`~42.7 GiB`) checkpoints.
     """
     from safetensors.torch import save_file
 
     stage_dir.mkdir(parents=True, exist_ok=True)
-    sd = {k: v.detach().cpu().contiguous() for k, v in substrate.model.state_dict().items()}
-    shard_name = "model.safetensors"
-    save_file(sd, str(stage_dir / shard_name))
+    model_sd = substrate.model.state_dict()
+    weight_map: Dict[str, str] = {}
+    total_bytes = 0
 
-    total_bytes = sum(t.numel() * t.element_size() for t in sd.values())
+    # Preserve source multi-shard grouping when available so each shard stays <= ~5 GiB
+    src_index = source_ckpt_dir / "model.safetensors.index.json" if source_ckpt_dir is not None else None
+    shard_groups: List[Tuple[str, List[str]]] = []
+    if src_index is not None and src_index.is_file():
+        src_wm = json.loads(src_index.read_text(encoding="utf-8")).get("weight_map", {})
+        by_shard: Dict[str, List[str]] = {}
+        assigned: set[str] = set()
+        for key, sname in sorted(src_wm.items()):
+            if key in model_sd:
+                by_shard.setdefault(str(sname), []).append(key)
+                assigned.add(key)
+        leftover = sorted(k for k in model_sd.keys() if k not in assigned)
+        if by_shard:
+            shard_groups = [(sname, keys) for sname, keys in sorted(by_shard.items())]
+            if leftover:
+                shard_groups[-1][1].extend(leftover)
+
+    if not shard_groups:
+        est_total = sum(int(t.numel()) * int(t.element_size()) for t in model_sd.values())
+        if est_total <= max_shard_bytes:
+            shard_groups = [("model.safetensors", sorted(model_sd.keys()))]
+        else:
+            chunks: List[List[str]] = []
+            cur_chunk: List[str] = []
+            cur_bytes = 0
+            for k in sorted(model_sd.keys()):
+                t = model_sd[k]
+                b = int(t.numel()) * int(t.element_size())
+                if cur_chunk and (cur_bytes + b > max_shard_bytes):
+                    chunks.append(cur_chunk)
+                    cur_chunk = []
+                    cur_bytes = 0
+                cur_chunk.append(k)
+                cur_bytes += b
+            if cur_chunk:
+                chunks.append(cur_chunk)
+            n_shards = len(chunks)
+            shard_groups = [
+                (f"model-{idx:05d}-of-{n_shards:05d}.safetensors", keys)
+                for idx, keys in enumerate(chunks, start=1)
+            ]
+
+    for shard_name, keys in shard_groups:
+        shard_sd: Dict[str, torch.Tensor] = {}
+        for k in keys:
+            t_cpu = model_sd[k].detach().cpu().contiguous()
+            shard_sd[k] = t_cpu
+            weight_map[k] = shard_name
+            total_bytes += int(t_cpu.numel()) * int(t_cpu.element_size())
+        save_file(shard_sd, str(stage_dir / shard_name))
+        del shard_sd
+
     index_payload = {
         "metadata": {"total_size": int(total_bytes)},
-        "weight_map": {k: shard_name for k in sorted(sd.keys())},
+        "weight_map": dict(sorted(weight_map.items())),
     }
     atomic_write_json(stage_dir / "model.safetensors.index.json", index_payload)
 
@@ -551,7 +706,7 @@ def run_stage1_brain_v1_sft(
     ckpt_audit_raw = configure_qwen35_moe_checkpointing(model, use_reentrant=False)
     ckpt_audit = _audit_47467_checkpointing(model, ckpt_audit_raw)
 
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    trainable_params, orig_req_grad, vram_audit = configure_vram_safe_trainable_params(model, device)
     optimizer = torch.optim.AdamW(trainable_params, lr=float(lr), weight_decay=0.0)
 
     effective_mask = (obs_mask_t > 0) & (resp_mask_t > 0)
@@ -609,6 +764,10 @@ def run_stage1_brain_v1_sft(
             loss_history.append(round(float(loss.item()), 6))
     finally:
         model.eval()
+        restore_trainable_params(model, orig_req_grad)
+        del optimizer
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     elapsed_sec = round(time.perf_counter() - t0, 3)
     return {
@@ -625,6 +784,7 @@ def run_stage1_brain_v1_sft(
         "obs_max_abs_grad": float(max_obs_grad_seen),
         "final_cortex_logit_grad_norm": round(last_cortex_grad_norm, 6),
         "checkpointing_47467_audit": ckpt_audit,
+        "vram_audit": vram_audit,
         "elapsed_sec": elapsed_sec,
     }
 
@@ -787,7 +947,7 @@ def run_stage2_azr_tree_grpo(
         old_log_probs = ref_log_probs.detach().clone()
 
     loss_fn = TreeGrpoLoss(clip_eps=0.2, kl_beta=0.04)
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    trainable_params, orig_req_grad, vram_audit = configure_vram_safe_trainable_params(model, device)
     optimizer = torch.optim.AdamW(trainable_params, lr=float(lr), weight_decay=0.0)
 
     loss_history: List[float] = []
@@ -836,6 +996,10 @@ def run_stage2_azr_tree_grpo(
             last_metrics = {k: round(float(v.item()), 6) for k, v in metrics_t.items()}
     finally:
         model.eval()
+        restore_trainable_params(model, orig_req_grad)
+        del optimizer
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     elapsed_sec = round(time.perf_counter() - t0, 3)
     return {
@@ -860,6 +1024,7 @@ def run_stage2_azr_tree_grpo(
         "obs_max_abs_grad": float(max_obs_grad_seen),
         "final_cortex_logit_grad_norm": round(last_cortex_grad_norm, 6),
         "checkpointing_47467_audit": ckpt_audit,
+        "vram_audit": vram_audit,
         "elapsed_sec": elapsed_sec,
     }
 
@@ -882,6 +1047,8 @@ def run_stage3_omega_verification(
     eval_per_track: int,
     device: torch.device,
     enable_connectome: bool = False,
+    sentinel_thresholds: Optional[str] = None,
+    save_trained_checkpoint: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     Stage 3: Executes Proof-2 closed-book vs. Ghost-interrupted neuromorphic arm PLUS
@@ -895,14 +1062,20 @@ def run_stage3_omega_verification(
     proof2_mod.validate_proof2_seeds(eval_seed, threshold_cal_seed)
 
     stage3_report_path = output_dir / "stage3_proof2_omega_report.json"
+    trained_ckpt_dir: Optional[Path] = None
 
     if not synthetic_smoke:
-        stage2_ckpt_dir = output_dir / "stage2_omega_rl_checkpoint"
+        stage2_ckpt_dir = (
+            Path(save_trained_checkpoint)
+            if save_trained_checkpoint is not None
+            else (output_dir / "stage2_omega_rl_checkpoint")
+        )
         _stage_substrate_to_dir(
             substrate,
             stage2_ckpt_dir,
             source_ckpt_dir=source_ckpt_dir,
         )
+        trained_ckpt_dir = stage2_ckpt_dir
         proof2_argv = [
             "--checkpoint-dir",
             str(stage2_ckpt_dir),
@@ -916,11 +1089,20 @@ def run_stage3_omega_verification(
             "--out-report",
             str(stage3_report_path),
         ]
+        if sentinel_thresholds:
+            proof2_argv.extend(["--thresholds", str(sentinel_thresholds)])
         if enable_connectome:
             proof2_argv.append("--enable-connectome")
         proof2_args = proof2_mod.parse_args(proof2_argv)
         full_report = proof2_mod.run_proof2_verification(proof2_args)
     else:
+        if save_trained_checkpoint is not None:
+            _stage_substrate_to_dir(
+                substrate,
+                Path(save_trained_checkpoint),
+                source_ckpt_dir=source_ckpt_dir,
+            )
+            trained_ckpt_dir = Path(save_trained_checkpoint)
         # Evaluate the EXACT Stage-2-trained synthetic checkpoint through 09_verify_real_checkpoint's
         # anti-leakage Proof-2 + --enable-omega pipeline!
         per_track = max(1, int(eval_per_track))
@@ -1046,6 +1228,8 @@ def run_stage3_omega_verification(
     }
     if connectome_rep is not None:
         stage3_out["connectome_v070"] = connectome_rep
+    if trained_ckpt_dir is not None:
+        stage3_out["trained_checkpoint_dir"] = str(trained_ckpt_dir)
     return stage3_out
 
 
@@ -1604,6 +1788,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--sentinel-thresholds",
+        default=None,
+        help="Optional pre-calibrated 40-layer sentinel_ghost_thresholds.json path forwarded to Stage 3.",
+    )
+    parser.add_argument(
+        "--save-trained-checkpoint",
+        default=None,
+        help="Optional directory path to export the Stage-1/2 trained packed checkpoint for downstream Stage 3 Pure RSI.",
+    )
+    parser.add_argument(
         "--sft-steps",
         type=int,
         default=None,
@@ -1750,6 +1944,12 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             eval_per_track=eval_per_track,
             device=device,
             enable_connectome=enable_connectome,
+            sentinel_thresholds=getattr(args, "sentinel_thresholds", None),
+            save_trained_checkpoint=(
+                Path(args.save_trained_checkpoint)
+                if getattr(args, "save_trained_checkpoint", None)
+                else None
+            ),
         )
 
         # Stage 4 — Optional Gen-2 (~11.8B) & Gen-3 (~9B) Iterative CHAP + SVD + Distillation + Packing

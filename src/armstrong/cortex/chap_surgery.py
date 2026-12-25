@@ -1840,11 +1840,44 @@ class BoundaryDistillationTrainer:
             student_substrate.attach_router_hooks(cale_rt.make_router_interceptor())
             attached_mask = True
 
-        params = (
-            list(trainable_params)
-            if trainable_params is not None
-            else [p for p in student_model.parameters() if p.requires_grad]
-        )
+        orig_req_grad: Optional[Dict[str, bool]] = None
+        if trainable_params is not None:
+            params = list(trainable_params)
+        else:
+            first_p = next(student_model.parameters(), None)
+            total_bytes = sum(p.numel() * p.element_size() for p in student_model.parameters())
+            if first_p is not None and first_p.device.type == "cuda" and total_bytes > 4 * (1024 ** 3):
+                # 80 GB H100 VRAM-safe subset: freeze 3D routed expert FFN banks, embeddings, and ViT
+                # so weights + grads + FP32 AdamW states stay comfortably below 74 GiB.
+                orig_req_grad = {n: p.requires_grad for n, p in student_model.named_parameters()}
+                max_trainable_params = 1_200_000_000
+                selected: List[nn.Parameter] = []
+                selected_count = 0
+                for name, p in student_model.named_parameters():
+                    low = name.lower()
+                    is_heavy_frozen = (
+                        ".experts." in low
+                        or low.endswith(".experts")
+                        or "embed_tokens" in low
+                        or low.startswith("visual.")
+                        or ".visual." in low
+                        or low.startswith("vision_")
+                    )
+                    is_priority = (
+                        ".mlp.gate" in low
+                        or "shared_expert" in low
+                        or "norm" in low
+                        or "mtp" in low
+                    )
+                    if not is_heavy_frozen and is_priority and (selected_count + p.numel() <= max_trainable_params):
+                        p.requires_grad_(True)
+                        selected.append(p)
+                        selected_count += int(p.numel())
+                    else:
+                        p.requires_grad_(False)
+                params = selected
+            else:
+                params = [p for p in student_model.parameters() if p.requires_grad]
         optimizer = torch.optim.AdamW(params, lr=self.lr) if params else None
 
         gen = torch.Generator().manual_seed(self.seed)
@@ -1896,6 +1929,14 @@ class BoundaryDistillationTrainer:
         finally:
             if attached_mask:
                 student_substrate.clear_hooks()
+            if orig_req_grad is not None:
+                for name, p in student_model.named_parameters():
+                    if name in orig_req_grad:
+                        p.requires_grad_(orig_req_grad[name])
+            if optimizer is not None:
+                del optimizer
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
             if teacher_was_training:
                 teacher_model.train()
             else:

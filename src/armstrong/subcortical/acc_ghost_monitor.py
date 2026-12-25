@@ -59,9 +59,12 @@ class AccGhostMonitor:
         # Focus on the latest generated/prefill query token position
         last_token_logits = raw_router_logits.reshape(-1, raw_router_logits.shape[-1])[-1].float()
         probs = F.softmax(last_token_logits, dim=-1)
+        num_cols = int(probs.shape[-1])
 
-        fact_mass = float(probs[spec.ghost_fact_experts].sum().item()) if spec.ghost_fact_experts else 0.0
-        calc_mass = float(probs[spec.ghost_calc_experts].sum().item()) if spec.ghost_calc_experts else 0.0
+        fact_ids = [e for e in spec.ghost_fact_experts if 0 <= e < num_cols]
+        calc_ids = [e for e in spec.ghost_calc_experts if 0 <= e < num_cols]
+        fact_mass = float(probs[fact_ids].sum().item()) if fact_ids else 0.0
+        calc_mass = float(probs[calc_ids].sum().item()) if calc_ids else 0.0
 
         self._step_fact_mass[layer_idx] = fact_mass
         self._step_calc_mass[layer_idx] = calc_mass
@@ -116,8 +119,12 @@ class AccGhostMonitor:
         )
 
     def calibrate_layer_threshold(self, layer_idx: int, fact_delta: float = 0.0, calc_delta: float = 0.0) -> None:
-        """Called by the Sleep Consolidation Daemon to tighten or relax nociceptive sensitivity."""
-        if layer_idx in self.tau_fact:
+        """Called by the Sleep Consolidation Daemon to tighten or relax nociceptive sensitivity.
+
+        Sentinel-muted layers (`tau >= 1.0`, e.g. `1.01`) are preserved muted so delta nudges
+        never un-mute noisy Full-Attention layers.
+        """
+        if layer_idx in self.tau_fact and self.tau_fact[layer_idx] < 1.0:
             self.tau_fact[layer_idx] = min(max(self.tau_fact[layer_idx] + fact_delta, 0.05), 0.85)
-        if layer_idx in self.tau_calc:
+        if layer_idx in self.tau_calc and self.tau_calc[layer_idx] < 1.0:
             self.tau_calc[layer_idx] = min(max(self.tau_calc[layer_idx] + calc_delta, 0.05), 0.85)

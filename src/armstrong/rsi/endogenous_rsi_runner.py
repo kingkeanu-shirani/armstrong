@@ -565,6 +565,7 @@ class EndogenousRsiRunner:
         }
         self._skill_counter: int = 0
         self._incumbent_scalar_score: float = 0.50
+        self._ghost_pre_handles: List[torch.utils.hooks.RemovableHandle] = []
 
     # ------------------------------------------------------------------
     # Composed Single-Checkpoint Hooks (TRN + Matryoshka + ACC Pre-Mask)
@@ -574,6 +575,12 @@ class EndogenousRsiRunner:
         first_p = next(self.substrate.model.parameters(), None)
         return first_p.device if first_p is not None else torch.device("cpu")
 
+    def _clear_composed_hooks(self) -> None:
+        self.substrate.clear_hooks()
+        for h in self._ghost_pre_handles:
+            h.remove()
+        self._ghost_pre_handles.clear()
+
     def _attach_composed_hooks(
         self,
         *,
@@ -581,15 +588,53 @@ class EndogenousRsiRunner:
         tier: MatryoshkaSliceTier,
         active_lobe_override: Optional[FunctionalLobe] = None,
     ) -> None:
+        self._clear_composed_hooks()
         self.trn_controller.set_mode(mode)
         self.trn_controller.set_active_lobe_override(active_lobe_override)
         self.trn_controller.set_isolated_lobes(None)
         self.matryoshka.set_slice(tier)
         slice_interceptor = self.matryoshka.make_router_interceptor(acc_monitor=None)
 
+        # On physically packed checkpoints (`gate` has k_l < 256 packed experts), project the
+        # intact 256-expert `ghost_receptors.safetensors` matrix on gate inputs so AccGhostMonitor
+        # observes true full-router Ghost Receptor probabilities without touching packed routing.
+        ghost_weights = getattr(self.substrate, "ghost_router_weights", None) or {}
+        packed_ghost_layers: Set[int] = set()
+        if ghost_weights:
+            for l_idx, _mlp, gate in self.substrate.discover_moe_blocks():
+                g_w = ghost_weights.get(l_idx)
+                if not isinstance(g_w, torch.Tensor) or g_w.ndim != 2:
+                    continue
+                gate_w = getattr(gate, "weight", None)
+                gate_out = int(gate_w.shape[0]) if isinstance(gate_w, torch.Tensor) and gate_w.ndim >= 1 else 0
+                if int(g_w.shape[0]) > gate_out > 0:
+                    packed_ghost_layers.add(l_idx)
+
+                    def _make_ghost_pre(lid: int, gw_ref: torch.Tensor):
+                        def _pre(_mod: nn.Module, inputs: Tuple[Any, ...]) -> None:
+                            if not inputs or not isinstance(inputs[0], torch.Tensor):
+                                return
+                            h = inputs[0].detach()
+                            h_last = h.reshape(-1, h.shape[-1])[-1:].float()
+                            full_logits = F.linear(h_last, gw_ref.to(device=h_last.device, dtype=torch.float32))
+                            self.orchestrator.acc.observe_layer_logits(lid, full_logits)
+                        return _pre
+
+                    self._ghost_pre_handles.append(gate.register_forward_pre_hook(_make_ghost_pre(l_idx, g_w)))
+
+        orig_trn_acc = self.trn_controller.acc_monitor
+
         def _composed(layer_idx: int, raw_router_logits: torch.Tensor) -> torch.Tensor:
-            # 1. TRN feeds exact raw pre-mask logits into AccGhostMonitor before modulation
-            mod_logits = self.trn_controller.modulate_layer_logits(layer_idx, raw_router_logits)
+            # Avoid overwriting 256-expert ghost_receptors.safetensors observations with k_l-dim packed logits
+            if layer_idx in packed_ghost_layers and orig_trn_acc is self.orchestrator.acc:
+                self.trn_controller.acc_monitor = None
+                try:
+                    mod_logits = self.trn_controller.modulate_layer_logits(layer_idx, raw_router_logits)
+                finally:
+                    self.trn_controller.acc_monitor = orig_trn_acc
+            else:
+                # 1. TRN feeds exact raw pre-mask logits into AccGhostMonitor before modulation
+                mod_logits = self.trn_controller.modulate_layer_logits(layer_idx, raw_router_logits)
             # 2. Matryoshka applies nested prefix slice mask + REAP renorm + sentinel telemetry
             return slice_interceptor(layer_idx, mod_logits)
 
@@ -641,7 +686,7 @@ class EndogenousRsiRunner:
                 "lobe_mass": lobe_mass_avg,
             }
         finally:
-            self.substrate.clear_hooks()
+            self._clear_composed_hooks()
         return logits_out, mtp_out, telemetry
 
     @torch.no_grad()
@@ -678,6 +723,7 @@ class EndogenousRsiRunner:
         mode: ThalamicGainMode = ThalamicGainMode.BALANCED,
         tier: MatryoshkaSliceTier = MatryoshkaSliceTier.SLICE_FULL_22P9B,
         active_lobe_override: Optional[FunctionalLobe] = None,
+        layer_filter: Optional[Set[int]] = None,
     ) -> Tuple[Dict[int, torch.Tensor], Dict[int, torch.Tensor]]:
         captured_x: Dict[int, List[torch.Tensor]] = {}
         captured_logits: Dict[int, List[torch.Tensor]] = {}
@@ -685,6 +731,8 @@ class EndogenousRsiRunner:
 
         blocks = self.substrate.discover_moe_blocks()
         for l_idx, mlp, _gate in blocks:
+            if layer_filter is not None and l_idx not in layer_filter:
+                continue
             captured_x[l_idx] = []
             captured_logits[l_idx] = []
 
@@ -705,7 +753,8 @@ class EndogenousRsiRunner:
         def _capture_interceptor(layer_idx: int, raw_router_logits: torch.Tensor) -> torch.Tensor:
             mod_logits = self.trn_controller.modulate_layer_logits(layer_idx, raw_router_logits)
             eff = slice_interceptor(layer_idx, mod_logits)
-            captured_logits[layer_idx].append(eff.detach().reshape(-1, eff.shape[-1]))
+            if layer_idx in captured_logits:
+                captured_logits[layer_idx].append(eff.detach().reshape(-1, eff.shape[-1]))
             return eff
 
         self.substrate.attach_router_hooks(interceptor=_capture_interceptor)
@@ -714,7 +763,7 @@ class EndogenousRsiRunner:
             for batch in batches:
                 _run_model_forward(self.substrate.model, batch.to(device=dev))
         finally:
-            self.substrate.clear_hooks()
+            self._clear_composed_hooks()
             for h in pre_handles:
                 h.remove()
 
@@ -722,30 +771,85 @@ class EndogenousRsiRunner:
         lg_map = {l: torch.cat(chunks, dim=0) for l, chunks in captured_logits.items() if chunks}
         return x_map, lg_map
 
-    def _snapshot_model_weights(self) -> Dict[str, Any]:
+    def _total_model_param_bytes(self) -> int:
+        return sum(int(p.numel()) * int(p.element_size()) for p in self.substrate.model.parameters())
+
+    @staticmethod
+    def _param_fingerprint(param: torch.Tensor) -> Tuple[Tuple[int, ...], str, float, float]:
+        with torch.no_grad():
+            flat = param.detach().reshape(-1)
+            first_val = float(flat[0].float().item()) if flat.numel() > 0 else 0.0
+            norm_val = float(flat.float().norm().item()) if flat.numel() > 0 else 0.0
+        return (tuple(param.shape), str(param.dtype), norm_val, first_val)
+
+    def _snapshot_model_weights(
+        self,
+        *,
+        target_layers: Optional[Sequence[int]] = None,
+        large_model_threshold_bytes: int = 2 * (1024 ** 3),
+    ) -> Dict[str, Any]:
+        """
+        Snapshots model parameters strictly onto host CPU RAM (`.detach().cpu().clone()`) so
+        candidate edits on an 80 GB H100 (`~42.7 GiB` BF16 weights) never allocate a second
+        full model copy on `cuda:0`. On large models (`> large_model_threshold_bytes`), clones
+        only `target_layers` onto CPU RAM and stores lightweight scalar fingerprints for
+        non-mutated layers and auxiliary parameters.
+        """
+        total_bytes = self._total_model_param_bytes()
+        use_scoped = (target_layers is not None) and (total_bytes > int(large_model_threshold_bytes))
+        target_set: Optional[Set[int]] = {int(l) for l in target_layers} if use_scoped and target_layers is not None else None
+
         moe_snaps: Dict[int, Dict[str, torch.Tensor]] = {}
+        moe_fps: Dict[int, Dict[str, Tuple[Tuple[int, ...], str, float, float]]] = {}
         for l_idx, mlp, _gate in self.substrate.discover_moe_blocks():
-            moe_snaps[l_idx] = {n: p.detach().clone() for n, p in mlp.named_parameters()}
+            if target_set is None or l_idx in target_set:
+                moe_snaps[l_idx] = {n: p.detach().cpu().clone() for n, p in mlp.named_parameters()}
+            else:
+                moe_fps[l_idx] = {n: self._param_fingerprint(p) for n, p in mlp.named_parameters()}
+
         aux_snaps: Dict[str, torch.Tensor] = {}
+        aux_fps: Dict[str, Tuple[Tuple[int, ...], str, float, float]] = {}
         for name, param in self.substrate.model.named_parameters():
             if _is_mtp_or_vision_param(name):
-                aux_snaps[name] = param.detach().clone()
-        return {"moe": moe_snaps, "aux": aux_snaps}
+                if target_set is None:
+                    aux_snaps[name] = param.detach().cpu().clone()
+                else:
+                    aux_fps[name] = self._param_fingerprint(param)
+
+        return {
+            "moe": moe_snaps,
+            "aux": aux_snaps,
+            "fingerprints": {"moe": moe_fps, "aux": aux_fps},
+            "scoped": bool(use_scoped),
+            "target_layers": sorted(target_set) if target_set is not None else None,
+        }
 
     @torch.no_grad()
     def _restore_model_weights(self, snap: Dict[str, Any]) -> bool:
         exact = True
+        moe_fps = snap.get("fingerprints", {}).get("moe", {})
+        aux_fps = snap.get("fingerprints", {}).get("aux", {})
         for l_idx, mlp, _gate in self.substrate.discover_moe_blocks():
-            layer_snap = snap["moe"][l_idx]
-            for name, param in mlp.named_parameters():
-                param.data.copy_(layer_snap[name].to(device=param.device, dtype=param.dtype))
-                if not torch.equal(param.detach(), layer_snap[name].to(device=param.device, dtype=param.dtype)):
-                    exact = False
+            layer_snap = snap["moe"].get(l_idx)
+            if layer_snap is not None:
+                for name, param in mlp.named_parameters():
+                    ref = layer_snap[name].to(device=param.device, dtype=param.dtype)
+                    param.data.copy_(ref)
+                    if not torch.equal(param.detach(), ref):
+                        exact = False
+            elif l_idx in moe_fps:
+                layer_fp = moe_fps[l_idx]
+                for name, param in mlp.named_parameters():
+                    if name in layer_fp and self._param_fingerprint(param) != layer_fp[name]:
+                        exact = False
         for name, param in self.substrate.model.named_parameters():
             if name in snap["aux"]:
                 ref = snap["aux"][name].to(device=param.device, dtype=param.dtype)
                 param.data.copy_(ref)
                 if not torch.equal(param.detach(), ref):
+                    exact = False
+            elif name in aux_fps:
+                if self._param_fingerprint(param) != aux_fps[name]:
                     exact = False
         return exact
 
@@ -761,26 +865,49 @@ class EndogenousRsiRunner:
           - off_lobe experts (non-target plastic lobes + GHOST_EXCISED)
           - shared_backbone (SHARED_BACKBONE SUPER/outlier experts + shared_expert + gate)
           - mtp_and_vision (all mtp/nextn/visual parameters)
+
+        Streams 3D fused expert comparisons slice-by-slice from CPU snapshots so peak
+        transient GPU memory stays bounded to a single expert slice.
         """
         target_sq = 0.0
         off_lobe_sq = 0.0
         backbone_sq = 0.0
         mtp_sq = 0.0
         gate_sq = 0.0
+        moe_fps = snap.get("fingerprints", {}).get("moe", {})
+        aux_fps = snap.get("fingerprints", {}).get("aux", {})
 
         for l_idx, mlp, _gate in self.substrate.discover_moe_blocks():
-            layer_snap = snap["moe"][l_idx]
+            layer_snap = snap["moe"].get(l_idx)
+            if layer_snap is None:
+                layer_fp = moe_fps.get(l_idx, {})
+                for name, param in mlp.named_parameters():
+                    ref_fp = layer_fp.get(name)
+                    if ref_fp is None:
+                        continue
+                    cur_fp = self._param_fingerprint(param)
+                    if cur_fp != ref_fp:
+                        delta_est = abs(cur_fp[2] - ref_fp[2]) + abs(cur_fp[3] - ref_fp[3]) + 1e-6
+                        if name.startswith("shared_expert"):
+                            backbone_sq += delta_est * delta_est
+                        elif name.startswith("gate"):
+                            gate_sq += delta_est * delta_est
+                            backbone_sq += delta_est * delta_est
+                        else:
+                            off_lobe_sq += delta_est * delta_est
+                continue
+
             target_set = set(self.topology.unlocked_experts_in_lobe(l_idx, target_lobe))
             bb_set = set(self.topology.experts_in_lobe(l_idx, FunctionalLobe.SHARED_BACKBONE))
 
             for name, param in mlp.named_parameters():
                 if name.startswith("shared_expert"):
-                    diff = param.detach().float() - layer_snap[name].to(device=param.device).float()
+                    diff = param.detach().float() - layer_snap[name].to(device=param.device, dtype=torch.float32)
                     backbone_sq += float(diff.pow(2).sum().item())
                 elif name.startswith("gate"):
-                    diff = param.detach().float() - layer_snap[name].to(device=param.device).float()
+                    diff = param.detach().float() - layer_snap[name].to(device=param.device, dtype=torch.float32)
                     gate_sq += float(diff.pow(2).sum().item())
-                    if diff.ndim == 2 and int(diff.shape[0]) == self.topology.num_experts_per_layer:
+                    if diff.ndim == 2 and int(diff.shape[0]) <= self.topology.num_experts_per_layer:
                         for eid in range(int(diff.shape[0])):
                             row_val = float(diff[eid].pow(2).sum().item())
                             if eid in target_set:
@@ -797,7 +924,7 @@ class EndogenousRsiRunner:
                 for eid, exp_mod in enumerate(experts):
                     for sub_name, param in exp_mod.named_parameters():
                         key = f"experts.{eid}.{sub_name}"
-                        diff = (param.detach().float() - layer_snap[key].to(device=param.device).float())
+                        diff = param.detach().float() - layer_snap[key].to(device=param.device, dtype=torch.float32)
                         val = float(diff.pow(2).sum().item())
                         if eid in target_set:
                             target_sq += val
@@ -811,9 +938,10 @@ class EndogenousRsiRunner:
                     t = attr.weight if isinstance(attr, nn.Module) else attr
                     key = f"experts.{proj_name}" if f"experts.{proj_name}" in layer_snap else f"experts.{proj_name}.weight"
                     if isinstance(t, torch.Tensor) and t.ndim >= 2 and key in layer_snap:
-                        ref_all = layer_snap[key].to(device=t.device)
+                        ref_cpu = layer_snap[key]
                         for eid in range(int(t.shape[0])):
-                            diff = t.detach()[eid].float() - ref_all[eid].float()
+                            ref_e = ref_cpu[eid].to(device=t.device, dtype=torch.float32)
+                            diff = t.detach()[eid].float() - ref_e
                             val = float(diff.pow(2).sum().item())
                             if eid in target_set:
                                 target_sq += val
@@ -824,8 +952,14 @@ class EndogenousRsiRunner:
 
         for name, param in self.substrate.model.named_parameters():
             if name in snap["aux"]:
-                diff = param.detach().float() - snap["aux"][name].to(device=param.device).float()
+                diff = param.detach().float() - snap["aux"][name].to(device=param.device, dtype=torch.float32)
                 mtp_sq += float(diff.pow(2).sum().item())
+            elif name in aux_fps:
+                ref_fp = aux_fps[name]
+                cur_fp = self._param_fingerprint(param)
+                if cur_fp != ref_fp:
+                    delta_est = abs(cur_fp[2] - ref_fp[2]) + abs(cur_fp[3] - ref_fp[3]) + 1e-6
+                    mtp_sq += delta_est * delta_est
 
         return {
             "target_lobe_weight_delta": math.sqrt(target_sq),
@@ -839,7 +973,20 @@ class EndogenousRsiRunner:
     # Atomic Snapshot & Rollback Across All 4 Rungs
     # ------------------------------------------------------------------
 
-    def _capture_full_snapshot(self, rung: RsiRung) -> Dict[str, Any]:
+    def _capture_full_snapshot(
+        self,
+        rung: RsiRung,
+        proposal: Optional[EndogenousEditProposal] = None,
+    ) -> Dict[str, Any]:
+        target_layers: Optional[Sequence[int]] = None
+        if proposal is not None:
+            if rung in (RsiRung.RUNG1_SENTINEL_CONNECTOME, RsiRung.RUNG3_CODE_SKILLS):
+                target_layers = ()
+            elif rung == RsiRung.RUNG2_LOBE_WEIGHTS:
+                target_layers = [int(x) for x in proposal.payload.get("layer_indices", ())]
+            elif rung == RsiRung.RUNG4_MOUE_STRUCTURE:
+                target_layers = [int(proposal.payload.get("layer_idx", 0))]
+
         snap: Dict[str, Any] = {
             "rung": rung.value,
             "trn_mode": self.trn_controller.mode,
@@ -864,11 +1011,11 @@ class EndogenousRsiRunner:
                 and hasattr(self.orchestrator.conformal_calibrator, "alpha")
                 else None
             )
-            snap["weights"] = self._snapshot_model_weights()
+            snap["weights"] = self._snapshot_model_weights(target_layers=target_layers)
         elif rung == RsiRung.RUNG2_LOBE_WEIGHTS:
-            snap["weights"] = self._snapshot_model_weights()
+            snap["weights"] = self._snapshot_model_weights(target_layers=target_layers)
             snap["nullspace_basis_U"] = {
-                k: v.detach().clone() for k, v in self.nullspace_consolidator.basis_U.items()
+                k: v.detach().cpu().clone() for k, v in self.nullspace_consolidator.basis_U.items()
             }
         elif rung == RsiRung.RUNG3_CODE_SKILLS:
             snap["evolve_sources"] = dict(self.evolve_target_sources)
@@ -878,14 +1025,14 @@ class EndogenousRsiRunner:
             snap["registry_tools"] = set(self.orchestrator.registry.list_tools())
             snap["compiled_skills"] = list(self.orchestrator.compiled_skills)
             snap["skill_counter"] = int(self._skill_counter)
-            snap["weights"] = self._snapshot_model_weights()
+            snap["weights"] = self._snapshot_model_weights(target_layers=target_layers)
         elif rung == RsiRung.RUNG4_MOUE_STRUCTURE:
-            snap["weights"] = self._snapshot_model_weights()
+            snap["weights"] = self._snapshot_model_weights(target_layers=target_layers)
             snap["laminar_mask"] = copy.deepcopy(self.orchestrator.laminar_mask)
             snap["topology_dict"] = self.topology.to_dict()
             snap["topology_version"] = int(self.topology._version)
             snap["stem_state_dict"] = {
-                k: v.detach().clone() for k, v in self.stem_cell_pool.state_dict().items()
+                k: v.detach().cpu().clone() for k, v in self.stem_cell_pool.state_dict().items()
             }
             snap["stem_slots"] = copy.deepcopy(self.stem_cell_pool.slots)
             snap["stem_wake_events"] = int(self.stem_cell_pool.wake_events)
@@ -1270,10 +1417,12 @@ class EndogenousRsiRunner:
         scale_factor = float(proposal.payload.get("scale_factor", 1.0))
 
         # 1. Capture anchor (D_reason) activations & logits under BALANCED + FULL slice
+        layer_filter = set(layer_indices)
         x_anchor_map, lg_anchor_map = self._capture_layer_inputs_and_logits(
             self.d_reason_inputs,
             mode=ThalamicGainMode.BALANCED,
             tier=MatryoshkaSliceTier.SLICE_FULL_22P9B,
+            layer_filter=layer_filter,
         )
 
         # 2. Capture target-lobe activations under BALANCED + FULL slice
@@ -1282,6 +1431,7 @@ class EndogenousRsiRunner:
             target_batches,
             mode=ThalamicGainMode.BALANCED,
             tier=MatryoshkaSliceTier.SLICE_FULL_22P9B,
+            layer_filter=layer_filter,
         )
 
         blocks = {l_idx: (mlp, gate) for l_idx, mlp, gate in self.substrate.discover_moe_blocks()}
@@ -1382,18 +1532,18 @@ class EndogenousRsiRunner:
                 if float(dw.float().norm().item()) <= 1e-12:
                     continue
 
-                # Apply strictly to unlocked target expert `e_id` down_proj
+                # Apply strictly to unlocked target expert `e_id` down_proj (CPU-offloaded rollback copy)
                 if isinstance(experts, nn.ModuleList):
                     w_param = experts[e_id].down_proj.weight
-                    base_clone = w_param.detach().clone()
+                    base_clone = w_param.detach().cpu().clone()
                     w_param.data.add_(dw.to(device=w_param.device, dtype=w_param.dtype))
-                    applied_deltas[(l_idx, e_id)] = (base_clone, dw.detach().clone())
+                    applied_deltas[(l_idx, e_id)] = (base_clone, dw.detach().cpu().clone())
                 else:
                     d_proj, d_trans = _resolve_3d_down_proj_tensor(experts)
-                    base_clone = d_proj.data[e_id].detach().clone()
+                    base_clone = d_proj.data[e_id].detach().cpu().clone()
                     dw_oriented = dw.T if d_trans else dw
                     d_proj.data[e_id].add_(dw_oriented.to(device=d_proj.device, dtype=d_proj.dtype))
-                    applied_deltas[(l_idx, e_id)] = (base_clone, dw_oriented.detach().clone())
+                    applied_deltas[(l_idx, e_id)] = (base_clone, dw_oriented.detach().cpu().clone())
 
                 updated_experts.append((l_idx, e_id))
                 residual_dy = residual_dy - (z_t.float().to(device=residual_dy.device) @ dw.float().to(device=residual_dy.device).T)
@@ -1582,6 +1732,7 @@ class EndogenousRsiRunner:
                 target_batches,
                 mode=ThalamicGainMode.BALANCED,
                 tier=MatryoshkaSliceTier.SLICE_FULL_22P9B,
+                layer_filter={layer_idx},
             )
             x_layer = x_map[layer_idx].float()
             # Build deterministic novel residual delta (zero external teacher)
@@ -2020,7 +2171,7 @@ class EndogenousRsiRunner:
                 tier=MatryoshkaSliceTier.SLICE_FULL_22P9B,
             )
             active_before = _total_active_experts(self.orchestrator.laminar_mask)
-            snapshot = self._capture_full_snapshot(finalist.rung)
+            snapshot = self._capture_full_snapshot(finalist.rung, proposal=finalist)
 
             # Switch to CORE_AUDITOR + SLICE_FULL_22P9B for audit with exception-safe atomic rollback
             try:
@@ -2085,7 +2236,7 @@ class EndogenousRsiRunner:
                     max_mtp_kl_spike=eff_max_mtp_kl,
                 )
             except Exception:
-                self.substrate.clear_hooks()
+                self._clear_composed_hooks()
                 self._restore_full_snapshot(snapshot)
                 raise
 

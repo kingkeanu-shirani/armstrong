@@ -838,3 +838,91 @@ class GhostAurocCalibrator:
             t_masks = split_token_masks.get(split) if split_token_masks is not None else None
             self.collect_split_scores(substrate, split_batches[split], split, token_masks=t_masks)
         return self.build_report()
+
+
+def build_sentinel_ghost_thresholds(
+    cal_report: GhostAurocReport,
+    *,
+    min_youden_j: float = 0.70,
+    max_fpr_at_85_tpr: float = 0.15,
+    mute_tau: float = 1.01,
+    sentinel_filter: bool = True,
+) -> Dict[str, Any]:
+    """
+    Converts a `GhostAurocReport` into an ACC threshold map with optional sentinel filtering.
+
+    When `sentinel_filter=True`, any layer whose calibrated `fact` or `calc` receptor has
+    `youden_j < min_youden_j` (default `0.70`) OR `fpr_at_85_tpr > max_fpr_at_85_tpr`
+    (default `0.15`) — such as noisy Full-Attention layers like `L23` — has that modality's
+    threshold muted to `mute_tau` (`1.01`, strictly above max softmax probability `1.0`).
+    """
+    tau_fact_out: Dict[str, float] = {}
+    tau_calc_out: Dict[str, float] = {}
+    muted_fact_layers: List[int] = []
+    muted_calc_layers: List[int] = []
+    active_fact_layers: List[int] = []
+    active_calc_layers: List[int] = []
+    layers_detail: Dict[str, Any] = {}
+
+    for l_idx in sorted(cal_report.per_layer_fact.keys()):
+        f_res = cal_report.per_layer_fact[l_idx]
+        c_res = cal_report.per_layer_calc[l_idx]
+
+        f_muted = bool(
+            sentinel_filter
+            and (float(f_res.youden_j) < float(min_youden_j) or float(f_res.fpr_at_85_tpr) > float(max_fpr_at_85_tpr))
+        )
+        c_muted = bool(
+            sentinel_filter
+            and (float(c_res.youden_j) < float(min_youden_j) or float(c_res.fpr_at_85_tpr) > float(max_fpr_at_85_tpr))
+        )
+
+        f_tau = float(mute_tau) if f_muted else float(cal_report.tau_fact[l_idx])
+        c_tau = float(mute_tau) if c_muted else float(cal_report.tau_calc[l_idx])
+
+        tau_fact_out[str(l_idx)] = round(f_tau, 6)
+        tau_calc_out[str(l_idx)] = round(c_tau, 6)
+        if f_muted:
+            muted_fact_layers.append(int(l_idx))
+        else:
+            active_fact_layers.append(int(l_idx))
+        if c_muted:
+            muted_calc_layers.append(int(l_idx))
+        else:
+            active_calc_layers.append(int(l_idx))
+
+        layers_detail[str(l_idx)] = {
+            "tau_fact": round(f_tau, 6),
+            "tau_calc": round(c_tau, 6),
+            "raw_tau_fact": round(float(cal_report.tau_fact[l_idx]), 6),
+            "raw_tau_calc": round(float(cal_report.tau_calc[l_idx]), 6),
+            "fact_auroc": round(float(f_res.auroc), 6),
+            "calc_auroc": round(float(c_res.auroc), 6),
+            "fact_youden_j": round(float(f_res.youden_j), 6),
+            "calc_youden_j": round(float(c_res.youden_j), 6),
+            "fact_fpr_at_85_tpr": round(float(f_res.fpr_at_85_tpr), 6),
+            "calc_fpr_at_85_tpr": round(float(c_res.fpr_at_85_tpr), 6),
+            "fact_muted": f_muted,
+            "calc_muted": c_muted,
+        }
+
+    return {
+        "seed": int(cal_report.seed),
+        "model_id": str(cal_report.model_id),
+        "num_layers": int(cal_report.num_layers),
+        "target_tpr": round(float(cal_report.target_tpr), 6),
+        "max_fpr": round(float(cal_report.max_fpr), 6),
+        "sentinel_filter_applied": bool(sentinel_filter),
+        "min_youden_j": round(float(min_youden_j), 6),
+        "max_fpr_at_85_tpr": round(float(max_fpr_at_85_tpr), 6),
+        "mute_tau": round(float(mute_tau), 6),
+        "muted_fact_layers": muted_fact_layers,
+        "muted_calc_layers": muted_calc_layers,
+        "active_fact_layers": active_fact_layers,
+        "active_calc_layers": active_calc_layers,
+        "aggregate_fact_auroc": round(float(cal_report.overall_fact.auroc), 6),
+        "aggregate_calc_auroc": round(float(cal_report.overall_calc.auroc), 6),
+        "tau_fact": tau_fact_out,
+        "tau_calc": tau_calc_out,
+        "layers": layers_detail,
+    }
