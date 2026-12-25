@@ -86,8 +86,9 @@ def _run_scalar_vault_audit(repo_root: Path, per_track: int = 4) -> Dict[str, An
     Runs strictly scalar-only blind Vault audit (seed=2029 + jitters 1, 2) exclusively via
     ``Ring0Evaluator.measure_incumbent_baseline`` without exposing any 2029 prompts or traces.
     """
-    from armstrong.rsi.agi_gauntlet import ArmstrongGauntletSolver
+    from armstrong.rsi.agi_gauntlet import ArmstrongGauntletSolver, SolverResponse
     from armstrong.rsi.ring0_evaluator import Ring0Evaluator
+    from armstrong.runtime.orchestrator import build_omega_solver_hooks
 
     manifest_path = repo_root / "artifacts" / "ring0_sha256_manifest.json"
     evaluator = Ring0Evaluator(
@@ -96,7 +97,7 @@ def _run_scalar_vault_audit(repo_root: Path, per_track: int = 4) -> Dict[str, An
         per_track=int(per_track),
     )
     t0 = time.perf_counter()
-    solver = ArmstrongGauntletSolver(mode="v0.4.5_control")
+    solver = ArmstrongGauntletSolver(**build_omega_solver_hooks(response_cls=SolverResponse))
     baseline = evaluator.measure_incumbent_baseline(solver, per_track=int(per_track))
     return {
         "audited_at_utc": utc_now_iso(),
