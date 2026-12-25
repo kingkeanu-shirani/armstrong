@@ -104,6 +104,19 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "GenerationOutcome": ("armstrong.rsi.endogenous_rsi_runner", "GenerationOutcome"),
     "EndogenousCampaignResult": ("armstrong.rsi.endogenous_rsi_runner", "EndogenousCampaignResult"),
     "EndogenousRsiRunner": ("armstrong.rsi.endogenous_rsi_runner", "EndogenousRsiRunner"),
+    # meta_ignition (v0.7.0 Wave 3 Meta-RSI ignition engine)
+    "MetaRsiGenome": ("armstrong.rsi.meta_ignition", "MetaRsiGenome"),
+    "Qwen35MoeWithMtpHead": ("armstrong.rsi.meta_ignition", "Qwen35MoeWithMtpHead"),
+    "MiniatureArmstrongBundle": ("armstrong.rsi.meta_ignition", "MiniatureArmstrongBundle"),
+    "build_miniature_qwen35_12l_32e": ("armstrong.rsi.meta_ignition", "build_miniature_qwen35_12l_32e"),
+    "MetaGenomeSeedResult": ("armstrong.rsi.meta_ignition", "MetaGenomeSeedResult"),
+    "evaluate_meta_genome_seed": ("armstrong.rsi.meta_ignition", "evaluate_meta_genome_seed"),
+    "run_five_scaling_ablations_seed": ("armstrong.rsi.meta_ignition", "run_five_scaling_ablations_seed"),
+    "summarize_mean_ci95": ("armstrong.rsi.meta_ignition", "summarize_mean_ci95"),
+    "aggregate_ablation_pool": ("armstrong.rsi.meta_ignition", "aggregate_ablation_pool"),
+    "MetaGenomeAggregateEval": ("armstrong.rsi.meta_ignition", "MetaGenomeAggregateEval"),
+    "check_meta_promotion_gate": ("armstrong.rsi.meta_ignition", "check_meta_promotion_gate"),
+    "MetaRsiIgnitionEngine": ("armstrong.rsi.meta_ignition", "MetaRsiIgnitionEngine"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())
