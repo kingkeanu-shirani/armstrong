@@ -47,6 +47,7 @@ from armstrong.rsi.agi_gauntlet import (
 RING0_PROTECTED_FILES: Tuple[str, ...] = (
     "src/armstrong/rsi/ring0_evaluator.py",
     "src/armstrong/rsi/agi_gauntlet.py",
+    "src/armstrong/rsi/public_agi_benchmarks.py",
     "src/armstrong/eval_harness.py",
     "tests/test_ring0_integrity.py",
 )
