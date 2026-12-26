@@ -126,6 +126,8 @@ class CompilationReceipt:
     tool_name: str
     fuzz_trials_run: int
     reason: str
+    composed_skills: Tuple[str, ...] = ()
+    composition_depth: int = 1
 
 
 def _safe_range(*args: Any) -> range:
@@ -374,6 +376,30 @@ class CerebellarSkillCompiler:
     def __init__(self, registry: McpHotToolRegistry, fuzz_trials: int = 40) -> None:
         self.registry = registry
         self.fuzz_trials = fuzz_trials
+        self._skill_deps: Dict[str, Tuple[str, ...]] = {}
+        self._skill_depths: Dict[str, int] = {}
+
+    def _has_transitive_dep(self, start_skill: str, target_skill: str) -> bool:
+        visited: set[str] = set()
+        stack: List[str] = [start_skill]
+        while stack:
+            cur = stack.pop()
+            if cur == target_skill:
+                return True
+            if cur in visited:
+                continue
+            visited.add(cur)
+            for dep in self._skill_deps.get(cur, ()):
+                if dep not in visited:
+                    stack.append(dep)
+        return False
+
+    def get_skill_composition_info(self, tool_name: str) -> Dict[str, Any]:
+        return {
+            "tool_name": str(tool_name),
+            "composed_skills": list(self._skill_deps.get(tool_name, ())),
+            "composition_depth": int(self._skill_depths.get(tool_name, 1)),
+        }
 
     @staticmethod
     def _measure_ast_bounds(tree: ast.AST) -> Tuple[int, int]:
@@ -392,13 +418,32 @@ class CerebellarSkillCompiler:
         return max_depth, count
 
     @classmethod
-    def _audit_ast(cls, source_code: str, expected_fn_name: str) -> Tuple[bool, str]:
+    def _audit_ast(
+        cls,
+        source_code: str,
+        expected_fn_name: str,
+        *,
+        allowed_composed_skills: Optional[Sequence[str]] = None,
+        max_ast_nodes: Optional[int] = None,
+    ) -> Tuple[bool, str]:
         if not isinstance(source_code, str) or not source_code.strip():
             return False, "Empty or non-string source code."
         if "\x00" in source_code:
             return False, "Null byte forbidden in skill source."
         if not isinstance(expected_fn_name, str) or not expected_fn_name.isidentifier():
             return False, f"Invalid expected function name `{expected_fn_name}`."
+
+        node_limit = MAX_SKILL_AST_NODES if max_ast_nodes is None else min(MAX_SKILL_AST_NODES, max(8, int(max_ast_nodes)))
+        composed_allow = frozenset(str(s) for s in (allowed_composed_skills or ()))
+        for s_name in composed_allow:
+            if (
+                not s_name.isidentifier()
+                or s_name.startswith("_")
+                or s_name in FORBIDDEN_CALL_NAMES
+                or s_name in {"math", "sp"}
+                or s_name == expected_fn_name
+            ):
+                return False, f"Invalid composed skill reference `{s_name}`."
 
         # Reject excessive lexical bracket/parenthesis nesting before parsing
         lex_depth = 0
@@ -418,8 +463,8 @@ class CerebellarSkillCompiler:
         max_depth, node_count = cls._measure_ast_bounds(tree)
         if max_depth > MAX_SKILL_AST_DEPTH:
             return False, f"AST nesting depth exceeds safe limit ({MAX_SKILL_AST_DEPTH})."
-        if node_count > MAX_SKILL_AST_NODES:
-            return False, f"AST node count exceeds safe limit ({MAX_SKILL_AST_NODES})."
+        if node_count > node_limit:
+            return False, f"AST node count exceeds safe limit ({node_limit})."
 
         if (
             len(tree.body) != 1
@@ -439,15 +484,18 @@ class CerebellarSkillCompiler:
             + ([top_fn.args.vararg] if top_fn.args.vararg else [])
             + ([top_fn.args.kwarg] if top_fn.args.kwarg else [])
         ):
-            if arg.arg.startswith("_") or arg.arg in {"math", "sp"}:
+            if arg.arg.startswith("_") or arg.arg in {"math", "sp"} or arg.arg in composed_allow:
                 return False, f"Forbidden parameter name `{arg.arg}`."
 
         # Record which Name nodes serve solely as the base of an Attribute(math.* / sp.*)
         attr_module_base_ids: set[int] = set()
+        call_func_name_ids: set[int] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
                 if node.value.id in {"math", "sp"}:
                     attr_module_base_ids.add(id(node.value))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                call_func_name_ids.add(id(node.func))
 
         for node in ast.walk(tree):
             if isinstance(node, FORBIDDEN_AST_NODES):
@@ -458,9 +506,14 @@ class CerebellarSkillCompiler:
             if isinstance(node, ast.Name):
                 if node.id.startswith("_"):
                     return False, f"Forbidden private/dunder identifier `{node.id}`."
+                if node.id == expected_fn_name:
+                    return False, f"Recursion or self-reference to `{expected_fn_name}` is forbidden."
                 if node.id in {"math", "sp"}:
                     if not isinstance(node.ctx, ast.Load) or id(node) not in attr_module_base_ids:
                         return False, f"Direct reference or reassignment of module `{node.id}` is forbidden."
+                if node.id in composed_allow:
+                    if not isinstance(node.ctx, ast.Load) or id(node) not in call_func_name_ids:
+                        return False, f"Composed skill `{node.id}` may only be invoked directly."
 
             if isinstance(node, ast.Attribute):
                 if node.attr.startswith("_"):
@@ -558,10 +611,57 @@ class CerebellarSkillCompiler:
         golden_io_cases: List[Tuple[Dict[str, Any], Any]],
         numeric_fuzz_arg_ranges: Dict[str, Tuple[float, float]] | None = None,
         invariant_checker: Callable[[Dict[str, Any], Any], bool] | None = None,
+        allowed_composed_skills: Optional[Sequence[str]] = None,
+        max_composition_depth: int = 3,
+        max_ast_nodes: Optional[int] = None,
     ) -> CompilationReceipt:
-        ok, msg = self._audit_ast(python_fn_source, tool_name)
+        specs = self.registry.get_specs()
+        req_composed: List[str] = []
+        for raw_dep in (allowed_composed_skills or ()):
+            dep_name = str(raw_dep)
+            if dep_name == tool_name:
+                return CompilationReceipt(False, str(tool_name), 0, f"Self-composition forbidden for `{tool_name}`.")
+            sp_dep = specs.get(dep_name)
+            if sp_dep is None or sp_dep.origin != "cerebellum_compiled":
+                return CompilationReceipt(
+                    False, str(tool_name), 0, f"Composed dependency `{dep_name}` is not a verified cerebellum_compiled skill."
+                )
+            if self._has_transitive_dep(dep_name, tool_name):
+                return CompilationReceipt(
+                    False, str(tool_name), 0, f"Cyclic skill dependency detected: `{dep_name}` -> `{tool_name}`."
+                )
+            if dep_name not in req_composed:
+                req_composed.append(dep_name)
+
+        ok, msg = self._audit_ast(
+            python_fn_source,
+            tool_name,
+            allowed_composed_skills=req_composed if req_composed else None,
+            max_ast_nodes=max_ast_nodes,
+        )
         if not ok:
             return CompilationReceipt(False, str(tool_name), 0, msg)
+
+        # Detect which allowlisted composed skills are actually invoked
+        parsed_check = ast.parse(python_fn_source)
+        used_deps = tuple(
+            sorted(
+                {
+                    n.func.id
+                    for n in ast.walk(parsed_check)
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in set(req_composed)
+                }
+            )
+        )
+        comp_depth = 1 + max((self._skill_depths.get(d, 1) for d in used_deps), default=0)
+        eff_max_depth = max(1, min(4, int(max_composition_depth)))
+        if comp_depth > eff_max_depth:
+            return CompilationReceipt(
+                False,
+                str(tool_name),
+                0,
+                f"Composition depth {comp_depth} exceeds safe DAG limit ({eff_max_depth}).",
+            )
 
         safe_builtins = {
             "abs": abs, "min": min, "max": max, "sum": sum, "len": len, "round": round,
@@ -579,6 +679,8 @@ class CerebellarSkillCompiler:
             "_armstrong_add": _safe_add,
             "_armstrong_tick": _safe_tick,
         }
+        for dep_name in used_deps:
+            sandbox_globals[dep_name] = specs[dep_name].fn
         sandbox_locals: Dict[str, Any] = {}
         try:
             tree = ast.parse(python_fn_source)
@@ -635,16 +737,28 @@ class CerebellarSkillCompiler:
                     if not inv_ok:
                         return CompilationReceipt(False, tool_name, trials, f"Invariant violated on {sample_kwargs} -> {out}")
 
+        tags = ["compiled_muscle_memory"]
+        if used_deps:
+            tags.extend(["compositional_skill", f"depth:{comp_depth}"])
         self.registry.register(
             ToolSpec(
                 name=tool_name,
                 description=description,
                 fn=fn,
                 origin="cerebellum_compiled",
-                tags=["compiled_muscle_memory"],
+                tags=tags,
             )
         )
-        return CompilationReceipt(True, tool_name, trials, "Verified and hot-mounted into Cerebellum.")
+        self._skill_deps[tool_name] = used_deps
+        self._skill_depths[tool_name] = comp_depth
+        return CompilationReceipt(
+            True,
+            tool_name,
+            trials,
+            "Verified and hot-mounted into Cerebellum.",
+            composed_skills=used_deps,
+            composition_depth=comp_depth,
+        )
 
     @staticmethod
     def _is_error_output(output: str) -> bool:
@@ -1014,6 +1128,9 @@ class CerebellarSkillCompiler:
         golden_io_cases: Optional[List[Tuple[Dict[str, Any], Any]]] = None,
         numeric_fuzz_arg_ranges: Optional[Dict[str, Tuple[float, float]]] = None,
         invariant_checker: Optional[Callable[[Dict[str, Any], Any], bool]] = None,
+        allowed_composed_skills: Optional[Sequence[str]] = None,
+        max_composition_depth: int = 3,
+        max_ast_nodes: Optional[int] = None,
     ) -> CompilationReceipt:
         raw_steps: List[VerifiedToolStep] = []
         for item in verified_steps:
@@ -1080,6 +1197,9 @@ class CerebellarSkillCompiler:
                 golden_io_cases=resolved_golden,
                 numeric_fuzz_arg_ranges=resolved_fuzz,
                 invariant_checker=invariant_checker,
+                allowed_composed_skills=allowed_composed_skills,
+                max_composition_depth=max_composition_depth,
+                max_ast_nodes=max_ast_nodes,
             )
 
         # Path 2: Deterministic synthesis from verified trace

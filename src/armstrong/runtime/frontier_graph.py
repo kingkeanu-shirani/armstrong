@@ -93,6 +93,7 @@ class FrontierSolveResult:
     traps_blocked: List[int]
     noops_detected: int
     confidence: float
+    telemetry: Dict[str, Any] = field(default_factory=dict)
 
 
 def canonical_obs_hash(obs: Any) -> str:
@@ -167,6 +168,12 @@ class FrontierGraph:
         max_dp_horizon: int = MAX_SHORT_HORIZON_REM,
         max_dp_states: int = MAX_DP_STATES_VISITED,
         max_step_budget_sec: float = MAX_STEP_DECISION_SEC,
+        prefrontal_world_model: Optional[Any] = None,
+        basal_ganglia_gate: Optional[Any] = None,
+        trn_controller: Optional[Any] = None,
+        recurrent_engine: Optional[Any] = None,
+        sample_input_ids: Optional[Any] = None,
+        enable_world_model_d2: bool = False,
     ) -> None:
         if num_actions < 1:
             raise ValueError("num_actions must be >= 1.")
@@ -175,6 +182,26 @@ class FrontierGraph:
         self.max_dp_horizon: int = max(0, min(int(max_dp_horizon), MAX_SHORT_HORIZON_REM))
         self.max_dp_states: int = max(1, min(int(max_dp_states), MAX_DP_STATES_VISITED))
         self.max_step_budget_sec: float = min(max(float(max_step_budget_sec), 1e-4), MAX_STEP_DECISION_SEC)
+        self.enable_world_model_d2: bool = bool(enable_world_model_d2)
+        if prefrontal_world_model is not None:
+            self.world_model: Optional[Any] = prefrontal_world_model
+        elif self.enable_world_model_d2:
+            from armstrong.cortex.prefrontal_world_model import PrefrontalWorldModel
+
+            self.world_model = PrefrontalWorldModel(latent_dim=16, rollout_horizon=2)
+        else:
+            self.world_model = None
+        if basal_ganglia_gate is not None:
+            self.basal_ganglia_gate: Optional[Any] = basal_ganglia_gate
+        elif self.enable_world_model_d2:
+            from armstrong.subcortical.basal_ganglia_gate import BasalGangliaGate, BasalGangliaGateConfig
+
+            self.basal_ganglia_gate = BasalGangliaGate(BasalGangliaGateConfig())
+        else:
+            self.basal_ganglia_gate = None
+        self.trn_controller: Optional[Any] = trn_controller
+        self.recurrent_engine: Optional[Any] = recurrent_engine
+        self.sample_input_ids: Optional[Any] = sample_input_ids
         self.nodes: Dict[str, FrontierNode] = {}
         self.start_key: Optional[str] = None
         self.start_obs_hash: Optional[str] = None
@@ -212,6 +239,13 @@ class FrontierGraph:
         self.last_dp_states_visited: int = 0
         self.max_dp_states_visited: int = 0
         self.max_decision_elapsed_sec: float = 0.0
+        # World-Model + Basal Ganglia D2 tree-deliberation telemetry
+        self.d1_steps: int = 0
+        self.d2_deliberations: int = 0
+        self.stn_brakes: int = 0
+        self.d2_kl_halts: int = 0
+        self.d2_unrolls_executed: int = 0
+        self._last_pred_error: float = 0.0
 
     def _ensure_node(
         self,
@@ -784,6 +818,191 @@ class FrontierGraph:
                 return a
         return 0
 
+    def _bfs_distance(self, src_key: str, dst_key: str) -> Optional[int]:
+        """Exact shortest safe BFS distance from ``src_key`` to ``dst_key``."""
+        if src_key == dst_key:
+            return 0
+        if src_key not in self.nodes or dst_key not in self.nodes:
+            return None
+        visited: Set[str] = {src_key}
+        q: deque[Tuple[str, int]] = deque([(src_key, 0)])
+        while q:
+            cur_k, dist = q.popleft()
+            node = self.nodes[cur_k]
+            for a, nxt in node.transitions.items():
+                if a in self.global_trap_actions:
+                    continue
+                if node.blocked_actions.get(a) in {BLOCKED_NOOP, BLOCKED_TRAP}:
+                    continue
+                if not isinstance(nxt, str) or nxt not in self.nodes or nxt in visited:
+                    continue
+                if nxt == dst_key:
+                    return dist + 1
+                visited.add(nxt)
+                q.append((nxt, dist + 1))
+        return None
+
+    def _d2_deliberate_action(self, node_key: str, unknowns: List[int]) -> Tuple[int, float, int]:
+        """
+        Bounded KL-halted counterfactual rollout combining ``PrefrontalWorldModel``
+        scores with exact BFS recovery costs from ``FrontierGraph``.
+        Returns ``(chosen_action, final_kl_delta, unrolls_done)``.
+        """
+        import math
+
+        cur_node = self.nodes[node_key]
+        depth = cur_node.depth
+        rem = self._steps_remaining
+        entry_act = self._node_entry_action.get(node_key, self._last_entry_action)
+        start_dist = self._bfs_distance(self.start_key, node_key) if self.start_key is not None else depth
+        trap_recovery = float(1 + (start_dist if start_dist is not None else depth))
+
+        # Compute base posterior scores once
+        profiles = {
+            a: self._action_posterior_profile(a, depth=depth, entry_action=entry_act)
+            for a in unknowns
+        }
+        wm_ranks = (
+            {rs.action: rs for rs in self.world_model.rank_actions(node_key, unknowns)}
+            if self.world_model is not None
+            else {}
+        )
+
+        # Iterative D2 depth refinement with KL-convergence halting (max 3 unrolls)
+        halt_kl = 0.08
+        if self.basal_ganglia_gate is not None:
+            halt_kl = float(self.basal_ganglia_gate.cfg.d2_halt_kl)
+        max_iters = 3 if rem <= 8 else 2
+        prev_probs: Optional[List[float]] = None
+        final_kl = 0.0
+        unrolls = 0
+        scores: Dict[int, float] = {}
+
+        for it in range(max_iters):
+            unrolls += 1
+            for a in unknowns:
+                w, c_fail, _cdist, active_hits, noop_cnt, try_cnt, safe_d, is_ent = profiles[a]
+                # Replace flat depth recovery estimates with exact BFS graph recovery cost
+                eff_cost = c_fail
+                if try_cnt == 0 and depth >= 2 and start_dist is not None and start_dist > depth:
+                    n_known_traps = len(self.global_trap_actions)
+                    n_tried = sum(1 for x in range(self.num_actions) if self.action_try_count.get(x, 0) > 0)
+                    n_untried = max(1, self.num_actions - n_tried)
+                    p_trap = min(0.65, max(0.10, max(1.0, 0.25 * self.num_actions) - n_known_traps) / float(n_untried))
+                    eff_cost = max(eff_cost, 1.0 + p_trap * (trap_recovery - 1.0))
+                elif self.action_regress_count.get(a, 0) > 0 and depth >= 1:
+                    eff_cost = max(2.0, c_fail)
+                base_val = w if rem <= 1 else (w / max(eff_cost, 1e-6))
+                wm_rs = wm_ranks.get(a)
+                wm_bonus = 0.0
+                if wm_rs is not None and rem > 1:
+                    # Pure counterfactual curiosity signal when base Smith's-rule ratios tie
+                    # (never overrides proven active-pool, safe-depth, or entry-backtrack ordering).
+                    wm_adj = max(-1e-4, min(1e-4, 2e-5 * (wm_rs.predicted_progress - 0.15 * wm_rs.noop_penalty - 0.25 * wm_rs.regression_penalty)))
+                    wm_bonus = wm_adj * (0.5 ** it) if it > 0 else wm_adj
+                scores[a] = base_val + wm_bonus
+
+            vals = [scores[a] for a in unknowns]
+            m_v = max(vals)
+            exps = [math.exp(max(-20.0, min(20.0, 4.0 * (v - m_v)))) for v in vals]
+            z = sum(exps) + 1e-12
+            probs = [e / z for e in exps]
+            if prev_probs is not None:
+                final_kl = sum(p * math.log((p + 1e-12) / (q + 1e-12)) for p, q in zip(probs, prev_probs))
+                if final_kl <= halt_kl:
+                    self.d2_kl_halts += 1
+                    break
+            prev_probs = probs
+
+        best_a = max(
+            unknowns,
+            key=lambda a: (
+                round(scores[a], 6),
+                1 if profiles[a][3] > 0 else 0,
+                profiles[a][6],
+                -profiles[a][7],
+                -profiles[a][5],
+                round(wm_ranks[a].total_score, 6) if a in wm_ranks else 0.0,
+                -a,
+            ),
+        )
+        return best_a, final_kl, unrolls
+
+    def _plan_with_world_model_d2(self, cur_key: str) -> Optional[int]:
+        """Arbitrates D1 / D2 / STN via ``BasalGangliaGate`` when enabled."""
+        import math
+
+        cur_node = self.nodes[cur_key]
+        plan = self.shortest_path_to_frontier(cur_key)
+        if plan is not None:
+            target_key, path = plan
+            target_node = self.nodes[target_key]
+            if target_node.depth > cur_node.depth and path:
+                return path[0]
+
+        unknowns = self.unknown_actions(cur_key)
+        if not unknowns:
+            if plan is not None and plan[1]:
+                return plan[1][0]
+            for a in range(self.num_actions):
+                if a not in self.global_trap_actions:
+                    return a
+            return 0
+
+        # Compute routing entropy & epistemic hunger directly from live world-model signals
+        ent = math.log(max(1, len(unknowns)))
+        staleness = self.segment_staleness()
+        tight_budget = self._steps_remaining <= max(6, cur_node.depth + 3)
+        trap_spike = len(self.global_trap_actions) > 0 and cur_node.depth >= 2
+        hunger = min(0.6, 0.08 * staleness + (0.20 if trap_spike else 0.0))
+        surprise = max(self._last_pred_error, 0.85 if (tight_budget or staleness >= 2) else 0.15)
+        kl_sig = 0.55 if (tight_budget or trap_spike) else 0.08
+
+        if self.basal_ganglia_gate is not None:
+            from armstrong.subcortical.acc_ghost_monitor import AlarmKind, NociceptiveAlarm
+            from armstrong.subcortical.basal_ganglia_gate import BasalGangliaPathway
+            from armstrong.subcortical.mtp_free_energy import ComputeRegime, FreeEnergyReading
+
+            regime = ComputeRegime.SYSTEM2_DELIBERATE if (tight_budget or staleness >= 1 or trap_spike) else ComputeRegime.SYSTEM1_REFLEX
+            alarm = NociceptiveAlarm(AlarmKind.NONE, hunger if trap_spike else 0.0, 0.0, [], hunger)
+            fe = FreeEnergyReading(kl_sig, ent, surprise, regime)
+            dec = self.basal_ganglia_gate.arbitrate(
+                alarm,
+                fe,
+                routing_entropy=ent,
+                trn_controller=self.trn_controller,
+            )
+            if dec.pathway == BasalGangliaPathway.HYPERDIRECT_STN_BRAKE:
+                self.stn_brakes += 1
+                if plan is not None and plan[1]:
+                    return plan[1][0]
+                if 2 <= self._steps_remaining <= self.max_dp_horizon and cur_node.depth >= 1 and len(unknowns) >= 2:
+                    chosen_dp = self.select_local_frontier_action(cur_key)
+                    if chosen_dp is not None:
+                        return chosen_dp
+                chosen, _kl, u = self._d2_deliberate_action(cur_key, unknowns)
+                self.d2_unrolls_executed += u
+                return chosen
+            if dec.pathway == BasalGangliaPathway.INDIRECT_D2_NOGO_DELIBERATE:
+                self.d2_deliberations += 1
+                if self.recurrent_engine is not None and self.sample_input_ids is not None:
+                    rec_out = self.basal_ganglia_gate.dispatch_d2_recurrent_unroll(
+                        dec, self.recurrent_engine, self.sample_input_ids, use_cache=False
+                    )
+                    self.d2_unrolls_executed += int(getattr(rec_out, "unrolls_executed", 1))
+                # Use exact short-horizon DP when rem <= max_dp_horizon, else D2 counterfactual rollout
+                if 2 <= self._steps_remaining <= self.max_dp_horizon and cur_node.depth >= 1 and len(unknowns) >= 2:
+                    chosen_dp = self.select_local_frontier_action(cur_key)
+                    if chosen_dp is not None:
+                        return chosen_dp
+                chosen, _kl, u = self._d2_deliberate_action(cur_key, unknowns)
+                self.d2_unrolls_executed += u
+                return chosen
+            self.d1_steps += 1
+            return self.select_local_frontier_action(cur_key)
+
+        return self.select_local_frontier_action(cur_key)
+
     def solve_interactive_env(
         self,
         env: Any,
@@ -801,6 +1020,7 @@ class FrontierGraph:
             else getattr(env, "step_budget", obs.get("steps_remaining", 64) if isinstance(obs, dict) else 64)
         )
         cur_key = self.reset_episode(obs)
+        use_wm_d2 = self.world_model is not None or self.basal_ganglia_gate is not None
 
         steps_taken = 0
         while not _obs_done(obs) and not _obs_goal_reached(obs) and steps_taken < budget:
@@ -812,12 +1032,25 @@ class FrontierGraph:
             if rem <= 0:
                 break
             self._steps_remaining = rem
-            action = self.plan_next_action(cur_key)
+            action = self._plan_with_world_model_d2(cur_key) if use_wm_d2 else self.plan_next_action(cur_key)
             if action is None:
                 break
+            prev_key = cur_key
             next_obs = env.step(int(action))
             steps_taken += 1
-            cur_key, _ = self.record_transition(cur_key, int(action), next_obs)
+            cur_key, trans_kind = self.record_transition(cur_key, int(action), next_obs)
+            if self.world_model is not None:
+                rew = 1.0 if trans_kind == "progress" else (-1.0 if trans_kind == "trap" else (-0.4 if trans_kind == "regress" else 0.0))
+                self._last_pred_error = float(
+                    self.world_model.observe_transition(
+                        prev_key,
+                        int(action),
+                        cur_key,
+                        reward_delta=rew,
+                        progressed=(trans_kind == "progress" or _obs_goal_reached(next_obs)),
+                        regressed=(trans_kind in ("trap", "regress")),
+                    )
+                )
             obs = next_obs
             if _obs_goal_reached(obs):
                 break
@@ -828,6 +1061,16 @@ class FrontierGraph:
             min(0.45, 0.1 + 0.08 * max((n.depth for n in self.nodes.values()), default=0)),
             4,
         )
+        telemetry: Dict[str, Any] = {}
+        if use_wm_d2:
+            telemetry = {
+                "d1_steps": int(self.d1_steps),
+                "d2_deliberations": int(self.d2_deliberations),
+                "stn_brakes": int(self.stn_brakes),
+                "d2_kl_halts": int(self.d2_kl_halts),
+                "d2_unrolls_executed": int(self.d2_unrolls_executed),
+                "world_model": self.world_model.summary() if self.world_model is not None else None,
+            }
         return FrontierSolveResult(
             goal_reached=goal_ok,
             action_history=history,
@@ -838,6 +1081,7 @@ class FrontierGraph:
             traps_blocked=sorted(self.global_trap_actions),
             noops_detected=self.noops_detected,
             confidence=confidence,
+            telemetry=telemetry,
         )
 
     @classmethod
@@ -847,9 +1091,24 @@ class FrontierGraph:
         *,
         max_steps: Optional[int] = None,
         curiosity_tiebreak_mode: str = "default",
+        enable_world_model_d2: bool = False,
+        prefrontal_world_model: Optional[Any] = None,
+        basal_ganglia_gate: Optional[Any] = None,
+        trn_controller: Optional[Any] = None,
+        recurrent_engine: Optional[Any] = None,
+        sample_input_ids: Optional[Any] = None,
     ) -> FrontierSolveResult:
         num_actions = int(getattr(env, "num_actions", 6))
-        graph = cls(num_actions=num_actions, curiosity_tiebreak_mode=curiosity_tiebreak_mode)
+        graph = cls(
+            num_actions=num_actions,
+            curiosity_tiebreak_mode=curiosity_tiebreak_mode,
+            enable_world_model_d2=enable_world_model_d2,
+            prefrontal_world_model=prefrontal_world_model,
+            basal_ganglia_gate=basal_ganglia_gate,
+            trn_controller=trn_controller,
+            recurrent_engine=recurrent_engine,
+            sample_input_ids=sample_input_ids,
+        )
         return graph.solve_interactive_env(env, max_steps=max_steps)
 
     @classmethod
@@ -858,6 +1117,12 @@ class FrontierGraph:
         response_cls: Optional[Callable[..., Any]] = None,
         *,
         curiosity_tiebreak_mode: str = "default",
+        enable_world_model_d2: bool = False,
+        prefrontal_world_model: Optional[Any] = None,
+        basal_ganglia_gate: Optional[Any] = None,
+        trn_controller: Optional[Any] = None,
+        recurrent_engine: Optional[Any] = None,
+        sample_input_ids: Optional[Any] = None,
     ) -> Callable[[Any, Any], Any]:
         """
         Returns a clean hook compatible with ``ArmstrongGauntletSolver(env_solver=...)``.
@@ -866,20 +1131,35 @@ class FrontierGraph:
 
         def _hook(task: Any, env: Any) -> Any:
             num_actions = int(getattr(env, "num_actions", task.payload.get("num_actions", 6)))
-            graph = cls(num_actions=num_actions, curiosity_tiebreak_mode=curiosity_tiebreak_mode)
+            if prefrontal_world_model is not None:
+                prefrontal_world_model.reset()
+            graph = cls(
+                num_actions=num_actions,
+                curiosity_tiebreak_mode=curiosity_tiebreak_mode,
+                enable_world_model_d2=enable_world_model_d2,
+                prefrontal_world_model=prefrontal_world_model,
+                basal_ganglia_gate=basal_ganglia_gate,
+                trn_controller=trn_controller,
+                recurrent_engine=recurrent_engine,
+                sample_input_ids=sample_input_ids,
+            )
             result = graph.solve_interactive_env(env)
+            tools = ["frontier_graph_moore_bfs"]
+            if enable_world_model_d2 or prefrontal_world_model is not None or basal_ganglia_gate is not None:
+                tools.extend(["prefrontal_world_model", "basal_ganglia_d2_deliberation"])
             if response_cls is not None:
                 return response_cls(
                     answer=result.action_history,
                     action_history=result.action_history,
                     confidence=result.confidence,
-                    used_tools=["frontier_graph_moore_bfs"],
+                    used_tools=tools,
                     ghost_delegated=True,
                     metadata={
                         "states_discovered": result.states_discovered,
                         "latent_splits": result.latent_splits,
                         "traps_blocked": result.traps_blocked,
                         "noops_detected": result.noops_detected,
+                        "world_model_d2": result.telemetry,
                     },
                 )
             return ActionTrajectory(
@@ -890,6 +1170,7 @@ class FrontierGraph:
                     "states_discovered": result.states_discovered,
                     "latent_splits": result.latent_splits,
                     "traps_blocked": result.traps_blocked,
+                    "world_model_d2": result.telemetry,
                 },
             )
 

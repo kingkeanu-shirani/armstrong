@@ -1002,6 +1002,118 @@ def apply_isobyte_precision_swap(
     }
 
 
+@torch.no_grad()
+def apply_progressive_skill_crystallization_prune(
+    laminar_mask: BrodmannLaminarMask,
+    ledger: ExpertPrecisionLedger,
+    candidate_experts: Mapping[int, Sequence[int]],
+    *,
+    substrate: Optional[CorticalSubstrate] = None,
+    min_active_per_layer: int = 4,
+    demote_bits: float = 1.58,
+    max_experts_per_cycle: int = 2,
+    allow_evict_ternary: bool = True,
+) -> Dict[str, Any]:
+    """
+    Progressively ternary-demotes or structurally evicts redundant unlocked MoE donor
+    experts whose function has been crystallized into verified Cerebellar skills during
+    Sleep SWR consolidation.
+
+    Strict invariants:
+      - Never touches locked ``super_experts`` or ``outlier_experts``.
+      - Never touches ``shared_expert``, ``ghost_receptors``, or ``NEXTN`` MTP weights.
+      - Guarantees every layer retains at least ``min_active_per_layer`` active experts.
+      - Strictly reduces ``ledger.total_compressed_bytes()`` (``byte_delta < 0``) whenever
+        at least one candidate is demoted or evicted.
+    """
+    bytes_before = int(ledger.total_compressed_bytes())
+    demoted: List[Dict[str, Any]] = []
+    evicted: List[Dict[str, Any]] = []
+    blocks = (
+        {l_i: (mlp, gate) for l_i, mlp, gate in substrate.discover_moe_blocks()}
+        if substrate is not None
+        else {}
+    )
+    remaining = max(0, int(max_experts_per_cycle))
+
+    # Build deterministic list of (layer_idx, eid) from SWR candidates
+    flat_cands: List[Tuple[int, int]] = []
+    for raw_l, eids in sorted(candidate_experts.items(), key=lambda kv: int(kv[0])):
+        for eid in eids:
+            flat_cands.append((int(raw_l), int(eid)))
+
+    for l_idx, eid in flat_cands:
+        if remaining <= 0:
+            break
+        spec = laminar_mask.layers.get(l_idx)
+        if spec is None:
+            continue
+        locked = set(spec.super_experts) | set(spec.outlier_experts)
+        if eid in locked or eid not in spec.active_experts:
+            continue
+        if len(spec.active_experts) <= max(1, int(min_active_per_layer)):
+            continue
+        ent = ledger.entries.get((l_idx, eid))
+        if ent is None or ent.locked or ent.bits <= 0.0:
+            continue
+
+        if ent.bits > float(demote_bits) + 0.05:
+            old_bits = float(ent.bits)
+            old_bytes = int(ent.compressed_bytes)
+            new_bytes = estimate_tensor_compressed_bytes(ent.numel, demote_bits, ledger.group_size)
+            if l_idx in blocks:
+                mlp, _ = blocks[l_idx]
+                src_t = ledger.master_expert_slices.get((l_idx, eid)) or _extract_expert_tensors(mlp, eid)
+                if src_t:
+                    q_vals: Dict[str, torch.Tensor] = {}
+                    for k, w in src_t.items():
+                        deq, _ = quantize_tensor_lowbit(
+                            w,
+                            demote_bits,
+                            group_size=ledger.group_size,
+                            use_hadamard=ledger.use_hadamard,
+                            hadamard_seed=ent.hadamard_seed + hash(k) % 97,
+                        )
+                        q_vals[k] = deq
+                    _write_expert_tensors(mlp, eid, q_vals)
+            ent.bits = float(demote_bits)
+            ent.compressed_bytes = int(new_bytes)
+            demoted.append({
+                "layer_idx": l_idx,
+                "expert_id": eid,
+                "old_bits": old_bits,
+                "new_bits": float(demote_bits),
+                "bytes_saved": int(old_bytes - new_bytes),
+            })
+            remaining -= 1
+        elif allow_evict_ternary:
+            old_bits = float(ent.bits)
+            old_bytes = int(ent.compressed_bytes)
+            spec.active_experts = [e for e in spec.active_experts if e != eid]
+            if eid not in spec.ghost_dormant_experts:
+                spec.ghost_dormant_experts = sorted(set(spec.ghost_dormant_experts) | {eid})
+            ent.bits = 0.0
+            ent.compressed_bytes = 0
+            evicted.append({
+                "layer_idx": l_idx,
+                "expert_id": eid,
+                "old_bits": old_bits,
+                "bytes_saved": int(old_bytes),
+            })
+            remaining -= 1
+
+    bytes_after = int(ledger.total_compressed_bytes())
+    return {
+        "demoted": demoted,
+        "evicted": evicted,
+        "experts_demoted": len(demoted),
+        "experts_evicted": len(evicted),
+        "bytes_before": bytes_before,
+        "bytes_after": bytes_after,
+        "byte_delta": int(bytes_after - bytes_before),
+    }
+
+
 # ---------------------------------------------------------------------------
 # 6. FP64 Closed-Form Ridge + DualGPM Null-Space & NEXTN MTP Alignment Healing
 # ---------------------------------------------------------------------------

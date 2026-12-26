@@ -30,6 +30,12 @@ def build_omega_solver_hooks(
     enable_venn_abers_calibration: bool = True,
     trajectory_calibrator: Optional[Any] = None,
     promoted_capabilities: Optional[Dict[str, Any]] = None,
+    enable_world_model_d2: bool = False,
+    prefrontal_world_model: Optional[Any] = None,
+    basal_ganglia_gate: Optional[Any] = None,
+    trn_controller: Optional[Any] = None,
+    recurrent_engine: Optional[Any] = None,
+    sample_input_ids: Optional[Any] = None,
 ) -> Dict[str, Callable[..., Any]]:
     """
     Returns the surviving Phase-2/Gen-3 Omega solver hook dict for ``ArmstrongGauntletSolver``:
@@ -54,7 +60,15 @@ def build_omega_solver_hooks(
     arc_hook = GridRuleSymmetrySolver(use_perspective_consensus=True).as_arc_solver(
         response_cls=response_cls
     )
-    env_hook = FrontierGraph.as_env_solver(response_cls=response_cls)
+    env_hook = FrontierGraph.as_env_solver(
+        response_cls=response_cls,
+        enable_world_model_d2=enable_world_model_d2,
+        prefrontal_world_model=prefrontal_world_model,
+        basal_ganglia_gate=basal_ganglia_gate,
+        trn_controller=trn_controller,
+        recurrent_engine=recurrent_engine,
+        sample_input_ids=sample_input_ids,
+    )
     bundle = build_wildcard_solver_bundle(
         response_factory=response_cls,
         alpha=alpha,

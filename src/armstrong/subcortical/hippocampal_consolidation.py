@@ -77,6 +77,8 @@ class EpisodicTrace:
     skill_name: Optional[str] = None
     python_source: Optional[str] = None
     golden_io_cases: Optional[List[Tuple[Dict[str, Any], Any]]] = None
+    allowed_composed_skills: Optional[List[str]] = None
+    numeric_fuzz_arg_ranges: Optional[Dict[str, Tuple[float, float]]] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -152,6 +154,8 @@ class HippocampalEpisodicBuffer:
         skill_name: Optional[str] = None,
         python_source: Optional[str] = None,
         golden_io_cases: Optional[List[Tuple[Dict[str, Any], Any]]] = None,
+        allowed_composed_skills: Optional[Sequence[str]] = None,
+        numeric_fuzz_arg_ranges: Optional[Dict[str, Tuple[float, float]]] = None,
         metadata: Optional[Mapping[str, Any]] = None,
     ) -> EpisodicTrace:
         """Stores a Wake-phase episode with bounded capacity eviction."""
@@ -172,6 +176,8 @@ class HippocampalEpisodicBuffer:
             skill_name=skill_name,
             python_source=python_source,
             golden_io_cases=copy.deepcopy(golden_io_cases) if golden_io_cases is not None else None,
+            allowed_composed_skills=list(allowed_composed_skills) if allowed_composed_skills is not None else None,
+            numeric_fuzz_arg_ranges=dict(numeric_fuzz_arg_ranges) if numeric_fuzz_arg_ranges is not None else None,
             metadata=dict(metadata or {}),
         )
         if len(self._episodes) >= self.max_episodes:
@@ -395,11 +401,15 @@ class SharpWaveRippleConsolidator:
                     tool_name=rep.skill_name or f"swr_skill_{rep.signature[:8]}",
                     python_fn_source=rep.python_source,
                     golden_io_cases=rep.golden_io_cases,
+                    numeric_fuzz_arg_ranges=rep.numeric_fuzz_arg_ranges,
+                    allowed_composed_skills=rep.allowed_composed_skills,
                 )
                 skill_receipts.append({
                     "tool_name": receipt.tool_name,
                     "accepted": bool(receipt.accepted),
                     "fuzz_trials_run": int(receipt.fuzz_trials_run),
+                    "composed_skills": list(getattr(receipt, "composed_skills", ())),
+                    "composition_depth": int(getattr(receipt, "composition_depth", 1)),
                     "reason": receipt.reason,
                 })
                 if receipt.accepted:

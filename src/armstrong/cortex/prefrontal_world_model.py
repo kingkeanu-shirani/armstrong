@@ -323,6 +323,110 @@ class PrefrontalWorldModel:
             "rollout_horizon": int(self.rollout_horizon),
         }
 
+    def select_arc_pipeline_with_d2(
+        self,
+        train_pairs: Sequence[Mapping[str, Any]],
+        base_pipelines: Sequence[Sequence[str]],
+        deliberate_pipelines: Sequence[Sequence[str]],
+        apply_fn: Callable[[Any, Sequence[str], Dict[int, int]], Any],
+        *,
+        bg_gate: Optional[Any] = None,
+        trn_controller: Optional[Any] = None,
+        recurrent_engine: Optional[Any] = None,
+        sample_input_ids: Optional[torch.Tensor] = None,
+    ) -> Tuple[List[str], Dict[int, int], Dict[str, Any]]:
+        """
+        D1 -> D2 counterfactual pipeline search for ``arc_agi_2_compositional``:
+          1. Fast D1 scan over ``base_pipelines`` scoring IO prediction error (``0.0`` = exact).
+          2. When D1 leaves nonzero prediction error, arbitrates via ``BasalGangliaGate``
+             (``INDIRECT_D2_NOGO_DELIBERATE``, shifting TRN to ``CORE_AUDITOR`` and
+             optionally executing a KL-halted ``MacroBlockRecurrentDepthEngine`` unroll),
+             then evaluates ``deliberate_pipelines`` minimizing residual pixel mismatch.
+        """
+        from armstrong.subcortical.acc_ghost_monitor import AlarmKind, NociceptiveAlarm
+        from armstrong.subcortical.mtp_free_energy import ComputeRegime, FreeEnergyReading
+
+        def _fit_and_score(ops: Sequence[str]) -> Tuple[Optional[Dict[int, int]], float]:
+            cmap: Dict[int, int] = {}
+            for pair in train_pairs:
+                t_in = apply_fn(pair["input"], ops, {})
+                t_out = pair["output"]
+                if len(t_in) != len(t_out) or len(t_in[0]) != len(t_out[0]):
+                    return None, -1.0
+                for r_in, r_out in zip(t_in, t_out):
+                    for a, b in zip(r_in, r_out):
+                        if a in cmap and cmap[a] != b:
+                            return None, -1.0
+                        cmap[a] = b
+            full_ops = list(ops) + ["recolor"]
+            err = 0.0
+            total_cells = 0
+            for pair in train_pairs:
+                pred = apply_fn(pair["input"], full_ops, cmap)
+                gt = pair["output"]
+                for rp, rg in zip(pred, gt):
+                    for a, b in zip(rp, rg):
+                        total_cells += 1
+                        if a != b:
+                            err += 1.0
+            score = -(err / float(max(1, total_cells)))
+            return (cmap if err == 0.0 else None), score
+
+        best_score = float("-inf")
+        for cand in base_pipelines:
+            cmap, sc = _fit_and_score(cand)
+            best_score = max(best_score, sc)
+            if cmap is not None:
+                pathway = "DIRECT_D1_GO"
+                if bg_gate is not None:
+                    dec = bg_gate.arbitrate(
+                        NociceptiveAlarm(AlarmKind.NONE, 0.02, 0.01, [], 0.02),
+                        FreeEnergyReading(0.05, 0.12, 0.10, ComputeRegime.SYSTEM1_REFLEX),
+                        routing_entropy=0.6,
+                        trn_controller=trn_controller,
+                    )
+                    pathway = dec.pathway.value
+                return list(cand) + ["recolor"], cmap, {
+                    "pathway": pathway,
+                    "residual_error": 0.0,
+                    "d2_unrolls_executed": 0,
+                }
+
+        # D1 residual nonzero -> escalate through BasalGangliaGate D2 deliberation
+        d2_unrolls = 0
+        pathway = "INDIRECT_D2_NOGO_DELIBERATE"
+        if bg_gate is not None:
+            surprise = min(1.5, 0.75 + abs(best_score if math.isfinite(best_score) else 1.0))
+            dec = bg_gate.arbitrate(
+                NociceptiveAlarm(AlarmKind.NONE, 0.05, 0.03, [], 0.05),
+                FreeEnergyReading(0.70, 1.80, surprise, ComputeRegime.SYSTEM2_DELIBERATE),
+                routing_entropy=1.85,
+                trn_controller=trn_controller,
+            )
+            pathway = dec.pathway.value
+            if recurrent_engine is not None and sample_input_ids is not None:
+                rec_out = bg_gate.dispatch_d2_recurrent_unroll(
+                    dec, recurrent_engine, sample_input_ids, use_cache=False
+                )
+                d2_unrolls = int(getattr(rec_out, "unrolls_executed", 1))
+
+        for cand in deliberate_pipelines:
+            cmap, sc = _fit_and_score(cand)
+            best_score = max(best_score, sc)
+            if cmap is not None:
+                self.observe_transition("arc_d1_miss", 1, "arc_d2_exact", reward_delta=1.0, progressed=True)
+                return list(cand) + ["recolor"], cmap, {
+                    "pathway": pathway,
+                    "residual_error": 0.0,
+                    "d2_unrolls_executed": d2_unrolls,
+                }
+
+        return [], {}, {
+            "pathway": pathway,
+            "residual_error": round(abs(best_score) if math.isfinite(best_score) else 1.0, 6),
+            "d2_unrolls_executed": d2_unrolls,
+        }
+
 
 __all__ = [
     "PrefrontalWorldModel",
