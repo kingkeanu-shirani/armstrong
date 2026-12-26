@@ -30,7 +30,7 @@ V080_PACK_FORMAT="mixed2p5_uint8"
 CLOUD_RUNPOD_V080=0
 HF_SOURCE_REPO="beyblado5/armstrong-18b-a3b-brodmann-v070-rsi"
 HF_TARGET_REPO="beyblado5/armstrong-18b-a3b-brodmann-v080-edge-2p5b"
-MAX_CHECKPOINT_GB="5.30"
+MAX_CHECKPOINT_GB="5.00"
 SYNTHETIC_SMOKE=0
 DRY_RUN=0
 THRESHOLD_CAL_SEED="2026"
@@ -221,6 +221,7 @@ if [[ "${CLOUD_RUNPOD_V080}" -eq 1 ]]; then
     --source-repo "${HF_SOURCE_REPO}"
     --target-repo "${HF_TARGET_REPO}"
     --pack-format "${V080_PACK_FORMAT}"
+    --pack-profile option_a
     --generations "${GENERATIONS}"
     --max-checkpoint-gb "${MAX_CHECKPOINT_GB}"
     --output-dir "${OUTPUT_DIR}"

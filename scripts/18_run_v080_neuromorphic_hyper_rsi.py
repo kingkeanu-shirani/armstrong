@@ -51,6 +51,7 @@ from armstrong.cortex.compression_resilience import (
     REFERENCE_40L_BRODMANN_ACTIVE_EXPERTS,
     REFERENCE_40L_BRODMANN_LOCKED_EXPERTS,
     VALID_PACK_FORMATS,
+    VALID_PACK_PROFILES,
     ExpertPrecisionLedger,
     GdnRecurrentStateGuard,
     HybridMoeMixedPrecisionCompressor,
@@ -58,6 +59,7 @@ from armstrong.cortex.compression_resilience import (
     apply_structural_gen_cut,
     capture_pre_compression_reference,
     heal_compressed_moe_and_mtp,
+    project_22p89b_checkpoint_breakdown,
     project_22p89b_checkpoint_gb,
 )
 from armstrong.cortex.connectome_3d import (
@@ -1288,6 +1290,18 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
     export_mask = s12_mod._remap_packed_mask_to_original_space(runtime_mask, orig_laminar_mask)
     export_mask.surgery_generation = 3 if args.structural_cut == "gen3" else (2 if args.structural_cut == "gen2" else 1)
 
+    pack_profile = str(getattr(args, "pack_profile", "routed_only_bf16"))
+    # Capture untouched mtp_other BF16 snapshot before packing to assert 0.0 drift
+    mtp_other_before: Dict[str, torch.Tensor] = {}
+    for k, v in substrate.model.state_dict().items():
+        lk = k.lower()
+        if (lk.startswith("mtp.") or ".mtp." in lk or "nextn" in lk) and ".mlp.experts." not in lk:
+            mtp_other_before[k] = v.detach().cpu().clone()
+    for k, v in (getattr(substrate, "preserved_mtp_state_dict", None) or {}).items():
+        lk = k.lower()
+        if ".mlp.experts." not in lk:
+            mtp_other_before[k] = v.detach().cpu().clone()
+
     final_ckpt_dir = out_dir / "final_checkpoint"
     if final_ckpt_dir.exists():
         import shutil
@@ -1299,6 +1313,7 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
         connectome_3d=topology,
         matryoshka_runtime=matryoshka,
         pack_format=args.pack_format,
+        pack_profile=pack_profile,
         pack_group_size=DEFAULT_PACK_GROUP_SIZE,
         pack_use_hadamard=True,
         pack_hadamard_seed=1969,
@@ -1335,7 +1350,29 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
             mtp_mode = "preserved_safetensors"
             orig_mtp_keys = set((getattr(substrate, "preserved_mtp_state_dict", None) or {}).keys())
             rel_mtp_keys = set((getattr(reloaded, "preserved_mtp_state_dict", None) or {}).keys())
-            mtp_top1 = 1.0 if orig_mtp_keys == rel_mtp_keys else 0.0
+            if orig_mtp_keys == rel_mtp_keys:
+                mtp_top1 = 1.0
+            elif pack_profile == "option_a":
+                routed_replaced = [k for k in orig_mtp_keys if ".mlp.experts." in k]
+                non_routed_ok = all(k in rel_mtp_keys for k in orig_mtp_keys if ".mlp.experts." not in k)
+                packed_present = (not routed_replaced) or any(
+                    k.endswith(("_packed", ".qweight_packed")) and ".mlp.experts." in k for k in rel_mtp_keys
+                )
+                mtp_top1 = 1.0 if (non_routed_ok and packed_present) else 0.0
+            else:
+                mtp_top1 = 0.0
+
+    # Measure bitwise mtp_other BF16 drift after reload
+    rel_sd_check = dict(reloaded.model.state_dict())
+    rel_sd_check.update(getattr(reloaded, "preserved_mtp_state_dict", None) or {})
+    mtp_other_max_delta = 0.0
+    for k, ref_t in mtp_other_before.items():
+        if k in rel_sd_check:
+            diff = float((rel_sd_check[k].detach().cpu().float() - ref_t.float()).abs().max().item())
+            mtp_other_max_delta = max(mtp_other_max_delta, diff)
+    mtp_kl_spike = max(0.0, float(heal_rep.get("mtp_kl_after", 0.0)) - float(heal_rep.get("mtp_kl_before", 0.0)))
+    mtp_min_agree = 0.90 if pack_profile == "option_a" else 0.95
+    mtp_kl_ok = bool(mtp_kl_spike <= 0.05) if pack_profile == "option_a" else True
 
     guard = GdnRecurrentStateGuard(min_dtype=torch.float32)
     gen_ssm = torch.Generator().manual_seed(1969 + 51)
@@ -1360,8 +1397,10 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
     brodmann_gen3_bpw, hub_proj_counts = _compute_brodmann_projected_bpw(
         args.pack_format, group_size=DEFAULT_PACK_GROUP_SIZE, routed_retention=0.58
     )
-    proj_gen3_gb = project_22p89b_checkpoint_gb(brodmann_gen3_bpw, routed_retention=0.58)
-    size_cap_gb = 4.90 if args.pack_format == "ternary_uint8" else 5.15
+    proj_bd_opt_a = project_22p89b_checkpoint_breakdown(brodmann_gen3_bpw, routed_retention=0.58, pack_profile="option_a")
+    proj_bd_bf16 = project_22p89b_checkpoint_breakdown(brodmann_gen3_bpw, routed_retention=0.58, pack_profile="routed_only_bf16")
+    proj_gen3_gb = float(proj_bd_opt_a["total_gib"])
+    size_cap_gb = 4.05 if args.pack_format == "ternary_uint8" else 4.35
     physical_total_gb = float(val_manifest["total_bytes"]) / float(1024 ** 3)
     ghost_ok = (
         (final_ckpt_dir / "ghost_receptors.safetensors").is_file()
@@ -1375,21 +1414,31 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
         "config.json",
     ]
     missing_req = [f for f in required_files if not (final_ckpt_dir / f).is_file()]
+    inst_routed = int(getattr(reloaded, "bitpack_installed_routed_modules", getattr(reloaded, "bitpack_installed_modules", 0)))
+    inst_non_routed = int(getattr(reloaded, "bitpack_installed_non_routed_modules", 0))
+    inst_ok = (
+        inst_routed == int(orig_laminar_mask.num_layers)
+        and (pack_profile != "option_a" or inst_non_routed > 0)
+    )
     bp_fmt_ok = bool(
         finite_ok
         and rollback_exact
         and ghost_ok
         and not missing_req
         and bool(getattr(reloaded, "bitpack_enabled", False))
-        and int(getattr(reloaded, "bitpack_installed_modules", 0)) == int(orig_laminar_mask.num_layers)
-        and mtp_top1 >= 0.95
+        and inst_ok
+        and mtp_top1 >= mtp_min_agree
+        and mtp_kl_ok
+        and mtp_other_max_delta == 0.0
         and proj_gen3_gb <= size_cap_gb
     )
     bp_rep = {
         "all_passed": bp_fmt_ok,
+        "pack_profile": pack_profile,
         "final_checkpoint_dir": str(final_ckpt_dir),
         "physical_checkpoint_total_bytes": int(val_manifest["total_bytes"]),
         "physical_checkpoint_total_gb": round(physical_total_gb, 6),
+        "physical_checkpoint_total_gb_decimal": round(float(val_manifest["total_bytes"]) / 1e9, 6),
         "validator_manifest": {
             "valid": bool(val_manifest["valid"]),
             "shard_count": int(val_manifest["shard_count"]),
@@ -1404,17 +1453,24 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
         "formats": {
             args.pack_format: {
                 "passed": bp_fmt_ok,
+                "pack_profile": pack_profile,
                 "group_size": DEFAULT_PACK_GROUP_SIZE,
                 "bitpack_installed_modules": int(getattr(reloaded, "bitpack_installed_modules", 0)),
+                "bitpack_installed_routed_modules": inst_routed,
+                "bitpack_installed_non_routed_modules": inst_non_routed,
                 "routed_bytes_active_bf16": int(bp_stats.get("routed_bytes_before", 0)),
                 "routed_bytes_packed_uint8": int(bp_stats.get("routed_bytes_after", 0)),
                 "routed_compression_ratio_vs_active_bf16": round(routed_ratio, 4),
                 "physical_packed_model_bytes": int(pack_rep["physical_model_safetensors_bytes"]),
                 "physical_ghost_bytes": int(pack_rep["physical_ghost_safetensors_bytes"]),
+                "component_bytes_before": bp_stats.get("component_bytes_before", {}),
+                "component_bytes_after": bp_stats.get("component_bytes_after", {}),
                 "hub_allocation": bp_stats.get("hub_allocation", {}),
                 "projected_brodmann_gen3_bpw": round(brodmann_gen3_bpw, 4),
                 "projected_brodmann_gen3_hub_counts": hub_proj_counts,
                 "projected_gen3_cut_22p89b_gb": round(proj_gen3_gb, 4),
+                "projected_gen3_option_a_gb_decimal": float(proj_bd_opt_a["total_gb_decimal"]),
+                "projected_gen3_routed_only_bf16_gib": float(proj_bd_bf16["total_gib"]),
                 "projected_size_guard_gb": size_cap_gb,
                 "bitpack_manifest_written": (final_ckpt_dir / "bitpack_manifest.json").is_file(),
                 "reload_logits_finite": finite_ok,
@@ -1422,6 +1478,8 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
                 "gdn_replay_ssm_rollback_exact": rollback_exact,
                 "mtp_mode": mtp_mode,
                 "mtp_top1_agreement": round(mtp_top1, 6),
+                "mtp_kl_spike": round(mtp_kl_spike, 6),
+                "mtp_other_max_abs_delta": float(mtp_other_max_delta),
                 "heal_mse_reduction_pct": float(heal_rep["residual_mse_reduction_pct"]),
             }
         },
@@ -1447,6 +1505,7 @@ def main() -> int:
     ap.add_argument("--local-12l-qwen35", action="store_true", help="Run full 12L/32E Qwen3_5MoeForCausalLM campaign")
     ap.add_argument("--checkpoint-dir", type=str, default=None, help="Real on-disk packed checkpoint path")
     ap.add_argument("--pack-format", choices=VALID_PACK_FORMATS, default="hybrid_hub4_uint8")
+    ap.add_argument("--pack-profile", choices=VALID_PACK_PROFILES, default="routed_only_bf16")
     ap.add_argument("--structural-cut", choices=("none", "gen2", "gen3"), default="gen3")
     ap.add_argument("--sentinel-thresholds", type=str, default=None, help="Optional pre-calibrated sentinel JSON")
     ap.add_argument("--threshold-calibration-seed", type=int, default=2026)

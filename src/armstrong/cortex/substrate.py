@@ -219,6 +219,8 @@ def _dispatch_model_to_device(
                     and not b_name.endswith("_scales")
                 ):
                     mod._buffers[b_name] = buf.to(dtype=dtype)
+            if type(mod).__name__ == "BitPackedEmbedding" and hasattr(mod, "output_dtype"):
+                mod.output_dtype = dtype
 
     if device_map is None or device_map == "cpu":
         model.to("cpu")
@@ -748,11 +750,13 @@ class CorticalSubstrate:
             if hf_tie:
                 tied_key_set.add("lm_head.weight")
             if bitpack_enabled:
-                # Buffers already bound inside installed BitPackedLinear / BitPackedExperts3D
+                # Buffers already bound inside installed BitPackedLinear / BitPackedEmbedding / BitPackedExperts3D
+                packed_entries_set = set((bitpack_meta.get("entries", {}) or {}).keys())
                 non_tied_missing = [
                     k for k in missing_keys
                     if k not in tied_key_set
                     and not k.endswith(("_packed", "_scales", ".qweight_packed", ".weight_scales"))
+                    and not (k.endswith(".bias") and k[: -len(".bias")] in packed_entries_set)
                 ]
             else:
                 non_tied_missing = [k for k in missing_keys if k not in tied_key_set]
@@ -760,8 +764,13 @@ class CorticalSubstrate:
                 raise RuntimeError(
                     f"Missing key(s) in pruned checkpoint state_dict: {non_tied_missing[:10]}"
                 )
-            if hasattr(model, "tie_weights"):
-                model.tie_weights()
+            if hasattr(model, "tie_weights") and (not bitpack_enabled or any(k in tied_key_set for k in missing_keys)):
+                if not bitpack_enabled or not any(
+                    type(m).__name__ in ("BitPackedLinear", "BitPackedEmbedding")
+                    for m in (getattr(model, "lm_head", None), getattr(model, "get_input_embeddings", lambda: None)())
+                    if m is not None
+                ):
+                    model.tie_weights()
 
         if has_meta_params:
             _materialize_meta_buffers(model)
@@ -791,6 +800,27 @@ class CorticalSubstrate:
         inst.bitpack_enabled = bitpack_enabled
         inst.bitpack_installed_modules = bitpack_installed
         inst.bitpack_format = str(bitpack_meta.get("pack_format")) if bitpack_enabled else None
+        inst.bitpack_profile = str(bitpack_meta.get("pack_profile", "routed_only_bf16")) if bitpack_enabled else None
+        if bitpack_enabled:
+            bp_entries = bitpack_meta.get("entries", {}) or {}
+            def _has_installed_mod(dotted: str) -> bool:
+                cur: Any = model
+                for seg in dotted.split("."):
+                    if not hasattr(cur, seg):
+                        return False
+                    cur = getattr(cur, seg)
+                return type(cur).__name__ in ("BitPackedLinear", "BitPackedEmbedding", "BitPackedExperts3D")
+            inst.bitpack_installed_routed_modules = sum(
+                1 for p, v in bp_entries.items()
+                if v.get("component", "lm_routed_experts") == "lm_routed_experts" and _has_installed_mod(p)
+            )
+            inst.bitpack_installed_non_routed_modules = sum(
+                1 for p, v in bp_entries.items()
+                if v.get("component", "lm_routed_experts") != "lm_routed_experts" and _has_installed_mod(p)
+            )
+        else:
+            inst.bitpack_installed_routed_modules = 0
+            inst.bitpack_installed_non_routed_modules = 0
         return inst
 
     def _max_main_language_layers(self) -> Optional[int]:

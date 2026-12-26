@@ -286,21 +286,20 @@ class ExpertPrecisionLedger:
         rn = max(1, self.total_routed_numel())
         return (float(self.total_routed_bytes()) * 8.0) / float(rn)
 
-    def projected_22p89b_gb(self) -> float:
+    def projected_22p89b_gb(self, *, pack_profile: str = "option_a") -> float:
         """
         Projects this exact bitwidth allocation onto the 22.89B Brodmann checkpoint
-        (94.2% routed MoE expert weights at `effective_routed_bpw`, 0.6% shared experts at
-        `shared_expert_bits`, 5.2% protected BF16 embeddings/mixers/routers/ViT/MTP/norms).
+        using the measured 26-shard `beyblado5/armstrong-18b-a3b-brodmann-v070-rsi`
+        component byte breakdown (83.70% `lm_routed_experts` = 35.6953 GiB;
+        16.30% non-routed + ghost = 6.9887 GiB BF16 floor).
         """
-        routed_params = REFERENCE_22P89B_TOTAL_PARAMS * 0.942
-        shared_params = REFERENCE_22P89B_TOTAL_PARAMS * 0.006
-        bf16_params = REFERENCE_22P89B_TOTAL_PARAMS * 0.052
-        total_b = (
-            (routed_params * self.effective_routed_bpw() / 8.0)
-            + (shared_params * effective_bpw_with_scales(self.shared_expert_bits, self.group_size) / 8.0)
-            + (bf16_params * 2.0)
+        return project_22p89b_checkpoint_gb(
+            self.effective_routed_bpw(),
+            routed_retention=1.0,
+            pack_profile=pack_profile,
+            group_size=self.group_size,
+            shared_bpw=effective_bpw_with_scales(self.shared_expert_bits, self.group_size),
         )
-        return round(total_b / float(1024 ** 3), 4)
 
     def snapshot(self) -> Dict[str, Any]:
         return {
@@ -1278,7 +1277,10 @@ def heal_compressed_moe_and_mtp(
             continue
         shared = getattr(mlp, "shared_expert", None)
         down_mod = getattr(shared, "down_proj", None) if shared is not None else None
-        if down_mod is None or not isinstance(getattr(down_mod, "weight", None), torch.Tensor):
+        if down_mod is None:
+            continue
+        is_packed_down = isinstance(down_mod, BitPackedLinear)
+        if not is_packed_down and not isinstance(getattr(down_mod, "weight", None), torch.Tensor):
             continue
 
         y_ref = ref_mlp_map[l_idx]
@@ -1292,8 +1294,15 @@ def heal_compressed_moe_and_mtp(
         mse_b = float(dy.pow(2).mean().item())
         mse_before_list.append(mse_b)
 
-        w_param = down_mod.weight
-        b_norm = float(w_param.detach().float().norm().item())
+        if is_packed_down:
+            base_w = down_mod.dequantize_weight(target_dtype=torch.float32).detach().cpu().clone()
+            b_norm = float(base_w.norm().item())
+            w_target: Any = down_mod
+        else:
+            w_param = down_mod.weight
+            b_norm = float(w_param.detach().float().norm().item())
+            base_w = w_param.detach().cpu().clone()
+            w_target = w_param
         dw = solve_ridge_delta_down_proj(
             z_use,
             dy,
@@ -1309,15 +1318,21 @@ def heal_compressed_moe_and_mtp(
         mse_a = float((dy - pred_dy).pow(2).mean().item())
         mse_after_list.append(mse_a)
 
-        base_w = w_param.detach().cpu().clone()
-        deltas[l_idx] = (w_param, base_w, dw.detach().cpu().clone())
+        deltas[l_idx] = (w_target, base_w, dw.detach().cpu().clone())
+
+    def _apply_delta(w_target: Any, base_w: torch.Tensor, dw: torch.Tensor, eta: float) -> None:
+        updated = base_w.float() + eta * dw.float()
+        if isinstance(w_target, BitPackedLinear):
+            w_target.repack_from_float(updated)
+        else:
+            w_target.data.copy_(updated.to(device=w_target.device, dtype=w_target.dtype))
 
     # Backtracking line search to guarantee logit_kl_after <= logit_kl_before
     chosen_eta = 0.0
     best_kl = kl_before
     for eta in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.0):
-        for w_param, base_w, dw in deltas.values():
-            w_param.data.copy_((base_w.float() + eta * dw.float()).to(device=w_param.device, dtype=w_param.dtype))
+        for w_target, base_w, dw in deltas.values():
+            _apply_delta(w_target, base_w, dw, eta)
         _, _, cur_kl, _, _ = _eval_full()
         if cur_kl <= best_kl + 1e-9:
             chosen_eta = eta
@@ -1326,20 +1341,24 @@ def heal_compressed_moe_and_mtp(
                 break
 
     # Apply best_eta permanently
-    for w_param, base_w, dw in deltas.values():
-        w_param.data.copy_((base_w.float() + chosen_eta * dw.float()).to(device=w_param.device, dtype=w_param.dtype))
+    for w_target, base_w, dw in deltas.values():
+        _apply_delta(w_target, base_w, dw, chosen_eta)
 
-    # Closed-form NEXTN MTP alignment (`mtp_head` aligned to healed main LM head!)
+    # Closed-form NEXTN MTP alignment (`mtp_head` aligned to healed main LM head — dense or Option A INT4 BitPackedLinear!)
     mtp_aligned = False
     mtp_head = getattr(substrate.model, "mtp_head", None)
     main_lm_head = getattr(substrate.model, "lm_head", None)
     if main_lm_head is None and hasattr(substrate.model, "base_model"):
         main_lm_head = getattr(substrate.model.base_model, "lm_head", None)
-    if isinstance(mtp_head, nn.Linear) and isinstance(main_lm_head, nn.Linear):
-        if tuple(mtp_head.weight.shape) == tuple(main_lm_head.weight.shape):
+    if isinstance(mtp_head, nn.Linear) and isinstance(main_lm_head, (nn.Linear, BitPackedLinear)):
+        if isinstance(main_lm_head, BitPackedLinear):
+            main_w = main_lm_head.dequantize_weight(target_dtype=torch.float32)
+        else:
+            main_w = main_lm_head.weight.detach().float()
+        if tuple(mtp_head.weight.shape) == tuple(main_w.shape):
             # Blend mtp_head toward healed main_lm_head in closed form to eliminate post-quant draft/target KL drift
             alpha_align = max(0.0, min(1.0, float(mtp_alpha_align)))
-            new_mtp_w = (1.0 - alpha_align) * mtp_head.weight.detach().float() + alpha_align * main_lm_head.weight.detach().float().to(device=mtp_head.weight.device)
+            new_mtp_w = (1.0 - alpha_align) * mtp_head.weight.detach().float() + alpha_align * main_w.to(device=mtp_head.weight.device)
             mtp_head.weight.data.copy_(new_mtp_w.to(dtype=mtp_head.weight.dtype))
             mtp_aligned = True
 
@@ -1369,26 +1388,113 @@ def heal_compressed_moe_and_mtp(
 # ---------------------------------------------------------------------------
 
 VALID_PACK_FORMATS: Tuple[str, ...] = ("ternary_uint8", "mixed2p5_uint8", "hybrid_hub4_uint8")
+VALID_PACK_PROFILES: Tuple[str, ...] = ("routed_only_bf16", "option_a")
 MAX_HUB4_SLOTS_40L: int = 720
 MAX_HUB4_ACTIVE_FRAC: float = 0.05
 REFERENCE_40L_BRODMANN_ACTIVE_EXPERTS: int = 6092
 REFERENCE_40L_BRODMANN_LOCKED_EXPERTS: int = 661
+
+# Exact component byte breakdown measured across all 26 shards of
+# beyblado5/armstrong-18b-a3b-brodmann-v070-rsi (tie_word_embeddings=False):
+#   83.70% lm_routed_experts = 35.6953 GiB;
+#   16.30% non-routed + ghost sidecar = 6.9887 GiB BF16 floor (7.5041 GB decimal).
+V070_RSI_EXACT_COMPONENT_BYTES: Dict[str, int] = {
+    "lm_routed_experts": 38_327_549_952,
+    "gdn_mixers": 2_023_107_840,
+    "mtp_routed_experts": 1_610_612_736,
+    "embed_tokens": 1_017_118_720,
+    "lm_head": 1_017_118_720,
+    "visual_vit": 893_142_496,
+    "full_attn_mixers": 545_269_760,
+    "shared_expert": 251_822_080,
+    "mtp_other": 78_668_800,
+    "router_gates": 24_952_832,
+    "norms": 331_776,
+    "ghost_receptors": 41_947_056,
+}
+
+
+def project_22p89b_checkpoint_breakdown(
+    effective_routed_bpw: float,
+    *,
+    routed_retention: float = 1.0,
+    pack_profile: str = "option_a",
+    group_size: int = DEFAULT_PACK_GROUP_SIZE,
+    shared_bpw: Optional[float] = None,
+    mixer_bpw: Optional[float] = None,
+    mtp_routed_bpw: Optional[float] = None,
+    protected_bpw: float = 16.0,
+) -> Dict[str, Any]:
+    """
+    Exact 26-shard `beyblado5/armstrong-18b-a3b-brodmann-v070-rsi` byte projection model.
+    Replaces the legacy hardcoded 5.2% non-routed BF16 assumption with the measured
+    16.30% non-routed + ghost BF16 floor (`6.9887 GiB` / `7.5041 GB` decimal).
+    """
+    if pack_profile not in VALID_PACK_PROFILES:
+        raise ValueError(f"Unsupported pack_profile {pack_profile!r}; expected one of {VALID_PACK_PROFILES}.")
+    scale_overhead = 16.0 / float(max(1, int(group_size)))
+    if pack_profile == "option_a":
+        eff_mtp_r = float(1.60 + scale_overhead) if mtp_routed_bpw is None else float(mtp_routed_bpw)
+        eff_mixer = float(4.00 + scale_overhead) if mixer_bpw is None else float(mixer_bpw)
+        eff_shared = float(8.00 + scale_overhead) if shared_bpw is None else float(shared_bpw)
+    else:
+        eff_mtp_r = 16.0 if mtp_routed_bpw is None else float(mtp_routed_bpw)
+        eff_mixer = 16.0 if mixer_bpw is None else float(mixer_bpw)
+        eff_shared = 16.0 if shared_bpw is None else float(shared_bpw)
+
+    eff_prot = float(protected_bpw)
+    cb = V070_RSI_EXACT_COMPONENT_BYTES
+    comp_bytes: Dict[str, int] = {
+        "lm_routed_experts": int(round(cb["lm_routed_experts"] * float(routed_retention) * (float(effective_routed_bpw) / 16.0))),
+        "mtp_routed_experts": int(round(cb["mtp_routed_experts"] * (eff_mtp_r / 16.0))),
+        "gdn_mixers": int(round(cb["gdn_mixers"] * (eff_mixer / 16.0))),
+        "full_attn_mixers": int(round(cb["full_attn_mixers"] * (eff_mixer / 16.0))),
+        "visual_vit": int(round(cb["visual_vit"] * (eff_mixer / 16.0))),
+        "embed_tokens": int(round(cb["embed_tokens"] * (eff_mixer / 16.0))),
+        "lm_head": int(round(cb["lm_head"] * (eff_mixer / 16.0))),
+        "shared_expert": int(round(cb["shared_expert"] * (eff_shared / 16.0))),
+        "router_gates": int(round(cb["router_gates"] * (eff_prot / 16.0))),
+        "norms": int(round(cb["norms"] * (eff_prot / 16.0))),
+        "mtp_other": int(round(cb["mtp_other"] * (eff_prot / 16.0))),
+        "ghost_receptors": int(round(cb["ghost_receptors"] * (eff_prot / 16.0))),
+    }
+    total_bytes = sum(comp_bytes.values())
+    non_routed_floor_bytes = sum(v for k, v in cb.items() if k != "lm_routed_experts")
+    return {
+        "pack_profile": pack_profile,
+        "routed_retention": float(routed_retention),
+        "effective_routed_bpw": round(float(effective_routed_bpw), 6),
+        "components_bytes": comp_bytes,
+        "non_routed_bf16_floor_gib": round(non_routed_floor_bytes / float(1024 ** 3), 4),
+        "total_bytes": int(total_bytes),
+        "total_gib": round(total_bytes / float(1024 ** 3), 4),
+        "total_gb_decimal": round(total_bytes / 1e9, 4),
+    }
 
 
 def project_22p89b_checkpoint_gb(
     effective_routed_bpw: float,
     *,
     routed_retention: float = 1.0,
-    shared_bpw: float = 8.125,
+    pack_profile: str = "option_a",
+    group_size: int = DEFAULT_PACK_GROUP_SIZE,
+    shared_bpw: Optional[float] = None,
+    mixer_bpw: Optional[float] = None,
+    mtp_routed_bpw: Optional[float] = None,
     protected_bpw: float = 16.0,
 ) -> float:
-    """Projects physical 40L 22.89B checkpoint size in GiB (`1024**3` bytes)."""
-    total_bytes = (
-        (REFERENCE_22P89B_TOTAL_PARAMS * 0.942 * float(routed_retention) * float(effective_routed_bpw) / 8.0)
-        + (REFERENCE_22P89B_TOTAL_PARAMS * 0.006 * float(shared_bpw) / 8.0)
-        + (REFERENCE_22P89B_TOTAL_PARAMS * 0.052 * float(protected_bpw) / 8.0)
+    """Projects physical 40L 22.89B checkpoint size in GiB (`1024**3` bytes) from exact 26-shard v070-rsi bytes."""
+    bd = project_22p89b_checkpoint_breakdown(
+        effective_routed_bpw,
+        routed_retention=routed_retention,
+        pack_profile=pack_profile,
+        group_size=group_size,
+        shared_bpw=shared_bpw,
+        mixer_bpw=mixer_bpw,
+        mtp_routed_bpw=mtp_routed_bpw,
+        protected_bpw=protected_bpw,
     )
-    return float(total_bytes / float(1024 ** 3))
+    return float(bd["total_gib"])
 
 
 def select_hub_precision_buckets(
@@ -1723,6 +1829,64 @@ def unpack_4bit_2per_byte(
     return deq
 
 
+def pack_8bit_1per_byte(
+    weight: torch.Tensor,
+    *,
+    group_size: int = DEFAULT_PACK_GROUP_SIZE,
+    use_hadamard: bool = False,
+    hadamard_seed: int = 1969,
+    max_block: int = 64,
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
+    """
+    Physically packs a float weight tensor into groupwise symmetric INT8 stored in
+    ``uint8`` (``q_signed + 128``, 1 byte/weight) + FP16 per-group scales (8.125 bpw @ g128).
+    """
+    orig_shape = list(weight.shape)
+    w_f = weight.detach().float()
+    w_work = fwht_blockwise(w_f, seed=hadamard_seed, max_block=max_block) if use_hadamard else w_f
+    groups, n, g = _pad_and_group(w_work.reshape(-1), group_size)
+
+    max_abs = groups.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+    scales_fp16 = (max_abs / 127.0).squeeze(-1).to(torch.float16)
+    sc_f = scales_fp16.float().unsqueeze(-1).clamp_min(1e-8)
+    q_signed = torch.clamp(torch.round(groups / sc_f), -127.0, 127.0)
+    packed = (q_signed + 128.0).to(torch.uint8).reshape(-1).contiguous()
+    meta: Dict[str, Any] = {
+        "codec": "int8_1per_byte",
+        "bits": 8.0,
+        "orig_shape": orig_shape,
+        "orig_numel": int(n),
+        "padded_numel": int(packed.numel()),
+        "group_size": int(g),
+        "use_hadamard": bool(use_hadamard),
+        "hadamard_seed": int(hadamard_seed),
+        "max_block": int(max_block),
+        "orig_dtype": str(weight.dtype).replace("torch.", ""),
+    }
+    return packed, scales_fp16.contiguous(), meta
+
+
+def unpack_8bit_1per_byte(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    meta: Mapping[str, Any],
+) -> torch.Tensor:
+    """Losslessly unpacks ``uint8``-shifted symmetric INT8 tensor + FP16 group scales."""
+    padded_n = int(meta["padded_numel"])
+    orig_n = int(meta["orig_numel"])
+    g = int(meta["group_size"])
+    vals = (packed.to(torch.float32).reshape(-1)[:padded_n] - 128.0).view(-1, g)
+    deq = (vals * scales.to(device=packed.device, dtype=torch.float32).unsqueeze(-1)).reshape(-1)[:orig_n]
+    deq = deq.reshape(tuple(int(x) for x in meta["orig_shape"]))
+    if bool(meta.get("use_hadamard", False)):
+        deq = ifwht_blockwise(
+            deq,
+            seed=int(meta.get("hadamard_seed", 1969)),
+            max_block=int(meta.get("max_block", 64)),
+        )
+    return deq
+
+
 def pack_tensor_by_codec(
     weight: torch.Tensor,
     codec: str,
@@ -1744,6 +1908,10 @@ def pack_tensor_by_codec(
         return pack_4bit_2per_byte(
             weight, group_size=group_size, use_hadamard=use_hadamard, hadamard_seed=hadamard_seed, max_block=max_block
         )
+    if codec == "int8_1per_byte":
+        return pack_8bit_1per_byte(
+            weight, group_size=group_size, use_hadamard=use_hadamard, hadamard_seed=hadamard_seed, max_block=max_block
+        )
     raise ValueError(f"Unsupported bitpack codec: {codec!r}")
 
 
@@ -1759,6 +1927,8 @@ def unpack_tensor_by_codec(
         return unpack_2bit_4per_byte(packed, scales, meta)
     if codec == "int4_2per_byte":
         return unpack_4bit_2per_byte(packed, scales, meta)
+    if codec == "int8_1per_byte":
+        return unpack_8bit_1per_byte(packed, scales, meta)
     raise ValueError(f"Unsupported bitpack codec: {codec!r}")
 
 
@@ -1791,10 +1961,80 @@ class BitPackedLinear(nn.Module):
         w = unpack_tensor_by_codec(self.qweight_packed, self.weight_scales, self.meta)
         return w.to(device=self.qweight_packed.device, dtype=target_dtype)
 
+    @torch.no_grad()
+    def repack_from_float(self, new_weight: torch.Tensor) -> None:
+        """Repacks updated float weights in-place (used by FP64 ridge healing on INT8 shared_expert)."""
+        pk, sc, new_meta = pack_tensor_by_codec(
+            new_weight.to(device=self.qweight_packed.device, dtype=torch.float32),
+            str(self.meta["codec"]),
+            group_size=int(self.meta["group_size"]),
+            use_hadamard=bool(self.meta.get("use_hadamard", False)),
+            hadamard_seed=int(self.meta.get("hadamard_seed", 1969)),
+            max_block=int(self.meta.get("max_block", 64)),
+        )
+        self.qweight_packed = pk.to(device=self.qweight_packed.device, dtype=torch.uint8).contiguous()
+        self.weight_scales = sc.to(device=self.weight_scales.device, dtype=torch.float16).contiguous()
+        self.meta = dict(new_meta)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w = self.dequantize_weight(target_dtype=x.dtype)
         b = None if self.bias is None else self.bias.to(device=x.device, dtype=x.dtype)
         return F.linear(x, w, b)
+
+
+class BitPackedEmbedding(nn.Module):
+    """
+    Drop-in replacement for ``nn.Embedding`` holding ONLY physically packed ``uint8``
+    embeddings + ``FP16`` group scales. Uses O(|unique(input_ids)|) row-wise unpacking
+    whenever ``embedding_dim % group_size == 0`` (true for 2048 @ group-128).
+    """
+
+    def __init__(
+        self,
+        packed: torch.Tensor,
+        scales: torch.Tensor,
+        meta: Mapping[str, Any],
+        padding_idx: Optional[int] = None,
+        output_dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        self.meta: Dict[str, Any] = dict(meta)
+        orig_shape = tuple(int(x) for x in meta["orig_shape"])
+        self.num_embeddings = int(orig_shape[0])
+        self.embedding_dim = int(orig_shape[1])
+        self.padding_idx = padding_idx
+        self.output_dtype = output_dtype
+        self.register_buffer("qweight_packed", packed.to(torch.uint8).contiguous())
+        self.register_buffer("weight_scales", scales.to(torch.float16).contiguous())
+
+    def dequantize_weight(self, target_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+        dt = self.output_dtype if target_dtype is None else target_dtype
+        w = unpack_tensor_by_codec(self.qweight_packed, self.weight_scales, self.meta)
+        return w.to(device=self.qweight_packed.device, dtype=dt)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        g = int(self.meta["group_size"])
+        codec = str(self.meta["codec"])
+        if codec == "int4_2per_byte" and (self.embedding_dim % g == 0) and (self.embedding_dim % 2 == 0):
+            dev = self.qweight_packed.device
+            flat_ids = input_ids.to(device=dev, dtype=torch.long).reshape(-1)
+            uniq_ids, inv = torch.unique(flat_ids, return_inverse=True)
+            row_bytes = self.embedding_dim // 2
+            row_groups = self.embedding_dim // g
+            pk_rows = self.qweight_packed.view(self.num_embeddings, row_bytes).index_select(0, uniq_ids)
+            sc_rows = self.weight_scales.view(self.num_embeddings, row_groups).index_select(0, uniq_ids)
+            row_meta = {
+                **self.meta,
+                "orig_shape": [int(uniq_ids.numel()), self.embedding_dim],
+                "orig_numel": int(uniq_ids.numel()) * self.embedding_dim,
+                "padded_numel": int(uniq_ids.numel()) * self.embedding_dim,
+            }
+            w_uniq = unpack_4bit_2per_byte(pk_rows.reshape(-1), sc_rows.reshape(-1), row_meta)
+            out = w_uniq.index_select(0, inv).reshape(*input_ids.shape, self.embedding_dim)
+            return out.to(dtype=self.output_dtype)
+
+        w_full = self.dequantize_weight(target_dtype=self.output_dtype)
+        return F.embedding(input_ids.to(device=w_full.device), w_full, padding_idx=self.padding_idx)
 
 
 class BitPackedExperts3D(nn.Module):
@@ -1913,25 +2153,78 @@ class BitPackedExperts3D(nn.Module):
         return final_hidden
 
 
+def classify_option_a_tensor(key: str, tensor: torch.Tensor) -> str:
+    """
+    Classifies a checkpoint tensor key into its Option A physical compaction group:
+      - ``lm_routed_experts``: hub4 (<=720 / <=5%), hub2 locked, plastic ternary
+      - ``mtp_routed_experts``: 1.58-bit ternary (5 trits/byte + FP16 g128 scales)
+      - ``gdn_mixers`` / ``full_attn_mixers`` / ``visual_vit`` / ``embed_tokens`` / ``lm_head``: INT4
+      - ``shared_expert``: INT8 (preserves dynamic range for FP64 Cholesky ridge healing)
+      - ``keep_bf16``: router gates, shared_expert_gate, 1D RMSNorms, A_log, dt_bias, conv1d, mtp_other
+    """
+    low = key.lower()
+    if (
+        not tensor.is_floating_point()
+        or tensor.ndim < 2
+        or low.endswith((".qweight_packed", ".weight_scales", "_packed", "_scales", ".bias"))
+        or "a_log" in low
+        or "dt_bias" in low
+        or "conv1d" in low
+        or "norm" in low
+        or "shared_expert_gate" in low
+        or ".mlp.gate." in low
+        or low.endswith(".gate.weight")
+    ):
+        return "keep_bf16"
+
+    is_mtp = low.startswith("mtp.") or ".mtp." in low or "nextn" in low
+    if is_mtp:
+        if (".mlp.experts." in low) and (tensor.ndim == 3 or (tensor.ndim == 2 and any(p in low for p in (".gate_proj.weight", ".up_proj.weight", ".down_proj.weight")))):
+            return "mtp_routed_experts"
+        return "keep_bf16"
+
+    if ".mlp.experts." in low and (tensor.ndim == 3 or tensor.ndim == 2):
+        return "lm_routed_experts"
+    if ".shared_expert." in low and tensor.ndim == 2:
+        return "shared_expert"
+    if (low == "embed_tokens.weight" or low.endswith(".embed_tokens.weight")) and tensor.ndim == 2:
+        return "embed_tokens"
+    if (low == "lm_head.weight" or low.endswith(".lm_head.weight")) and tensor.ndim == 2:
+        return "lm_head"
+    if ".linear_attn." in low and tensor.ndim == 2:
+        return "gdn_mixers"
+    if ".self_attn." in low and tensor.ndim == 2:
+        return "full_attn_mixers"
+    if (
+        low.startswith(("visual.", "model.visual.", "vision_tower.", "model.vision_tower.", "vision_model.", "multi_modal_projector."))
+        and tensor.ndim == 2
+        and "embed" not in low
+        and "patch_embed" not in low
+        and "pos_embed" not in low
+    ):
+        return "visual_vit"
+    return "keep_bf16"
+
+
 class BitPackedSafetensorsCodec:
     """
-    Physical disk-compacting codec writing real ``uint8`` bit-packed MoE expert tensors
-    + ``FP16`` per-group scales + FWHT metadata into ``.safetensors`` checkpoints:
-      - ``ternary_uint8``: 5 trits/byte (1.60 bpw raw + 0.125 bpw FP16/g128 = 1.725 bpw;
-        ~4.86 GB projected at 40L 22.89B Gen-3 58% retention).
-      - ``mixed2p5_uint8`` / ``hybrid_hub4_uint8``: sub-5.15 GB hub-protected mixed pack
-        reserving 4-bit (4.125 bpw) strictly for capped top-5% CHAP locked ``super_experts`` /
-        ``outlier_experts`` (<= 720 slots across 40L), remaining locked hubs at 2-bit
-        (2.125 bpw), and unlocked plastic lobe experts at 1.58-bit ternary (5 trits/byte,
-        1.725 bpw) -> ~5.11 GB projected at 40L 22.89B Gen-3 58% retention.
-    Strictly preserves routers, ``ghost_receptors.safetensors``, 1D RMSNorms, Gated
-    DeltaNet ``A_log``/``dt_bias``, ``shared_expert``, embeddings, ViT, and ``NEXTN`` ``mtp.*``.
+    Physical disk-compacting codec writing real ``uint8`` bit-packed tensors + ``FP16``
+    per-group scales + FWHT metadata into ``.safetensors`` checkpoints:
+      - ``routed_only_bf16`` (legacy default): packs only ``lm_routed_experts`` while keeping
+        all non-routed components bitwise untouched in BF16 (``6.9887 GiB`` non-routed floor on v070-rsi).
+      - ``option_a`` (Carbon-signed-off ~4.19 GiB / ~4.50 GB decimal full-model edge pack):
+        * ``lm_routed_experts``: hub4 (<=720 / <=5%) + hub2 locked + plastic ternary
+        * ``mtp_routed_experts``: 1.58-bit ternary (5 trits/uint8 byte + FP16 g128 scales)
+        * ``gdn_mixers``, ``full_attn_mixers``, ``visual_vit``, ``embed_tokens``, ``lm_head``: INT4
+        * ``shared_expert``: INT8 (high dynamic range for FP64 Cholesky ridge healing)
+        * ``router_gates``, 1D RMSNorms, ``A_log``/``dt_bias``/``conv1d``, ``mtp_other``, ``ghost_receptors``: BF16
     """
 
     def __init__(
         self,
         *,
         pack_format: str = "hybrid_hub4_uint8",
+        pack_profile: str = "routed_only_bf16",
         group_size: int = DEFAULT_PACK_GROUP_SIZE,
         use_hadamard: bool = True,
         hadamard_seed: int = 1969,
@@ -1941,8 +2234,11 @@ class BitPackedSafetensorsCodec:
     ) -> None:
         if pack_format not in VALID_PACK_FORMATS:
             raise ValueError(f"Unsupported pack_format {pack_format!r}; expected one of {VALID_PACK_FORMATS}.")
+        if pack_profile not in VALID_PACK_PROFILES:
+            raise ValueError(f"Unsupported pack_profile {pack_profile!r}; expected one of {VALID_PACK_PROFILES}.")
         validate_calibration_seed(hadamard_seed)
         self.pack_format = str(pack_format)
+        self.pack_profile = str(pack_profile)
         self.group_size = int(group_size)
         self.use_hadamard = bool(use_hadamard)
         self.hadamard_seed = int(hadamard_seed)
@@ -1956,45 +2252,85 @@ class BitPackedSafetensorsCodec:
         laminar_mask: BrodmannLaminarMask,
     ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any], Dict[str, Any]]:
         """
-        Compresses an already-sliced/packed state_dict's routed MoE expert weights into
-        physical ``uint8`` tensors + ``FP16`` group scales while leaving every non-expert
-        tensor (routers, norms, ``A_log``/``dt_bias``, shared_expert, embeddings, ViT,
-        ``mtp.*``) bitwise untouched in FP16/BF16.
+        Compresses an already-sliced/packed state_dict into physical ``uint8`` tensors +
+        ``FP16`` group scales according to ``pack_format`` and ``pack_profile``.
         """
         import re as _re
 
         fused_re = _re.compile(r"^(.*\.layers\.(\d+)\.mlp\.experts)\.(gate_up_proj|down_proj)$")
         per_exp_re = _re.compile(r"^(.*\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj))\.weight$")
+        mtp_fused_re = _re.compile(r"^(.*(?:mtp|nextn).*\.mlp\.experts)\.(gate_up_proj|down_proj)$")
+        mtp_per_exp_re = _re.compile(r"^(.*(?:mtp|nextn).*\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj))\.weight$")
 
         out_sd: Dict[str, torch.Tensor] = {}
         meta_entries: Dict[str, Any] = {}
         fused_pairs: Dict[Tuple[str, int], Dict[str, torch.Tensor]] = {}
         per_exp_items: List[Tuple[str, int, int, str, torch.Tensor]] = []
+        mtp_fused_pairs: Dict[str, Dict[str, torch.Tensor]] = {}
+        mtp_per_exp_items: List[Tuple[str, int, str, torch.Tensor]] = []
+        non_routed_linear_items: List[Tuple[str, str, torch.Tensor]] = []
+        component_bytes_before: Dict[str, int] = {}
+        component_bytes_after: Dict[str, int] = {}
+
+        def _add_comp(map_d: Dict[str, int], comp: str, nbytes: int) -> None:
+            map_d[comp] = map_d.get(comp, 0) + int(nbytes)
+
         routed_bytes_before = 0
         routed_bytes_after = 0
         total_bytes_before = sum(int(t.numel()) * int(t.element_size()) for t in state_dict.values())
 
         for key, tensor in state_dict.items():
-            # Strictly preserve MTP, vision, shared_expert, routers, norms, A_log, dt_bias
-            if _is_protected_param_name(key) or ".shared_expert" in key or "a_log" in key.lower() or "dt_bias" in key.lower():
-                out_sd[key] = tensor.contiguous()
-                continue
+            t_bytes = int(tensor.numel()) * int(tensor.element_size())
+            if self.pack_profile == "option_a":
+                comp = classify_option_a_tensor(key, tensor)
+                if comp == "mtp_routed_experts":
+                    mf_m = mtp_fused_re.match(key)
+                    if mf_m and tensor.ndim == 3:
+                        mtp_fused_pairs.setdefault(mf_m.group(1), {})[mf_m.group(2)] = tensor
+                        _add_comp(component_bytes_before, comp, t_bytes)
+                        continue
+                    me_m = mtp_per_exp_re.match(key)
+                    if me_m and tensor.ndim == 2:
+                        mtp_per_exp_items.append((me_m.group(1), int(me_m.group(2)), me_m.group(3), tensor))
+                        _add_comp(component_bytes_before, comp, t_bytes)
+                        continue
+                elif comp in ("gdn_mixers", "full_attn_mixers", "visual_vit", "embed_tokens", "lm_head", "shared_expert"):
+                    if key.endswith(".weight") and tensor.ndim == 2:
+                        non_routed_linear_items.append((key[: -len(".weight")], comp, tensor))
+                        _add_comp(component_bytes_before, comp, t_bytes)
+                        continue
+                elif comp == "keep_bf16":
+                    out_sd[key] = tensor.contiguous()
+                    _add_comp(component_bytes_before, "keep_bf16", t_bytes)
+                    _add_comp(component_bytes_after, "keep_bf16", t_bytes)
+                    continue
+            else:
+                # Legacy routed_only_bf16: preserve MTP, vision, shared_expert, routers, norms, A_log, dt_bias
+                if _is_protected_param_name(key) or ".shared_expert" in key or "a_log" in key.lower() or "dt_bias" in key.lower():
+                    out_sd[key] = tensor.contiguous()
+                    _add_comp(component_bytes_before, "keep_bf16", t_bytes)
+                    _add_comp(component_bytes_after, "keep_bf16", t_bytes)
+                    continue
 
             m_f = fused_re.match(key)
             if m_f and tensor.ndim == 3:
                 prefix, l_str, proj_name = m_f.group(1), m_f.group(2), m_f.group(3)
                 fused_pairs.setdefault((prefix, int(l_str)), {})[proj_name] = tensor
-                routed_bytes_before += int(tensor.numel()) * int(tensor.element_size())
+                routed_bytes_before += t_bytes
+                _add_comp(component_bytes_before, "lm_routed_experts", t_bytes)
                 continue
 
             m_e = per_exp_re.match(key)
             if m_e and tensor.ndim == 2:
                 base_prefix, l_str, e_str, proj_name = m_e.group(1), m_e.group(2), m_e.group(3), m_e.group(4)
                 per_exp_items.append((base_prefix, int(l_str), int(e_str), proj_name, tensor))
-                routed_bytes_before += int(tensor.numel()) * int(tensor.element_size())
+                routed_bytes_before += t_bytes
+                _add_comp(component_bytes_before, "lm_routed_experts", t_bytes)
                 continue
 
             out_sd[key] = tensor.contiguous()
+            _add_comp(component_bytes_before, "keep_bf16", t_bytes)
+            _add_comp(component_bytes_after, "keep_bf16", t_bytes)
 
         # Precompute global hub4 / hub2_locked / plastic_ternary allocation across ALL layers
         layer_orig_ids: Dict[int, List[int]] = {}
@@ -2058,9 +2394,12 @@ class BitPackedSafetensorsCodec:
             )
             out_sd[f"{base_prefix}.qweight_packed"] = pk
             out_sd[f"{base_prefix}.weight_scales"] = sc
-            routed_bytes_after += int(pk.numel()) * int(pk.element_size()) + int(sc.numel()) * int(sc.element_size())
+            nb = int(pk.numel()) * int(pk.element_size()) + int(sc.numel()) * int(sc.element_size())
+            routed_bytes_after += nb
+            _add_comp(component_bytes_after, "lm_routed_experts", nb)
             meta_entries[base_prefix] = {
                 "kind": "linear",
+                "component": "lm_routed_experts",
                 "layer_idx": l_idx,
                 "meta": meta,
             }
@@ -2070,7 +2409,11 @@ class BitPackedSafetensorsCodec:
             if "gate_up_proj" not in projs or "down_proj" not in projs:
                 for p_name, t_raw in projs.items():
                     out_sd[f"{prefix}.{p_name}"] = t_raw.contiguous()
-                    routed_bytes_before -= int(t_raw.numel()) * int(t_raw.element_size())
+                    tb = int(t_raw.numel()) * int(t_raw.element_size())
+                    routed_bytes_before -= tb
+                    _add_comp(component_bytes_before, "lm_routed_experts", -tb)
+                    _add_comp(component_bytes_before, "keep_bf16", tb)
+                    _add_comp(component_bytes_after, "keep_bf16", tb)
                 continue
 
             gu_t = projs["gate_up_proj"]
@@ -2083,7 +2426,6 @@ class BitPackedSafetensorsCodec:
                 if l_buckets.get(b_name)
             ]
 
-            # Infer orientation cleanly from shapes
             gu_d1, gu_d2 = int(gu_t.shape[1]), int(gu_t.shape[2])
             dn_d1, dn_d2 = int(dn_t.shape[1]), int(dn_t.shape[2])
             if gu_d1 == 2 * dn_d2 and gu_d2 == dn_d1:
@@ -2113,10 +2455,12 @@ class BitPackedSafetensorsCodec:
                 out_sd[f"{prefix}.{b_name}_gu_scales"] = gu_sc
                 out_sd[f"{prefix}.{b_name}_dn_packed"] = dn_pk
                 out_sd[f"{prefix}.{b_name}_dn_scales"] = dn_sc
-                routed_bytes_after += (
+                nb = (
                     int(gu_pk.numel()) + int(gu_sc.numel()) * 2
                     + int(dn_pk.numel()) + int(dn_sc.numel()) * 2
                 )
+                routed_bytes_after += nb
+                _add_comp(component_bytes_after, "lm_routed_experts", nb)
                 layer_buckets_meta[b_name] = {
                     "expert_ids": pos_ids,
                     "gu_meta": gu_meta,
@@ -2125,6 +2469,7 @@ class BitPackedSafetensorsCodec:
 
             meta_entries[prefix] = {
                 "kind": "experts_3d",
+                "component": "lm_routed_experts",
                 "layer_idx": l_idx,
                 "num_experts": n_exp,
                 "hidden_dim": hidden_dim,
@@ -2134,12 +2479,96 @@ class BitPackedSafetensorsCodec:
                 "buckets": layer_buckets_meta,
             }
 
+        # Option A: pack mtp_routed_experts as 1.58-bit ternary (5 trits/byte + FP16 g128 scales)
+        for prefix, projs in sorted(mtp_fused_pairs.items()):
+            if "gate_up_proj" not in projs or "down_proj" not in projs:
+                for p_name, t_raw in projs.items():
+                    out_sd[f"{prefix}.{p_name}"] = t_raw.contiguous()
+                    _add_comp(component_bytes_after, "mtp_routed_experts", int(t_raw.numel()) * int(t_raw.element_size()))
+                continue
+            gu_t = projs["gate_up_proj"]
+            dn_t = projs["down_proj"]
+            n_exp = int(gu_t.shape[0])
+            pos_ids = list(range(n_exp))
+            gu_d1, gu_d2 = int(gu_t.shape[1]), int(gu_t.shape[2])
+            dn_d1, dn_d2 = int(dn_t.shape[1]), int(dn_t.shape[2])
+            if gu_d1 == 2 * dn_d2 and gu_d2 == dn_d1:
+                hidden_dim, inter_dim, gu_trans, dn_trans = gu_d2, dn_d2, False, False
+            elif gu_d2 == 2 * dn_d1 and gu_d1 == dn_d2:
+                hidden_dim, inter_dim, gu_trans, dn_trans = gu_d1, dn_d1, True, True
+            else:
+                hidden_dim, inter_dim, gu_trans, dn_trans = gu_d2, gu_d1 // 2, False, False
+            seed_m = self.hadamard_seed + 99991 + (sum(ord(c) for c in prefix) % 997)
+            gu_pk, gu_sc, gu_meta = pack_tensor_by_codec(
+                gu_t.contiguous(), "ternary_5per_byte", group_size=self.group_size,
+                use_hadamard=self.use_hadamard, hadamard_seed=seed_m + 3, max_block=self.max_block,
+            )
+            dn_pk, dn_sc, dn_meta = pack_tensor_by_codec(
+                dn_t.contiguous(), "ternary_5per_byte", group_size=self.group_size,
+                use_hadamard=self.use_hadamard, hadamard_seed=seed_m + 7, max_block=self.max_block,
+            )
+            out_sd[f"{prefix}.b_tern_gu_packed"] = gu_pk
+            out_sd[f"{prefix}.b_tern_gu_scales"] = gu_sc
+            out_sd[f"{prefix}.b_tern_dn_packed"] = dn_pk
+            out_sd[f"{prefix}.b_tern_dn_scales"] = dn_sc
+            nb = int(gu_pk.numel()) + int(gu_sc.numel()) * 2 + int(dn_pk.numel()) + int(dn_sc.numel()) * 2
+            _add_comp(component_bytes_after, "mtp_routed_experts", nb)
+            meta_entries[prefix] = {
+                "kind": "experts_3d",
+                "component": "mtp_routed_experts",
+                "layer_idx": -1,
+                "num_experts": n_exp,
+                "hidden_dim": hidden_dim,
+                "intermediate_dim": inter_dim,
+                "gate_up_transposed": gu_trans,
+                "down_transposed": dn_trans,
+                "buckets": {
+                    "b_tern": {"expert_ids": pos_ids, "gu_meta": gu_meta, "dn_meta": dn_meta}
+                },
+            }
+
+        for base_prefix, eid, _proj, tensor in mtp_per_exp_items:
+            seed_m = self.hadamard_seed + 99991 + eid * 17 + (sum(ord(c) for c in base_prefix) % 997)
+            pk, sc, meta = pack_tensor_by_codec(
+                tensor, "ternary_5per_byte", group_size=self.group_size,
+                use_hadamard=self.use_hadamard, hadamard_seed=seed_m, max_block=self.max_block,
+            )
+            out_sd[f"{base_prefix}.qweight_packed"] = pk
+            out_sd[f"{base_prefix}.weight_scales"] = sc
+            _add_comp(component_bytes_after, "mtp_routed_experts", int(pk.numel()) + int(sc.numel()) * 2)
+            meta_entries[base_prefix] = {
+                "kind": "linear",
+                "component": "mtp_routed_experts",
+                "layer_idx": -1,
+                "meta": meta,
+            }
+
+        # Option A: pack bulk non-routed linear/embedding tensors
+        for base_prefix, comp, tensor in sorted(non_routed_linear_items, key=lambda x: x[0]):
+            codec = "int8_1per_byte" if comp == "shared_expert" else "int4_2per_byte"
+            use_h = False if comp == "shared_expert" else self.use_hadamard
+            seed_nr = self.hadamard_seed + 55001 + (sum(ord(c) for c in base_prefix) % 4093)
+            pk, sc, meta = pack_tensor_by_codec(
+                tensor, codec, group_size=self.group_size,
+                use_hadamard=use_h, hadamard_seed=seed_nr, max_block=self.max_block,
+            )
+            out_sd[f"{base_prefix}.qweight_packed"] = pk
+            out_sd[f"{base_prefix}.weight_scales"] = sc
+            _add_comp(component_bytes_after, comp, int(pk.numel()) + int(sc.numel()) * 2)
+            meta_entries[base_prefix] = {
+                "kind": "embedding" if comp == "embed_tokens" else "linear",
+                "component": comp,
+                "layer_idx": -1,
+                "meta": meta,
+            }
+
         total_bytes_after = sum(int(t.numel()) * int(t.element_size()) for t in out_sd.values())
         routed_ratio = routed_bytes_before / float(max(1, routed_bytes_after))
         total_ratio = total_bytes_before / float(max(1, total_bytes_after))
         bitpack_meta: Dict[str, Any] = {
             "enabled": True,
             "pack_format": self.pack_format,
+            "pack_profile": self.pack_profile,
             "group_size": self.group_size,
             "use_hadamard": self.use_hadamard,
             "hadamard_seed": self.hadamard_seed,
@@ -2148,12 +2577,15 @@ class BitPackedSafetensorsCodec:
         }
         stats: Dict[str, Any] = {
             "pack_format": self.pack_format,
+            "pack_profile": self.pack_profile,
             "routed_bytes_before": int(routed_bytes_before),
             "routed_bytes_after": int(routed_bytes_after),
             "routed_compression_ratio": round(routed_ratio, 4),
             "total_bytes_before": int(total_bytes_before),
             "total_bytes_after": int(total_bytes_after),
             "total_compression_ratio": round(total_ratio, 4),
+            "component_bytes_before": component_bytes_before,
+            "component_bytes_after": component_bytes_after,
             "hub_allocation": hub_alloc_stats,
         }
         return out_sd, bitpack_meta, stats
@@ -2165,9 +2597,10 @@ class BitPackedSafetensorsCodec:
         state_dict: Dict[str, torch.Tensor],
     ) -> Tuple[int, Dict[str, torch.Tensor]]:
         """
-        Replaces target `nn.Linear` / `Qwen3_5MoeExperts` submodules inside `model` with
-        `BitPackedLinear` / `BitPackedExperts3D` backed by the `uint8` + `FP16` entries in
-        `state_dict`. Returns `(num_installed, remaining_state_dict)`.
+        Replaces target `nn.Linear` / `nn.Embedding` / `Qwen3_5MoeExperts` submodules inside
+        `model` with `BitPackedLinear` / `BitPackedEmbedding` / `BitPackedExperts3D` backed
+        by the `uint8` + `FP16` entries in `state_dict`.
+        Returns `(num_installed, remaining_state_dict)`.
         """
         entries = bitpack_meta.get("entries", {}) or {}
         if not entries:
@@ -2175,6 +2608,14 @@ class BitPackedSafetensorsCodec:
 
         consumed_keys: set[str] = set()
         installed = 0
+
+        def _get_child(root: nn.Module, dotted: str) -> Optional[nn.Module]:
+            cur: Any = root
+            for seg in dotted.split("."):
+                if not hasattr(cur, seg):
+                    return None
+                cur = getattr(cur, seg)
+            return cur if isinstance(cur, nn.Module) else None
 
         def _set_child(root: nn.Module, dotted: str, new_mod: nn.Module) -> bool:
             parts = dotted.split(".")
@@ -2195,12 +2636,37 @@ class BitPackedSafetensorsCodec:
                 sc_k = f"{target_path}.weight_scales"
                 if pk_k not in state_dict or sc_k not in state_dict:
                     continue
+                bias_k = f"{target_path}.bias"
+                bias_t = state_dict.get(bias_k)
                 mod = BitPackedLinear(
                     packed=state_dict[pk_k],
                     scales=state_dict[sc_k],
                     meta=info["meta"],
+                    bias=bias_t,
                 )
                 if _set_child(model, target_path, mod):
+                    consumed_keys.add(pk_k)
+                    consumed_keys.add(sc_k)
+                    if bias_t is not None:
+                        consumed_keys.add(bias_k)
+                    installed += 1
+            elif kind == "embedding":
+                pk_k = f"{target_path}.qweight_packed"
+                sc_k = f"{target_path}.weight_scales"
+                if pk_k not in state_dict or sc_k not in state_dict:
+                    continue
+                existing = _get_child(model, target_path)
+                pad_idx = getattr(existing, "padding_idx", None) if existing is not None else None
+                orig_dt_str = str(info["meta"].get("orig_dtype", "bfloat16"))
+                out_dt = getattr(torch, orig_dt_str, torch.bfloat16) if hasattr(torch, orig_dt_str) else torch.bfloat16
+                emb_mod = BitPackedEmbedding(
+                    packed=state_dict[pk_k],
+                    scales=state_dict[sc_k],
+                    meta=info["meta"],
+                    padding_idx=pad_idx,
+                    output_dtype=out_dt,
+                )
+                if _set_child(model, target_path, emb_mod):
                     consumed_keys.add(pk_k)
                     consumed_keys.add(sc_k)
                     installed += 1
@@ -2226,7 +2692,6 @@ class BitPackedSafetensorsCodec:
                         "dn_packed": state_dict[keys["dn_packed"]],
                         "dn_scales": state_dict[keys["dn_scales"]],
                     }
-                    consumed_keys.update(keys.values())
                 if not ok:
                     continue
                 mod3d = BitPackedExperts3D(
@@ -2238,6 +2703,13 @@ class BitPackedSafetensorsCodec:
                     down_transposed=bool(info.get("down_transposed", False)),
                 )
                 if _set_child(model, target_path, mod3d):
+                    for b_name in info["buckets"].keys():
+                        consumed_keys.update((
+                            f"{target_path}.{b_name}_gu_packed",
+                            f"{target_path}.{b_name}_gu_scales",
+                            f"{target_path}.{b_name}_dn_packed",
+                            f"{target_path}.{b_name}_dn_scales",
+                        ))
                     installed += 1
 
         remaining = {k: v for k, v in state_dict.items() if k not in consumed_keys}

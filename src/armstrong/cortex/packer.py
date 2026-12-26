@@ -58,6 +58,7 @@ class CheckpointSurgicalPacker:
         connectome_3d: Optional[Any] = None,
         matryoshka_runtime: Optional[Any] = None,
         pack_format: Optional[str] = None,
+        pack_profile: str = "routed_only_bf16",
         pack_group_size: int = 128,
         pack_use_hadamard: bool = True,
         pack_hadamard_seed: int = 1969,
@@ -72,6 +73,7 @@ class CheckpointSurgicalPacker:
         self.connectome_3d = connectome_3d
         self.matryoshka_runtime = matryoshka_runtime
         self.pack_format: Optional[str] = pack_format
+        self.pack_profile: str = str(pack_profile)
         self.pack_group_size: int = int(pack_group_size)
         self.pack_use_hadamard: bool = bool(pack_use_hadamard)
         self.pack_hadamard_seed: int = int(pack_hadamard_seed)
@@ -295,6 +297,7 @@ class CheckpointSurgicalPacker:
 
             codec = BitPackedSafetensorsCodec(
                 pack_format=self.pack_format,
+                pack_profile=self.pack_profile,
                 group_size=self.pack_group_size,
                 use_hadamard=self.pack_use_hadamard,
                 hadamard_seed=self.pack_hadamard_seed,
@@ -358,8 +361,9 @@ class CheckpointSurgicalPacker:
 
         if self._last_bitpack_meta is not None:
             manifest_payload = {
-                "schema": "armstrong_bitpack_manifest_v1",
+                "schema": "armstrong_bitpack_manifest_v2" if self.pack_profile == "option_a" else "armstrong_bitpack_manifest_v1",
                 "pack_format": self.pack_format,
+                "pack_profile": self.pack_profile,
                 "group_size": self.pack_group_size,
                 "use_hadamard": self.pack_use_hadamard,
                 "hadamard_seed": self.pack_hadamard_seed,
@@ -395,6 +399,7 @@ class CheckpointSurgicalPacker:
                 connectome_3d=self.connectome_3d,
                 matryoshka_runtime=self.matryoshka_runtime,
                 pack_format=self.pack_format,
+                pack_profile=self.pack_profile,
                 pack_group_size=self.pack_group_size,
                 pack_use_hadamard=self.pack_use_hadamard,
                 pack_hadamard_seed=self.pack_hadamard_seed,
@@ -418,6 +423,7 @@ class CheckpointSurgicalPacker:
         report = {
             **stats,
             "pack_format": self.pack_format or "unpacked_dense",
+            "pack_profile": self.pack_profile,
             "bytes_before_bitpack": int(bytes_unquant_total),
             "routed_bytes_before_bitpack": int(bytes_unquant_routed),
             "total_bytes_after": int(total_bytes_after),

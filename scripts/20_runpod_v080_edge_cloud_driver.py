@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
 """
-Project Armstrong — Unattended RunPod v0.8.0/v0.8.1 Edge Cloud Lifecycle Driver.
+Project Armstrong — Unattended RunPod v3.2 Edge Cloud Lifecycle Driver (v0.8.3).
 
 Provides:
   1. Unified non-leaking credential resolution checking env vars,
      `~/.config/armstrong/cloud_secrets.env` (chmod 0600, strictly outside git),
      `~/.runpod/config.toml`, and `~/.cache/huggingface/token` (never logging secrets).
-  2. Hard `<= 1` GPU pod guard (`runpodctl pod list --all -o json == []` required before
-     provisioning) and unconditional `try/finally` + `SIGTERM`/`SIGINT` pod deletion teardown.
-  3. 150 GB `/tmp/hf_nvme` Xet cache, 60s `>= 45 MB/s` throughput gate, pull of
-     `beyblado5/armstrong-18b-a3b-brodmann-v070-rsi`, execution of
-     `scripts/18_run_v080_neuromorphic_hyper_rsi.py --checkpoint-dir ...`, physical
-     `<= 5.30 GB` checkpoint byte guard + live HF private quota check, private push via
-     `scripts/07_push_hf_checkpoint.py` to `beyblado5/armstrong-18b-a3b-brodmann-v080-edge-2p5b`,
-     `list_repo_tree` physical byte verification, and `< 5 MB` report-only pull.
-  4. Secret-leak scanner guaranteeing `SECRET_SCAN_CLEAN` on emitted logs and JSON reports.
+  2. Live 80 GB Secure Cloud GPU fallback cascade (querying `runpodctl gpu list -o json`):
+       1st: "NVIDIA H100 PCIe" ($2.89/hr)
+       2nd: "NVIDIA H100 80GB HBM3" ($4.39/hr)
+       3rd: "NVIDIA A100-SXM4-80GB" ($2.19/hr; prefers US-MD-1 / US DCs)
+     enforcing a hard `< $6.00` runtime cost watchdog (`max_runtime_sec`).
+  3. Hard `<= 1` GPU pod guard (`runpodctl pod list --all -o json == []` before create),
+     explicit `--image runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404` + `--wait --wait-timeout 10m`,
+     `wait_timeout`/`wait_interrupted` pod ID extraction from JSON error payloads, and
+     unconditional `try/finally` + `SIGTERM`/`SIGINT` `runpodctl pod delete` teardown.
+  4. Live OpenSSH/SCP `remote_runner` (`StrictHostKeyChecking=accept-new`, `BatchMode=yes`,
+     `ServerAliveInterval=30`): uploads `git bundle`, pipes `HF_TOKEN` strictly via SSH stdin
+     into a remote `chmod 0600` file outside logs/argv, executes Option A `scripts/18`,
+     verifies `final_checkpoint <= 5.0 GB` decimal + HF private quota + `07_push_hf_checkpoint.py`
+     + `list_repo_tree` physical byte verification, pulls `< 5 MB` reports, and deletes the pod.
+  5. Secret-leak scanner guaranteeing `SECRET_SCAN_CLEAN` on emitted logs and JSON reports.
 """
 
 from __future__ import annotations
@@ -22,9 +28,11 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -37,7 +45,17 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SOURCE_REPO = "beyblado5/armstrong-18b-a3b-brodmann-v070-rsi"
 DEFAULT_TARGET_REPO = "beyblado5/armstrong-18b-a3b-brodmann-v080-edge-2p5b"
 DEFAULT_GPU_TYPE = "NVIDIA H100 PCIe"
+DEFAULT_GPU_CASCADE: Tuple[Tuple[str, float], ...] = (
+    ("NVIDIA H100 PCIe", 2.89),
+    ("NVIDIA H100 80GB HBM3", 4.39),
+    ("NVIDIA A100-SXM4-80GB", 2.19),
+)
+DEFAULT_PREFERRED_DCS: Tuple[str, ...] = ("US-MD-1", "US-NE-1", "US-EAST-1", "US-KS-2", "US-MO-1", "US-WA-1", "US-GA-2")
+DEFAULT_RUNPOD_IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
+DEFAULT_WAIT_TIMEOUT = "10m"
+DEFAULT_RUNTIME_COST_CAP_USD = 6.00
 DEFAULT_MAX_CHECKPOINT_GB = 5.30
+DEFAULT_MAX_CHECKPOINT_GB_DECIMAL = 5.00
 DEFAULT_HF_PRIVATE_QUOTA_GB = 100.0
 DEFAULT_NVME_CACHE_DIR = "/tmp/hf_nvme"
 DEFAULT_NVME_GB = 150
@@ -45,6 +63,8 @@ DEFAULT_MIN_THROUGHPUT_MB_S = 45.0
 DEFAULT_MAX_REPORT_BYTES = 5 * 1024 * 1024  # 5 MB strict bus hygiene
 
 _GIB = float(1024 ** 3)
+_GB_DEC = 1_000_000_000.0
+_STOCK_RANK = {"High": 3, "Medium": 2, "Low": 1}
 _SECRET_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\brpa_[A-Za-z0-9]{20,}\b"),
@@ -52,7 +72,15 @@ _SECRET_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
     re.compile(r"(?i)(?:RUNPOD_API_KEY|HF_TOKEN|HUGGING_FACE_HUB_TOKEN)\s*=\s*['\"]?[^\s'\"]{8,}"),
 )
+_POD_ID_REGEX = re.compile(r'"(?:pod_?[iI]d|id)"\s*:\s*"([A-Za-z0-9_-]{8,})"')
 _BLOCKED_REPORT_EXTS = {".safetensors", ".pt", ".pth", ".bin", ".ckpt", ".gguf", ".onnx", ".tar", ".zip"}
+_SSH_BASE_OPTS: Tuple[str, ...] = (
+    "-o", "StrictHostKeyChecking=accept-new",
+    "-o", "BatchMode=yes",
+    "-o", "ServerAliveInterval=30",
+    "-o", "ServerAliveCountMax=4",
+    "-o", "ConnectTimeout=30",
+)
 
 
 def utc_now_iso() -> str:
@@ -211,15 +239,24 @@ def resolve_cloud_credentials(
     return status
 
 
-def check_directory_size_guard(checkpoint_dir: Path, *, max_gb: float = DEFAULT_MAX_CHECKPOINT_GB) -> Dict[str, Any]:
+def check_directory_size_guard(
+    checkpoint_dir: Path,
+    *,
+    max_gb: float = DEFAULT_MAX_CHECKPOINT_GB,
+    use_decimal_gb: bool = False,
+) -> Dict[str, Any]:
     """Computes real physical byte size of a checkpoint directory and enforces `<= max_gb`."""
+    unit = _GB_DEC if use_decimal_gb else _GIB
     total_bytes = sum(int(p.stat().st_size) for p in checkpoint_dir.rglob("*") if p.is_file())
-    total_gb = total_bytes / _GIB
+    total_gb = total_bytes / unit
     passed = total_gb <= float(max_gb)
     return {
         "checkpoint_dir": str(checkpoint_dir),
         "total_bytes": int(total_bytes),
         "total_gb": round(total_gb, 6),
+        "total_gib": round(total_bytes / _GIB, 6),
+        "total_gb_decimal": round(total_bytes / _GB_DEC, 6),
+        "unit": "decimal_gb" if use_decimal_gb else "binary_gib",
         "max_gb": float(max_gb),
         "passed": bool(passed),
     }
@@ -231,11 +268,13 @@ def check_hf_private_quota(
     owner: str,
     planned_upload_bytes: int,
     quota_gb: float = DEFAULT_HF_PRIVATE_QUOTA_GB,
+    use_decimal_gb: bool = False,
 ) -> Dict[str, Any]:
     """
-    Checks live Hugging Face private storage usage via `hf_api` (best-effort tree sum
-    over private model repos owned by `owner`) and enforces `used + planned <= quota_gb`.
+    Checks live Hugging Face private storage usage via `hf_api` (tree sum over private
+    model repos owned by `owner`) and enforces `used + planned <= quota_gb`.
     """
+    unit = _GB_DEC if use_decimal_gb else _GIB
     used_bytes = 0
     repos_counted: List[str] = []
     if hasattr(hf_api, "list_models"):
@@ -251,20 +290,23 @@ def check_hf_private_quota(
                     size = getattr(item, "size", None)
                     if size is not None:
                         used_bytes += int(size)
-    quota_bytes = int(float(quota_gb) * _GIB)
+    quota_bytes = int(float(quota_gb) * unit)
     projected_bytes = used_bytes + int(planned_upload_bytes)
     headroom_bytes = quota_bytes - projected_bytes
     return {
         "owner": owner,
         "repos_counted": repos_counted,
         "used_bytes": int(used_bytes),
-        "used_gb": round(used_bytes / _GIB, 4),
+        "used_gb": round(used_bytes / unit, 4),
+        "used_gib": round(used_bytes / _GIB, 4),
+        "used_gb_decimal": round(used_bytes / _GB_DEC, 4),
         "planned_upload_bytes": int(planned_upload_bytes),
-        "planned_upload_gb": round(int(planned_upload_bytes) / _GIB, 4),
+        "planned_upload_gb": round(int(planned_upload_bytes) / unit, 4),
         "projected_bytes": int(projected_bytes),
-        "projected_gb": round(projected_bytes / _GIB, 4),
+        "projected_gb": round(projected_bytes / unit, 4),
         "quota_gb": float(quota_gb),
-        "headroom_after_gb": round(headroom_bytes / _GIB, 4),
+        "unit": "decimal_gb" if use_decimal_gb else "binary_gib",
+        "headroom_after_gb": round(headroom_bytes / unit, 4),
         "passed": projected_bytes <= quota_bytes,
     }
 
@@ -274,8 +316,10 @@ def verify_remote_hf_repo_bytes(
     *,
     repo_id: str,
     max_gb: float = DEFAULT_MAX_CHECKPOINT_GB,
+    use_decimal_gb: bool = False,
 ) -> Dict[str, Any]:
     """Verifies physical remote file bytes on Hugging Face Hub via `list_repo_tree`."""
+    unit = _GB_DEC if use_decimal_gb else _GIB
     total_bytes = 0
     safetensors_bytes = 0
     files: List[Dict[str, Any]] = []
@@ -289,8 +333,8 @@ def verify_remote_hf_repo_bytes(
         if path_str.endswith(".safetensors"):
             safetensors_bytes += sz
         files.append({"path": path_str, "size_bytes": sz})
-    total_gb = total_bytes / _GIB
-    st_gb = safetensors_bytes / _GIB
+    total_gb = total_bytes / unit
+    st_gb = safetensors_bytes / unit
     passed = bool(safetensors_bytes > 0 and total_gb <= float(max_gb))
     return {
         "repo_id": repo_id,
@@ -299,6 +343,9 @@ def verify_remote_hf_repo_bytes(
         "safetensors_gb": round(st_gb, 6),
         "total_bytes": int(total_bytes),
         "total_gb": round(total_gb, 6),
+        "total_gib": round(total_bytes / _GIB, 6),
+        "total_gb_decimal": round(total_bytes / _GB_DEC, 6),
+        "unit": "decimal_gb" if use_decimal_gb else "binary_gib",
         "max_gb": float(max_gb),
         "passed": passed,
     }
@@ -318,14 +365,19 @@ def filter_report_files_for_sync(files: Sequence[Path], *, max_bytes: int = DEFA
     return eligible
 
 
-def _default_runpod_cli(args: Sequence[str], *, env: Optional[Mapping[str, str]] = None) -> subprocess.CompletedProcess[str]:
+def _default_runpod_cli(
+    args: Sequence[str],
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    timeout: int = 720,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["runpodctl", *args],
         capture_output=True,
         text=True,
         check=False,
         env=dict(env) if env is not None else None,
-        timeout=120,
+        timeout=timeout,
     )
 
 
@@ -345,50 +397,316 @@ def _list_all_pods(runpod_cli: Callable[..., Any], env: Optional[Mapping[str, st
     return []
 
 
+def extract_pod_id_from_payload(stdout: str, stderr: str = "") -> str:
+    """
+    Extracts a RunPod pod ID from JSON stdout/stderr payloads, including runpodctl v3.2
+    `--wait` failure payloads (`wait_timeout` / `wait_interrupted` carry the kept pod ID).
+    """
+    for blob in (stdout or "", stderr or ""):
+        txt = blob.strip()
+        if not txt:
+            continue
+        try:
+            obj = json.loads(txt)
+            if isinstance(obj, dict):
+                for key in ("id", "podId", "pod_id"):
+                    val = obj.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+                for nested_k in ("error", "data", "pod"):
+                    nested = obj.get(nested_k)
+                    if isinstance(nested, dict):
+                        for key in ("id", "podId", "pod_id"):
+                            val = nested.get(key)
+                            if isinstance(val, str) and val.strip():
+                                return val.strip()
+        except Exception:
+            pass
+        m = _POD_ID_REGEX.search(txt)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def select_gpu_cascade_candidates(
+    runpod_cli: Callable[..., Any],
+    env: Optional[Mapping[str, str]],
+    *,
+    gpu_cascade: Sequence[Tuple[str, float]] = DEFAULT_GPU_CASCADE,
+    preferred_dcs: Sequence[str] = DEFAULT_PREFERRED_DCS,
+    cost_cap_usd: float = DEFAULT_RUNTIME_COST_CAP_USD,
+) -> List[Dict[str, Any]]:
+    """
+    Queries live Secure Cloud stock via `runpodctl gpu list -o json` and returns ordered
+    available candidates matching `gpu_cascade` (with preferred US data center and hard
+    `< cost_cap_usd` runtime watchdog seconds).
+    """
+    res = runpod_cli(["gpu", "list", "-o", "json"], env=env)
+    rc = int(getattr(res, "returncode", 1))
+    stdout = str(getattr(res, "stdout", "") or "").strip()
+    if rc != 0 or not stdout:
+        return []
+    try:
+        catalog = json.loads(stdout)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(catalog, list):
+        return []
+    by_id: Dict[str, Dict[str, Any]] = {
+        str(item.get("gpuId", "")): item
+        for item in catalog
+        if isinstance(item, dict) and item.get("gpuId")
+    }
+    pref_rank = {dc: idx for idx, dc in enumerate(preferred_dcs)}
+    selected: List[Dict[str, Any]] = []
+    for gpu_id, fallback_rate in gpu_cascade:
+        entry = by_id.get(gpu_id)
+        if entry is None:
+            continue
+        if not bool(entry.get("available", False)) or not bool(entry.get("secureCloud", False)):
+            continue
+        stock = str(entry.get("stockStatus", ""))
+        if _STOCK_RANK.get(stock, 0) <= 0:
+            continue
+        rate = float(entry.get("securePricePerHr") or fallback_rate)
+        dcs = [
+            d for d in (entry.get("dataCenterAvailability") or [])
+            if isinstance(d, dict) and _STOCK_RANK.get(str(d.get("stockStatus", "")), 0) > 0
+        ]
+        chosen_dc: Optional[str] = None
+        if dcs:
+            dcs_sorted = sorted(
+                dcs,
+                key=lambda d: (
+                    -_STOCK_RANK.get(str(d.get("stockStatus", "")), 0),
+                    pref_rank.get(str(d.get("dataCenterId", "")), 999),
+                    str(d.get("dataCenterId", "")),
+                ),
+            )
+            chosen_dc = str(dcs_sorted[0].get("dataCenterId") or "") or None
+        max_runtime_sec = max(60, int(math.floor((float(cost_cap_usd) / max(rate, 0.01)) * 3600.0)))
+        selected.append({
+            "gpu_id": gpu_id,
+            "stock_status": stock,
+            "secure_usd_hr": round(rate, 4),
+            "preferred_dc": chosen_dc,
+            "max_runtime_sec": max_runtime_sec,
+            "cost_cap_usd": float(cost_cap_usd),
+        })
+    return selected
+
+
+def parse_ssh_info_payload(payload_text: str) -> Dict[str, Any]:
+    """Parses `runpodctl ssh info <pod_id> -o json` output into host, port, user, key_path."""
+    data = json.loads(payload_text) if payload_text.strip().startswith("{") else {}
+    host = str(data.get("ip") or data.get("host") or "").strip()
+    port = int(data.get("port") or 22)
+    user = str(data.get("user") or "root").strip()
+    key_path = str(data.get("key") or data.get("keyPath") or data.get("sshKeyPath") or "").strip()
+    cmd_str = str(data.get("command") or data.get("sshCommand") or "").strip()
+    if (not host or not key_path) and cmd_str:
+        tokens = shlex.split(cmd_str)
+        for idx, tok in enumerate(tokens):
+            if tok == "-p" and idx + 1 < len(tokens):
+                port = int(tokens[idx + 1])
+            elif tok == "-i" and idx + 1 < len(tokens) and not key_path:
+                key_path = tokens[idx + 1]
+            elif "@" in tok and not tok.startswith("-") and not host:
+                u_part, h_part = tok.split("@", 1)
+                user = u_part or user
+                host = h_part or host
+    if not host:
+        raise ValueError(f"Could not parse SSH host from runpodctl ssh info payload: {payload_text[:200]}")
+    return {"host": host, "port": port, "user": user, "key_path": key_path}
+
+
+def build_ssh_command(ssh_info: Mapping[str, Any], remote_cmd: str) -> List[str]:
+    cmd = ["ssh", *_SSH_BASE_OPTS, "-p", str(int(ssh_info.get("port", 22)))]
+    key_path = str(ssh_info.get("key_path") or "").strip()
+    if key_path:
+        cmd.extend(["-i", os.path.expanduser(key_path)])
+    cmd.append(f"{ssh_info.get('user', 'root')}@{ssh_info['host']}")
+    cmd.append(remote_cmd)
+    return cmd
+
+
+def build_scp_command(ssh_info: Mapping[str, Any], src: str, dst: str) -> List[str]:
+    cmd = ["scp", *_SSH_BASE_OPTS, "-P", str(int(ssh_info.get("port", 22)))]
+    key_path = str(ssh_info.get("key_path") or "").strip()
+    if key_path:
+        cmd.extend(["-i", os.path.expanduser(key_path)])
+    cmd.extend([src, dst])
+    return cmd
+
+
 def build_remote_execution_script(
     *,
     source_repo: str,
     target_repo: str,
     pack_format: str,
+    pack_profile: str = "option_a",
     generations: int,
     max_checkpoint_gb: float,
+    use_decimal_gb: bool = True,
     nvme_cache_dir: str = DEFAULT_NVME_CACHE_DIR,
     min_throughput_mb_s: float = DEFAULT_MIN_THROUGHPUT_MB_S,
+    remote_token_file: str = "/root/.config/armstrong/hf_token",
+    repo_dir: str = "/workspace/armstrong",
 ) -> str:
-    """Returns the unattended remote H100 execution command string (zero interactive prompts)."""
+    """
+    Returns the unattended remote GPU execution command string (zero interactive prompts,
+    reads HF_TOKEN strictly from a chmod 0600 file pushed over SSH stdin and cleans it on EXIT).
+    """
+    divisor_expr = "1e9" if use_decimal_gb else "(1024**3)"
+    unit_lbl = "GB_DEC" if use_decimal_gb else "GIB"
     return "\n".join(
         [
             "set -euo pipefail",
+            f"trap 'rm -f {shlex.quote(remote_token_file)}' EXIT INT TERM",
+            f"if [ -f {shlex.quote(remote_token_file)} ]; then export HF_TOKEN=\"$(cat {shlex.quote(remote_token_file)})\"; fi",
             f"export HF_HOME='{nvme_cache_dir}'",
             "export HF_XET_HIGH_PERFORMANCE=1",
             "export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
             "export ARMSTRONG_PURE_RSI_AIRGAP=1",
             f"mkdir -p '{nvme_cache_dir}' /tmp/armstrong_v080_out /tmp/armstrong_v070_src",
-            # 60s >= 45 MB/s Xet throughput gate (writes 2.7 GB scratch file timing check fallback-safe)
-            f"t0=$(date +%s); python3 -c \"import time,os; d='{nvme_cache_dir}/.bw_probe'; data=os.urandom(64*1024*1024); s=time.time(); "
+            f"cd {shlex.quote(repo_dir)}",
+            "export PYTHONPATH=\"${PWD}/src:${PYTHONPATH:-}\"",
+            # >= 45 MB/s NVMe throughput gate
+            f"python3 -c \"import time,os; d='{nvme_cache_dir}/.bw_probe'; data=os.urandom(64*1024*1024); s=time.time(); "
             "f=open(d,'wb'); [f.write(data) for _ in range(16)]; f.flush(); os.fsync(f.fileno()); f.close(); "
             "dt=max(time.time()-s,1e-6); mb=1024.0/dt; os.remove(d); print(f'DISK_MB_S={mb:.2f}'); "
             f"assert mb >= {min_throughput_mb_s}, f'NVMe throughput too low: {{mb:.2f}} MB/s'\"",
             # Pull source v0.7.0 checkpoint
-            f"python3 -c \"from huggingface_hub import snapshot_download; snapshot_download('{source_repo}', local_dir='/tmp/armstrong_v070_src')\"",
-            # Execute scripts/18 end-to-end with physical uint8 bitpack export
+            f"python3 -c \"import os; from huggingface_hub import snapshot_download; "
+            f"snapshot_download('{source_repo}', local_dir='/tmp/armstrong_v070_src', token=os.environ.get('HF_TOKEN'))\"",
+            # Execute scripts/18 end-to-end with Option A physical uint8 bitpack export
             f"python3 scripts/18_run_v080_neuromorphic_hyper_rsi.py "
             f"--checkpoint-dir /tmp/armstrong_v070_src "
             f"--pack-format '{pack_format}' "
+            f"--pack-profile '{pack_profile}' "
             f"--structural-cut gen3 "
             f"--generations {int(generations)} "
             f"--output-dir /tmp/armstrong_v080_out",
-            # Enforce physical <= 5.30 GB guard before HF push
+            # Enforce physical checkpoint byte guard before HF push
             f"python3 -c \"from pathlib import Path; b=sum(p.stat().st_size for p in Path('/tmp/armstrong_v080_out/final_checkpoint').rglob('*') if p.is_file()); "
-            f"gb=b/(1024**3); print(f'FINAL_CKPT_GB={{gb:.4f}}'); assert gb <= {float(max_checkpoint_gb)}, f'Checkpoint {{gb:.4f}} GB > {max_checkpoint_gb} GB'\"",
+            f"gb=b/{divisor_expr}; print(f'FINAL_CKPT_BYTES={{b}}'); print(f'FINAL_CKPT_{unit_lbl}={{gb:.4f}}'); "
+            f"assert gb <= {float(max_checkpoint_gb)}, f'Checkpoint {{gb:.4f}} > {max_checkpoint_gb}'\"",
             # Push private compacted checkpoint to HF Hub
             f"python3 scripts/07_push_hf_checkpoint.py "
             f"--checkpoint-dir /tmp/armstrong_v080_out/final_checkpoint "
             f"--repo-id '{target_repo}' "
             f"--private --enable-hf-transfer "
-            f"--commit-message 'Upload Armstrong v0.8.0/v0.8.1 physically bit-packed {pack_format} edge brain'",
+            f"--commit-message 'Upload Armstrong v0.8.3 Option A bit-packed {pack_format} edge brain'",
         ]
     )
+
+
+def build_live_ssh_remote_runner(
+    *,
+    runpod_cli: Callable[..., Any],
+    sub_env: Mapping[str, str],
+    hf_token: str,
+    local_output_dir: Path,
+    max_runtime_sec: int,
+    subprocess_run: Callable[..., Any] = subprocess.run,
+    repo_root: Path = _REPO_ROOT,
+) -> Callable[[str, str], Dict[str, Any]]:
+    """
+    Constructs a live OpenSSH/SCP remote runner that:
+      1. Queries `runpodctl ssh info <pod_id> -o json`.
+      2. Bundles git HEAD (`git bundle create`) and uploads via `scp`.
+      3. Pipes `HF_TOKEN` strictly via SSH stdin into a remote `chmod 0600` file (never in argv/logs).
+      4. Executes the remote command string under the `< $6.00` runtime watchdog timeout.
+      5. Pulls `< 5 MB` summary JSON/Markdown reports (never weights) back to `local_output_dir`.
+    """
+    remote_token_file = "/root/.config/armstrong/hf_token"
+    remote_repo_dir = "/workspace/armstrong"
+
+    def _run(pod_id: str, remote_script: str) -> Dict[str, Any]:
+        info_res = runpod_cli(["ssh", "info", pod_id, "-o", "json"], env=sub_env)
+        if int(getattr(info_res, "returncode", 1)) != 0:
+            raise RuntimeError(f"runpodctl ssh info failed for {pod_id}: {str(getattr(info_res, 'stderr', ''))[:240]}")
+        ssh_info = parse_ssh_info_payload(str(getattr(info_res, "stdout", "") or "{}"))
+        remote_target = f"{ssh_info['user']}@{ssh_info['host']}"
+
+        with tempfile.TemporaryDirectory(prefix="armstrong_bundle_") as td:
+            bundle_path = Path(td) / "armstrong.bundle"
+            b_res = subprocess_run(
+                ["git", "-C", str(repo_root), "bundle", "create", str(bundle_path), "HEAD"],
+                capture_output=True, text=True, check=False, timeout=120,
+            )
+            if int(getattr(b_res, "returncode", 1)) != 0:
+                raise RuntimeError(f"git bundle create failed: {str(getattr(b_res, 'stderr', ''))[:200]}")
+
+            # 1. Prepare remote dirs + upload git bundle
+            prep_cmd = build_ssh_command(ssh_info, f"mkdir -p /workspace /root/.config/armstrong /tmp/armstrong_v080_out")
+            p_res = subprocess_run(prep_cmd, capture_output=True, text=True, check=False, timeout=90)
+            if int(getattr(p_res, "returncode", 1)) != 0:
+                raise RuntimeError(f"Remote mkdir failed: {str(getattr(p_res, 'stderr', ''))[:200]}")
+
+            scp_up = build_scp_command(ssh_info, str(bundle_path), f"{remote_target}:/tmp/armstrong.bundle")
+            u_res = subprocess_run(scp_up, capture_output=True, text=True, check=False, timeout=300)
+            if int(getattr(u_res, "returncode", 1)) != 0:
+                raise RuntimeError(f"scp git bundle upload failed: {str(getattr(u_res, 'stderr', ''))[:200]}")
+
+        # 2. Unpack bundle + pipe HF_TOKEN strictly via SSH stdin into chmod 0600 file
+        install_tok_cmd = (
+            f"umask 077 && mkdir -p /root/.config/armstrong && "
+            f"cat > {shlex.quote(remote_token_file)} && chmod 600 {shlex.quote(remote_token_file)} && "
+            f"rm -rf {shlex.quote(remote_repo_dir)} && "
+            f"git clone /tmp/armstrong.bundle {shlex.quote(remote_repo_dir)} && rm -f /tmp/armstrong.bundle"
+        )
+        t_res = subprocess_run(
+            build_ssh_command(ssh_info, install_tok_cmd),
+            input=f"{hf_token.strip()}\n",
+            capture_output=True, text=True, check=False, timeout=180,
+        )
+        if int(getattr(t_res, "returncode", 1)) != 0:
+            raise RuntimeError("Remote token/repo bootstrap failed (stderr redacted for secret safety).")
+
+        # 3. Execute monitored remote script inside runtime cost watchdog
+        try:
+            exec_res = subprocess_run(
+                build_ssh_command(ssh_info, f"bash -c {shlex.quote(remote_script)}"),
+                capture_output=True, text=True, check=False, timeout=int(max_runtime_sec),
+            )
+        finally:
+            # Always shred remote token file even on timeout/failure
+            subprocess_run(
+                build_ssh_command(ssh_info, f"rm -f {shlex.quote(remote_token_file)}"),
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+
+        out_txt = str(getattr(exec_res, "stdout", "") or "")
+        if int(getattr(exec_res, "returncode", 1)) != 0:
+            err_tail = str(getattr(exec_res, "stderr", "") or "")[-400:]
+            raise RuntimeError(f"Remote execution failed (rc={exec_res.returncode}): {err_tail}")
+
+        m_bytes = re.search(r"FINAL_CKPT_BYTES=(\d+)", out_txt)
+        final_bytes = int(m_bytes.group(1)) if m_bytes else 0
+
+        # 4. Pull < 5 MB summary reports only (zero weights)
+        local_output_dir.mkdir(parents=True, exist_ok=True)
+        pulled_reports: List[str] = []
+        for fname in ("v080_hyper_compact_report.json", "v080_hyper_compact_summary.md", "sentinel_ghost_thresholds.json"):
+            dst = local_output_dir / fname
+            scp_dn = build_scp_command(ssh_info, f"{remote_target}:/tmp/armstrong_v080_out/{fname}", str(dst))
+            d_res = subprocess_run(scp_dn, capture_output=True, text=True, check=False, timeout=90)
+            if int(getattr(d_res, "returncode", 1)) == 0 and dst.is_file():
+                if filter_report_files_for_sync([dst]):
+                    pulled_reports.append(str(dst))
+                else:
+                    dst.unlink(missing_ok=True)
+
+        return {
+            "pod_id": pod_id,
+            "ssh_host": ssh_info["host"],
+            "ssh_port": ssh_info["port"],
+            "final_checkpoint_bytes": final_bytes,
+            "pulled_reports": pulled_reports,
+        }
+
+    return _run
 
 
 def run_cloud_driver(
@@ -396,47 +714,77 @@ def run_cloud_driver(
     source_repo: str = DEFAULT_SOURCE_REPO,
     target_repo: str = DEFAULT_TARGET_REPO,
     pack_format: str = "hybrid_hub4_uint8",
+    pack_profile: str = "option_a",
     generations: int = 5,
     gpu_type: str = DEFAULT_GPU_TYPE,
+    gpu_cascade: Optional[Sequence[Tuple[str, float]]] = None,
+    enable_cascade: bool = True,
+    image: str = DEFAULT_RUNPOD_IMAGE,
+    wait_timeout: str = DEFAULT_WAIT_TIMEOUT,
+    cost_cap_usd: float = DEFAULT_RUNTIME_COST_CAP_USD,
     max_checkpoint_gb: float = DEFAULT_MAX_CHECKPOINT_GB,
     quota_gb: float = DEFAULT_HF_PRIVATE_QUOTA_GB,
+    use_decimal_gb: bool = False,
     output_dir: Path = _REPO_ROOT / "artifacts" / "v080_h100_edge",
     dry_run: bool = False,
     runpod_cli: Optional[Callable[..., Any]] = None,
     hf_api: Optional[Any] = None,
     remote_runner: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+    use_live_ssh: bool = False,
     env: Optional[Mapping[str, str]] = None,
     home_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    Executes the full guarded RunPod lifecycle with unconditional `try/finally` + signal
-    pod deletion so zero orphaned paid GPU pods can ever survive success OR failure.
+    Executes the full guarded RunPod v3.2 lifecycle with live 80 GB GPU fallback cascade,
+    explicit `--image` + `--wait`, `wait_timeout` pod ID extraction, and unconditional
+    `try/finally` + signal pod deletion so zero orphaned paid GPU pods can survive.
     """
     t0 = time.perf_counter()
     output_dir.mkdir(parents=True, exist_ok=True)
     creds = resolve_cloud_credentials(env=env, home_dir=home_dir, include_secret_values=True)
     secrets_to_scrub = [creds.get("_runpod_api_key", ""), creds.get("_hf_token", "")]
     public_creds = {k: v for k, v in creds.items() if not k.startswith("_")}
+    unit = _GB_DEC if use_decimal_gb else _GIB
+
+    eff_cascade: List[Tuple[str, float]] = (
+        list(gpu_cascade)
+        if gpu_cascade is not None
+        else list(DEFAULT_GPU_CASCADE)
+    )
+    if gpu_type and all(g != gpu_type for g, _r in eff_cascade):
+        eff_cascade.insert(0, (gpu_type, 4.39))
+    elif gpu_type and enable_cascade:
+        eff_cascade = [x for x in eff_cascade if x[0] == gpu_type] + [x for x in eff_cascade if x[0] != gpu_type]
+    elif gpu_type and not enable_cascade:
+        eff_cascade = [(gpu_type, dict(DEFAULT_GPU_CASCADE).get(gpu_type, 4.39))]
 
     remote_script = build_remote_execution_script(
         source_repo=source_repo,
         target_repo=target_repo,
         pack_format=pack_format,
+        pack_profile=pack_profile,
         generations=generations,
         max_checkpoint_gb=max_checkpoint_gb,
+        use_decimal_gb=use_decimal_gb,
     )
 
     if dry_run:
         report: Dict[str, Any] = {
-            "schema": "armstrong_v080_cloud_driver_v1",
+            "schema": "armstrong_v083_cloud_driver_v2",
             "timestamp_utc": utc_now_iso(),
             "mode": "dry_run",
             "source_repo": source_repo,
             "target_repo": target_repo,
             "pack_format": pack_format,
+            "pack_profile": pack_profile,
             "gpu_type": gpu_type,
+            "gpu_cascade": [{"gpu_id": g, "secure_usd_hr": r} for g, r in eff_cascade],
+            "image": image,
+            "wait_timeout": wait_timeout,
+            "cost_cap_usd": float(cost_cap_usd),
             "max_checkpoint_gb": float(max_checkpoint_gb),
             "quota_gb": float(quota_gb),
+            "use_decimal_gb": bool(use_decimal_gb),
             "nvme_cache_dir": DEFAULT_NVME_CACHE_DIR,
             "nvme_gb": DEFAULT_NVME_GB,
             "min_throughput_mb_s": DEFAULT_MIN_THROUGHPUT_MB_S,
@@ -471,26 +819,44 @@ def run_cloud_driver(
         hf_client = hf_api
 
     owner = target_repo.split("/", 1)[0] if "/" in target_repo else "beyblado5"
-    # Pre-flight HF private storage quota guard before provisioning any paid GPU pod
-    max_planned_bytes = int(float(max_checkpoint_gb) * _GIB)
-    quota_pre = check_hf_private_quota(hf_client, owner=owner, planned_upload_bytes=max_planned_bytes, quota_gb=quota_gb)
+    max_planned_bytes = int(float(max_checkpoint_gb) * unit)
+    quota_pre = check_hf_private_quota(
+        hf_client, owner=owner, planned_upload_bytes=max_planned_bytes,
+        quota_gb=quota_gb, use_decimal_gb=use_decimal_gb,
+    )
     if not quota_pre["passed"]:
         raise RuntimeError(
             f"HF private quota guard failed before provisioning: projected {quota_pre['projected_gb']} GB > {quota_gb} GB"
         )
 
-    # Hard <= 1 pod guard: refuse to provision if ANY existing pod is present
     existing_pods = _list_all_pods(rp, sub_env)
     if existing_pods:
         raise RuntimeError(f"Hard <=1 pod guard blocked provisioning: {len(existing_pods)} existing pod(s) active.")
 
+    # Select live available GPU candidate(s) from catalog (fall back to eff_cascade if mock omits gpu list)
+    candidates = select_gpu_cascade_candidates(rp, sub_env, gpu_cascade=eff_cascade, cost_cap_usd=cost_cap_usd)
+    if not candidates:
+        candidates = [
+            {
+                "gpu_id": g,
+                "stock_status": "unknown",
+                "secure_usd_hr": r,
+                "preferred_dc": None,
+                "max_runtime_sec": max(60, int(math.floor((float(cost_cap_usd) / max(r, 0.01)) * 3600.0))),
+                "cost_cap_usd": float(cost_cap_usd),
+            }
+            for g, r in eff_cascade
+        ]
+
     pod_id: Optional[str] = None
+    selected_candidate: Optional[Dict[str, Any]] = None
     pod_deleted = False
     delete_attempts = 0
     remaining_pods: List[Dict[str, Any]] = []
     remote_result: Optional[Dict[str, Any]] = None
     hf_verify: Optional[Dict[str, Any]] = None
     error_msg: Optional[str] = None
+    create_attempts: List[Dict[str, Any]] = []
 
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     prev_sigint = signal.getsignal(signal.SIGINT)
@@ -514,44 +880,75 @@ def run_cloud_driver(
     signal.signal(signal.SIGTERM, _handle_term)
     signal.signal(signal.SIGINT, _handle_term)
     try:
-        create_res = rp(
-            [
-                "pod",
-                "create",
-                "--name",
-                "armstrong-v080-edge",
-                "--gpu-id",
-                gpu_type,
-                "--gpu-count",
-                "1",
-                "--container-disk-in-gb",
-                str(DEFAULT_NVME_GB),
-                "--cloud-type",
-                "SECURE",
-                "-o",
-                "json",
-            ],
-            env=sub_env,
-        )
-        if int(getattr(create_res, "returncode", 1)) != 0:
-            raise RuntimeError(f"runpodctl pod create failed: {str(getattr(create_res, 'stderr', ''))[:240]}")
-        created = json.loads(str(getattr(create_res, "stdout", "") or "{}"))
-        pod_id = str(created.get("id") or created.get("podId") or "").strip()
-        if not pod_id:
-            raise RuntimeError("runpodctl pod create returned empty pod ID.")
+        last_create_err = ""
+        for cand in candidates:
+            create_cmd = [
+                "pod", "create",
+                "--name", "armstrong-v080-edge",
+                "--gpu-id", cand["gpu_id"],
+                "--gpu-count", "1",
+                "--image", image,
+                "--container-disk-in-gb", str(DEFAULT_NVME_GB),
+                "--cloud-type", "SECURE",
+                "--ssh",
+                "--wait",
+                "--wait-timeout", wait_timeout,
+                "-o", "json",
+            ]
+            if cand.get("preferred_dc"):
+                create_cmd.extend(["--data-center-ids", str(cand["preferred_dc"])])
+            create_res = rp(create_cmd, env=sub_env)
+            rc = int(getattr(create_res, "returncode", 1))
+            c_out = str(getattr(create_res, "stdout", "") or "")
+            c_err = str(getattr(create_res, "stderr", "") or "")
+            extracted_id = extract_pod_id_from_payload(c_out, c_err)
+            create_attempts.append({"gpu_id": cand["gpu_id"], "preferred_dc": cand.get("preferred_dc"), "rc": rc, "pod_id_seen": bool(extracted_id)})
 
+            if rc != 0:
+                last_create_err = c_err[:240] or c_out[:240]
+                if extracted_id:
+                    # CRITICAL runpodctl v3.2 behavior: wait_timeout / wait_interrupted keeps the pod!
+                    # NEVER provision a second pod; record pod_id so finally deletes it immediately.
+                    pod_id = extracted_id
+                    selected_candidate = cand
+                    raise RuntimeError(
+                        f"runpodctl pod create --wait failed with kept pod_id={pod_id} "
+                        f"({cand['gpu_id']}): {last_create_err}"
+                    )
+                continue
+
+            if not extracted_id:
+                last_create_err = "runpodctl pod create returned empty pod ID."
+                continue
+            pod_id = extracted_id
+            selected_candidate = cand
+            break
+
+        if not pod_id or selected_candidate is None:
+            raise RuntimeError(f"runpodctl pod create failed across cascade: {last_create_err}")
+
+        if remote_runner is None and use_live_ssh:
+            remote_runner = build_live_ssh_remote_runner(
+                runpod_cli=rp,
+                sub_env=sub_env,
+                hf_token=creds["_hf_token"],
+                local_output_dir=output_dir,
+                max_runtime_sec=int(selected_candidate["max_runtime_sec"]),
+            )
         if remote_runner is None:
             raise RuntimeError(
-                "Live remote SSH runner not configured in offline mode. Pass an explicit remote_runner "
-                "or run with --dry-run."
+                "Live remote SSH runner not configured in offline mode. Pass an explicit remote_runner, "
+                "--live-ssh, or run with --dry-run."
             )
         remote_result = remote_runner(pod_id, remote_script)
         remote_ckpt_bytes = int(remote_result.get("final_checkpoint_bytes", 0))
         if remote_ckpt_bytes > max_planned_bytes:
             raise RuntimeError(
-                f"Remote final_checkpoint exceeded {max_checkpoint_gb} GB guard: {remote_ckpt_bytes / _GIB:.4f} GB"
+                f"Remote final_checkpoint exceeded {max_checkpoint_gb} GB guard: {remote_ckpt_bytes / unit:.4f} GB"
             )
-        hf_verify = verify_remote_hf_repo_bytes(hf_client, repo_id=target_repo, max_gb=max_checkpoint_gb)
+        hf_verify = verify_remote_hf_repo_bytes(
+            hf_client, repo_id=target_repo, max_gb=max_checkpoint_gb, use_decimal_gb=use_decimal_gb
+        )
         if not hf_verify["passed"]:
             raise RuntimeError(f"HF list_repo_tree verification failed: {hf_verify}")
     except BaseException as exc:
@@ -563,7 +960,7 @@ def run_cloud_driver(
         _teardown_pod()
         elapsed = round(time.perf_counter() - t0, 3)
         final_report: Dict[str, Any] = {
-            "schema": "armstrong_v080_cloud_driver_v1",
+            "schema": "armstrong_v083_cloud_driver_v2",
             "timestamp_utc": utc_now_iso(),
             "mode": "live_cloud",
             "status": "COMPLETED" if error_msg is None else "FAILED_CLOUD_HALT",
@@ -571,7 +968,12 @@ def run_cloud_driver(
             "source_repo": source_repo,
             "target_repo": target_repo,
             "pack_format": pack_format,
-            "gpu_type": gpu_type,
+            "pack_profile": pack_profile,
+            "image": image,
+            "wait_timeout": wait_timeout,
+            "cost_cap_usd": float(cost_cap_usd),
+            "selected_gpu": selected_candidate,
+            "create_attempts": create_attempts,
             "credentials": public_creds,
             "hf_quota_preflight": quota_pre,
             "pod_id": pod_id,
@@ -592,14 +994,21 @@ def run_cloud_driver(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Project Armstrong RunPod v0.8.0/v0.8.1 Edge Cloud Driver")
+    ap = argparse.ArgumentParser(description="Project Armstrong RunPod v3.2 Edge Cloud Driver (v0.8.3)")
     ap.add_argument("--source-repo", default=DEFAULT_SOURCE_REPO)
     ap.add_argument("--target-repo", default=DEFAULT_TARGET_REPO)
     ap.add_argument("--pack-format", choices=("ternary_uint8", "mixed2p5_uint8", "hybrid_hub4_uint8"), default="hybrid_hub4_uint8")
+    ap.add_argument("--pack-profile", choices=("option_a", "routed_only_bf16"), default="option_a")
     ap.add_argument("--generations", type=int, default=5)
     ap.add_argument("--gpu-type", default=DEFAULT_GPU_TYPE)
-    ap.add_argument("--max-checkpoint-gb", type=float, default=DEFAULT_MAX_CHECKPOINT_GB)
+    ap.add_argument("--no-cascade", action="store_true")
+    ap.add_argument("--image", default=DEFAULT_RUNPOD_IMAGE)
+    ap.add_argument("--wait-timeout", default=DEFAULT_WAIT_TIMEOUT)
+    ap.add_argument("--cost-cap-usd", type=float, default=DEFAULT_RUNTIME_COST_CAP_USD)
+    ap.add_argument("--max-checkpoint-gb", type=float, default=DEFAULT_MAX_CHECKPOINT_GB_DECIMAL)
     ap.add_argument("--quota-gb", type=float, default=DEFAULT_HF_PRIVATE_QUOTA_GB)
+    ap.add_argument("--binary-gib", action="store_true", help="Interpret caps in binary GiB instead of decimal GB")
+    ap.add_argument("--live-ssh", action="store_true", help="Enable live OpenSSH/SCP remote runner")
     ap.add_argument("--output-dir", default=str(_REPO_ROOT / "artifacts" / "v080_h100_edge"))
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -608,16 +1017,24 @@ def main() -> int:
         source_repo=args.source_repo,
         target_repo=args.target_repo,
         pack_format=args.pack_format,
+        pack_profile=args.pack_profile,
         generations=args.generations,
         gpu_type=args.gpu_type,
+        enable_cascade=not bool(args.no_cascade),
+        image=args.image,
+        wait_timeout=args.wait_timeout,
+        cost_cap_usd=args.cost_cap_usd,
         max_checkpoint_gb=args.max_checkpoint_gb,
         quota_gb=args.quota_gb,
+        use_decimal_gb=not bool(args.binary_gib),
+        use_live_ssh=bool(args.live_ssh),
         output_dir=Path(args.output_dir),
         dry_run=bool(args.dry_run),
     )
     print(json.dumps({
         "mode": rep["mode"],
         "status": rep.get("status", "DRY_RUN_OK"),
+        "pack_profile": rep["pack_profile"],
         "credentials": rep["credentials"],
         "pod_deleted": rep["pod_deleted"],
         "secret_scan_clean": rep["secret_scan_clean"],
