@@ -27,6 +27,10 @@ RUN_GEN2_GEN3=0
 COMPRESS_AND_HEAL=""
 V080_HYPER_COMPACT=0
 V080_PACK_FORMAT="mixed2p5_uint8"
+CLOUD_RUNPOD_V080=0
+HF_SOURCE_REPO="beyblado5/armstrong-18b-a3b-brodmann-v070-rsi"
+HF_TARGET_REPO="beyblado5/armstrong-18b-a3b-brodmann-v080-edge-2p5b"
+MAX_CHECKPOINT_GB="5.30"
 SYNTHETIC_SMOKE=0
 DRY_RUN=0
 THRESHOLD_CAL_SEED="2026"
@@ -54,7 +58,11 @@ Options:
   --run-gen2-gen3                Pass --enable-gen2-gen3-cut to Stage 2 (Gen-2 ~11.8B & Gen-3 ~9B cuts)
   --compress-and-heal MODE       Optional Stage 4 low-bit compression + 4-rung self-healing RSI (2.5bit|ternary)
   --v080-hyper-compact           Optional Stage 5 v0.8.0 Brain Layout 3.0 + physical uint8 pack + 5-rung Hyper-RSI
-  --v080-pack-format FMT         Physical bitpack format for --v080-hyper-compact (mixed2p5_uint8|ternary_uint8)
+  --v080-pack-format FMT         Physical bitpack format (mixed2p5_uint8|hybrid_hub4_uint8|ternary_uint8)
+  --cloud-runpod-v080            Delegate to unattended RunPod driver scripts/20_runpod_v080_edge_cloud_driver.py
+  --hf-source-repo REPO          Source HF repo for --cloud-runpod-v080
+  --hf-target-repo REPO          Target private HF repo for --cloud-runpod-v080
+  --max-checkpoint-gb FLOAT      Physical checkpoint byte cap before HF push (default: 5.30)
   --dry-run                      Audit environment, print exact chained commands, and exit 0
   --synthetic-smoke              Run fast CPU end-to-end 3-stage synthetic smoke pipeline
   -h, --help                     Show this help message and exit
@@ -102,8 +110,27 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --v080-pack-format)
-      [[ $# -ge 2 ]] || { echo "[Armstrong][ERROR] --v080-pack-format requires mixed2p5_uint8|ternary_uint8." >&2; exit 2; }
+      [[ $# -ge 2 ]] || { echo "[Armstrong][ERROR] --v080-pack-format requires mixed2p5_uint8|hybrid_hub4_uint8|ternary_uint8." >&2; exit 2; }
       V080_PACK_FORMAT="$2"
+      shift 2
+      ;;
+    --cloud-runpod-v080)
+      CLOUD_RUNPOD_V080=1
+      shift
+      ;;
+    --hf-source-repo)
+      [[ $# -ge 2 ]] || { echo "[Armstrong][ERROR] --hf-source-repo requires a repo ID." >&2; exit 2; }
+      HF_SOURCE_REPO="$2"
+      shift 2
+      ;;
+    --hf-target-repo)
+      [[ $# -ge 2 ]] || { echo "[Armstrong][ERROR] --hf-target-repo requires a repo ID." >&2; exit 2; }
+      HF_TARGET_REPO="$2"
+      shift 2
+      ;;
+    --max-checkpoint-gb)
+      [[ $# -ge 2 ]] || { echo "[Armstrong][ERROR] --max-checkpoint-gb requires a number." >&2; exit 2; }
+      MAX_CHECKPOINT_GB="$2"
       shift 2
       ;;
     --dry-run)
@@ -188,13 +215,32 @@ STAGE5_DIR="${OUTPUT_DIR}/stage5_v080_hyper_compact"
 SENTINEL_JSON="${STAGE1_DIR}/sentinel_ghost_thresholds.json"
 STAGE2_TRAINED_CKPT="${STAGE2_DIR}/trained_checkpoint"
 
+if [[ "${CLOUD_RUNPOD_V080}" -eq 1 ]]; then
+  DRIVER_CMD=(
+    "${PYTHON_BIN}" "${REPO_ROOT}/scripts/20_runpod_v080_edge_cloud_driver.py"
+    --source-repo "${HF_SOURCE_REPO}"
+    --target-repo "${HF_TARGET_REPO}"
+    --pack-format "${V080_PACK_FORMAT}"
+    --generations "${GENERATIONS}"
+    --max-checkpoint-gb "${MAX_CHECKPOINT_GB}"
+    --output-dir "${OUTPUT_DIR}"
+  )
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    DRIVER_CMD+=(--dry-run)
+  fi
+  echo "[Armstrong][CLOUD-RUNPOD-V080] Delegating to unattended driver:"
+  printf '  %q' "${DRIVER_CMD[@]}"
+  echo ""
+  exec "${DRIVER_CMD[@]}"
+fi
+
 STAGE5_CMD=()
 if [[ "${V080_HYPER_COMPACT}" -eq 1 ]]; then
   case "${V080_PACK_FORMAT}" in
-    mixed2p5_uint8|ternary_uint8)
+    mixed2p5_uint8|hybrid_hub4_uint8|ternary_uint8)
       ;;
     *)
-      echo "[Armstrong][ERROR] Unsupported --v080-pack-format '${V080_PACK_FORMAT}'. Expected mixed2p5_uint8|ternary_uint8." >&2
+      echo "[Armstrong][ERROR] Unsupported --v080-pack-format '${V080_PACK_FORMAT}'. Expected mixed2p5_uint8|hybrid_hub4_uint8|ternary_uint8." >&2
       exit 2
       ;;
   esac

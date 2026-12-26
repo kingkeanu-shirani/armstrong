@@ -1256,7 +1256,127 @@ def heal_compressed_moe_and_mtp(
 # 7. True Physical uint8 Bit-Packed Safetensors Codec (1.58-Bit & 2.5-Bit)
 # ---------------------------------------------------------------------------
 
-VALID_PACK_FORMATS: Tuple[str, ...] = ("ternary_uint8", "mixed2p5_uint8")
+VALID_PACK_FORMATS: Tuple[str, ...] = ("ternary_uint8", "mixed2p5_uint8", "hybrid_hub4_uint8")
+MAX_HUB4_SLOTS_40L: int = 720
+MAX_HUB4_ACTIVE_FRAC: float = 0.05
+REFERENCE_40L_BRODMANN_ACTIVE_EXPERTS: int = 6092
+REFERENCE_40L_BRODMANN_LOCKED_EXPERTS: int = 661
+
+
+def project_22p89b_checkpoint_gb(
+    effective_routed_bpw: float,
+    *,
+    routed_retention: float = 1.0,
+    shared_bpw: float = 8.125,
+    protected_bpw: float = 16.0,
+) -> float:
+    """Projects physical 40L 22.89B checkpoint size in GiB (`1024**3` bytes)."""
+    total_bytes = (
+        (REFERENCE_22P89B_TOTAL_PARAMS * 0.942 * float(routed_retention) * float(effective_routed_bpw) / 8.0)
+        + (REFERENCE_22P89B_TOTAL_PARAMS * 0.006 * float(shared_bpw) / 8.0)
+        + (REFERENCE_22P89B_TOTAL_PARAMS * 0.052 * float(protected_bpw) / 8.0)
+    )
+    return float(total_bytes / float(1024 ** 3))
+
+
+def select_hub_precision_buckets(
+    layer_orig_active_ids: Mapping[int, Sequence[int]],
+    laminar_mask: BrodmannLaminarMask,
+    *,
+    pack_format: str,
+    max_global_hub4_slots: int = MAX_HUB4_SLOTS_40L,
+    max_hub4_active_frac: float = MAX_HUB4_ACTIVE_FRAC,
+) -> Tuple[Dict[int, Dict[str, List[int]]], Dict[str, Any]]:
+    """
+    Assigns every surviving routed expert slot `(layer_idx, physical_pos)` to a physical
+    `uint8` bitwidth bucket while keeping projected 40L 22.89B Gen-3 checkpoints `<= 5.15 GB`:
+      - `ternary_uint8`: all surviving experts -> `b_tern` (`ternary_5per_byte`, 1.725 bpw @ g128)
+      - `mixed2p5_uint8` / `hybrid_hub4_uint8`:
+          * 4-bit (`int4_2per_byte`, 4.125 bpw): strictly reserved for top CHAP locked
+            `super_experts` (then `outlier_experts`), capped at BOTH `<= 720` global slots
+            and `<= max_hub4_active_frac` (`5%`) of surviving active experts.
+          * 2-bit (`int2_4per_byte`, 2.125 bpw): remaining locked `super_experts + outlier_experts`
+            beyond the global 4-bit hub cap (so zero locked hubs ever drop below 2-bit).
+          * 1.58-bit ternary (`ternary_5per_byte`, 1.725 bpw): unlocked plastic lobe experts.
+    """
+    per_layer_buckets: Dict[int, Dict[str, List[int]]] = {}
+    if pack_format == "ternary_uint8":
+        total_slots = 0
+        for l_idx, orig_ids in sorted(layer_orig_active_ids.items()):
+            n_exp = len(orig_ids)
+            total_slots += n_exp
+            per_layer_buckets[l_idx] = {"b_tern": list(range(n_exp))} if n_exp > 0 else {}
+        return per_layer_buckets, {
+            "total_slots": total_slots,
+            "hub4_slots": 0,
+            "hub2_locked_slots": 0,
+            "plastic_ternary_slots": total_slots,
+            "max_global_hub4_slots": 0,
+            "max_hub4_active_frac": 0.0,
+        }
+
+    # Gather locked super/outlier candidates across all layers for global budget enforcement
+    locked_candidates: List[Tuple[int, float, int, int, int]] = []
+    per_layer_locked: Dict[int, set[int]] = {}
+    per_layer_unlocked: Dict[int, List[int]] = {}
+    total_slots = 0
+    for l_idx, orig_ids in sorted(layer_orig_active_ids.items()):
+        total_slots += len(orig_ids)
+        spec = laminar_mask.layers.get(l_idx)
+        super_set = set(spec.super_experts) if spec is not None else set()
+        outlier_set = set(spec.outlier_experts) if spec is not None else set()
+        locked_set = super_set | outlier_set
+        locked_pos_set: set[int] = set()
+        unlocked_pos: List[int] = []
+        for pos, orig_e in enumerate(orig_ids):
+            if orig_e in locked_set:
+                locked_pos_set.add(pos)
+                tier = 1 if orig_e in super_set else 0
+                score = float(spec.chap_scores[orig_e]) if (spec is not None and 0 <= orig_e < len(spec.chap_scores)) else 0.5
+                locked_candidates.append((tier, score, -l_idx, -pos, orig_e))
+            else:
+                unlocked_pos.append(pos)
+        per_layer_locked[l_idx] = locked_pos_set
+        per_layer_unlocked[l_idx] = unlocked_pos
+
+    hub4_budget = min(
+        max(0, int(max_global_hub4_slots)),
+        int(math.floor(float(total_slots) * float(max_hub4_active_frac))) if total_slots > 0 else 0,
+    )
+    if hub4_budget == 0 and locked_candidates and total_slots > 0 and max_global_hub4_slots > 0 and max_hub4_active_frac > 0.0:
+        hub4_budget = 1
+
+    # Prioritize universal super_experts then highest CHAP saliency, tie-broken deterministically
+    locked_candidates.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3]))
+    hub4_keys = {(-neg_l, -neg_p) for _t, _s, neg_l, neg_p, _oe in locked_candidates[:hub4_budget]}
+
+    n_b4 = 0
+    n_b2 = 0
+    n_tern = 0
+    for l_idx, orig_ids in sorted(layer_orig_active_ids.items()):
+        b4_pos = sorted(pos for pos in per_layer_locked[l_idx] if (l_idx, pos) in hub4_keys)
+        b2_pos = sorted(pos for pos in per_layer_locked[l_idx] if (l_idx, pos) not in hub4_keys)
+        bt_pos = sorted(per_layer_unlocked[l_idx])
+        buckets: Dict[str, List[int]] = {}
+        if bt_pos:
+            buckets["b_tern"] = bt_pos
+        if b2_pos:
+            buckets["b2"] = b2_pos
+        if b4_pos:
+            buckets["b4"] = b4_pos
+        per_layer_buckets[l_idx] = buckets
+        n_b4 += len(b4_pos)
+        n_b2 += len(b2_pos)
+        n_tern += len(bt_pos)
+
+    return per_layer_buckets, {
+        "total_slots": total_slots,
+        "hub4_slots": n_b4,
+        "hub2_locked_slots": n_b2,
+        "plastic_ternary_slots": n_tern,
+        "max_global_hub4_slots": int(max_global_hub4_slots),
+        "max_hub4_active_frac": float(max_hub4_active_frac),
+    }
 
 
 def _pad_and_group(flat: torch.Tensor, group_size: int) -> Tuple[torch.Tensor, int, int]:
@@ -1685,9 +1805,13 @@ class BitPackedSafetensorsCodec:
     """
     Physical disk-compacting codec writing real ``uint8`` bit-packed MoE expert tensors
     + ``FP16`` per-group scales + FWHT metadata into ``.safetensors`` checkpoints:
-      - ``ternary_uint8``: 5 trits/byte (1.60 bpw raw + 0.125 bpw FP16/g128 = 1.725 bpw)
-      - ``mixed2p5_uint8``: 2-bit unlocked plastic lobe experts (2.125 bpw) + 4-bit locked
-        high-salience CHAP hub experts (4.125 bpw)
+      - ``ternary_uint8``: 5 trits/byte (1.60 bpw raw + 0.125 bpw FP16/g128 = 1.725 bpw;
+        ~4.86 GB projected at 40L 22.89B Gen-3 58% retention).
+      - ``mixed2p5_uint8`` / ``hybrid_hub4_uint8``: sub-5.15 GB hub-protected mixed pack
+        reserving 4-bit (4.125 bpw) strictly for capped top-5% CHAP locked ``super_experts`` /
+        ``outlier_experts`` (<= 720 slots across 40L), remaining locked hubs at 2-bit
+        (2.125 bpw), and unlocked plastic lobe experts at 1.58-bit ternary (5 trits/byte,
+        1.725 bpw) -> ~5.11 GB projected at 40L 22.89B Gen-3 58% retention.
     Strictly preserves routers, ``ghost_receptors.safetensors``, 1D RMSNorms, Gated
     DeltaNet ``A_log``/``dt_bias``, ``shared_expert``, embeddings, ViT, and ``NEXTN`` ``mtp.*``.
     """
@@ -1695,11 +1819,13 @@ class BitPackedSafetensorsCodec:
     def __init__(
         self,
         *,
-        pack_format: str = "mixed2p5_uint8",
+        pack_format: str = "hybrid_hub4_uint8",
         group_size: int = DEFAULT_PACK_GROUP_SIZE,
         use_hadamard: bool = True,
         hadamard_seed: int = 1969,
         max_block: int = 64,
+        max_global_hub4_slots: int = MAX_HUB4_SLOTS_40L,
+        max_hub4_active_frac: float = MAX_HUB4_ACTIVE_FRAC,
     ) -> None:
         if pack_format not in VALID_PACK_FORMATS:
             raise ValueError(f"Unsupported pack_format {pack_format!r}; expected one of {VALID_PACK_FORMATS}.")
@@ -1709,6 +1835,8 @@ class BitPackedSafetensorsCodec:
         self.use_hadamard = bool(use_hadamard)
         self.hadamard_seed = int(hadamard_seed)
         self.max_block = int(max_block)
+        self.max_global_hub4_slots = int(max_global_hub4_slots)
+        self.max_hub4_active_frac = float(max_hub4_active_frac)
 
     def pack_expert_state_dict(
         self,
@@ -1729,6 +1857,7 @@ class BitPackedSafetensorsCodec:
         out_sd: Dict[str, torch.Tensor] = {}
         meta_entries: Dict[str, Any] = {}
         fused_pairs: Dict[Tuple[str, int], Dict[str, torch.Tensor]] = {}
+        per_exp_items: List[Tuple[str, int, int, str, torch.Tensor]] = []
         routed_bytes_before = 0
         routed_bytes_after = 0
         total_bytes_before = sum(int(t.numel()) * int(t.element_size()) for t in state_dict.values())
@@ -1748,41 +1877,81 @@ class BitPackedSafetensorsCodec:
 
             m_e = per_exp_re.match(key)
             if m_e and tensor.ndim == 2:
-                base_prefix, l_str, e_str, _proj = m_e.group(1), m_e.group(2), m_e.group(3), m_e.group(4)
-                l_idx = int(l_str)
-                packed_eid = int(e_str)
-                spec = laminar_mask.layers.get(l_idx)
-                orig_eid = (
-                    spec.active_experts[packed_eid]
-                    if (spec is not None and packed_eid < len(spec.active_experts))
-                    else packed_eid
-                )
-                locked = (set(spec.super_experts) | set(spec.outlier_experts)) if spec is not None else set()
-                if self.pack_format == "ternary_uint8":
-                    codec = "ternary_5per_byte"
-                else:
-                    codec = "int4_2per_byte" if orig_eid in locked else "int2_4per_byte"
-                seed_k = self.hadamard_seed + l_idx * 1009 + orig_eid * 17
+                base_prefix, l_str, e_str, proj_name = m_e.group(1), m_e.group(2), m_e.group(3), m_e.group(4)
+                per_exp_items.append((base_prefix, int(l_str), int(e_str), proj_name, tensor))
                 routed_bytes_before += int(tensor.numel()) * int(tensor.element_size())
-                pk, sc, meta = pack_tensor_by_codec(
-                    tensor,
-                    codec,
-                    group_size=self.group_size,
-                    use_hadamard=self.use_hadamard,
-                    hadamard_seed=seed_k,
-                    max_block=self.max_block,
-                )
-                out_sd[f"{base_prefix}.qweight_packed"] = pk
-                out_sd[f"{base_prefix}.weight_scales"] = sc
-                routed_bytes_after += int(pk.numel()) * int(pk.element_size()) + int(sc.numel()) * int(sc.element_size())
-                meta_entries[base_prefix] = {
-                    "kind": "linear",
-                    "layer_idx": l_idx,
-                    "meta": meta,
-                }
                 continue
 
             out_sd[key] = tensor.contiguous()
+
+        # Precompute global hub4 / hub2_locked / plastic_ternary allocation across ALL layers
+        layer_orig_ids: Dict[int, List[int]] = {}
+        for (_prefix, l_idx), projs in sorted(fused_pairs.items()):
+            if "gate_up_proj" in projs and "down_proj" in projs:
+                n_exp = int(projs["gate_up_proj"].shape[0])
+                spec = laminar_mask.layers.get(l_idx)
+                layer_orig_ids[l_idx] = [
+                    spec.active_experts[pos] if (spec is not None and pos < len(spec.active_experts)) else pos
+                    for pos in range(n_exp)
+                ]
+        per_exp_max: Dict[int, int] = {}
+        for _bp, l_idx, packed_eid, _proj, _t in per_exp_items:
+            per_exp_max[l_idx] = max(per_exp_max.get(l_idx, -1), packed_eid)
+        for l_idx, max_pos in sorted(per_exp_max.items()):
+            if l_idx in layer_orig_ids:
+                continue
+            n_exp = max_pos + 1
+            spec = laminar_mask.layers.get(l_idx)
+            layer_orig_ids[l_idx] = [
+                spec.active_experts[pos] if (spec is not None and pos < len(spec.active_experts)) else pos
+                for pos in range(n_exp)
+            ]
+
+        bucket_alloc_map, hub_alloc_stats = select_hub_precision_buckets(
+            layer_orig_ids,
+            laminar_mask,
+            pack_format=self.pack_format,
+            max_global_hub4_slots=self.max_global_hub4_slots,
+            max_hub4_active_frac=self.max_hub4_active_frac,
+        )
+        pos_codec_lookup: Dict[Tuple[int, int], str] = {}
+        bucket_to_codec = {
+            "b_tern": "ternary_5per_byte",
+            "b2": "int2_4per_byte",
+            "b4": "int4_2per_byte",
+        }
+        for l_idx, b_map in bucket_alloc_map.items():
+            for b_name, pos_list in b_map.items():
+                c_name = bucket_to_codec[b_name]
+                for pos in pos_list:
+                    pos_codec_lookup[(l_idx, int(pos))] = c_name
+
+        # Pack per-expert nn.ModuleList linear weights
+        for base_prefix, l_idx, packed_eid, _proj, tensor in per_exp_items:
+            spec = laminar_mask.layers.get(l_idx)
+            orig_eid = (
+                spec.active_experts[packed_eid]
+                if (spec is not None and packed_eid < len(spec.active_experts))
+                else packed_eid
+            )
+            codec = pos_codec_lookup.get((l_idx, packed_eid), "ternary_5per_byte")
+            seed_k = self.hadamard_seed + l_idx * 1009 + orig_eid * 17
+            pk, sc, meta = pack_tensor_by_codec(
+                tensor,
+                codec,
+                group_size=self.group_size,
+                use_hadamard=self.use_hadamard,
+                hadamard_seed=seed_k,
+                max_block=self.max_block,
+            )
+            out_sd[f"{base_prefix}.qweight_packed"] = pk
+            out_sd[f"{base_prefix}.weight_scales"] = sc
+            routed_bytes_after += int(pk.numel()) * int(pk.element_size()) + int(sc.numel()) * int(sc.element_size())
+            meta_entries[base_prefix] = {
+                "kind": "linear",
+                "layer_idx": l_idx,
+                "meta": meta,
+            }
 
         # Pack 3D fused experts grouped into bitwidth buckets for exact group-128 efficiency
         for (prefix, l_idx), projs in sorted(fused_pairs.items()):
@@ -1795,25 +1964,12 @@ class BitPackedSafetensorsCodec:
             gu_t = projs["gate_up_proj"]
             dn_t = projs["down_proj"]
             n_exp = int(gu_t.shape[0])
-            spec = laminar_mask.layers.get(l_idx)
-            locked = (set(spec.super_experts) | set(spec.outlier_experts)) if spec is not None else set()
-
-            if self.pack_format == "ternary_uint8":
-                bucket_specs = [("b_tern", "ternary_5per_byte", list(range(n_exp)))]
-            else:
-                locked_pos: List[int] = []
-                unlocked_pos: List[int] = []
-                for pos in range(n_exp):
-                    orig_e = spec.active_experts[pos] if (spec is not None and pos < len(spec.active_experts)) else pos
-                    if orig_e in locked:
-                        locked_pos.append(pos)
-                    else:
-                        unlocked_pos.append(pos)
-                bucket_specs = []
-                if unlocked_pos:
-                    bucket_specs.append(("b2", "int2_4per_byte", unlocked_pos))
-                if locked_pos:
-                    bucket_specs.append(("b4", "int4_2per_byte", locked_pos))
+            l_buckets = bucket_alloc_map.get(l_idx, {})
+            bucket_specs = [
+                (b_name, bucket_to_codec[b_name], l_buckets[b_name])
+                for b_name in ("b_tern", "b2", "b4")
+                if l_buckets.get(b_name)
+            ]
 
             # Infer orientation cleanly from shapes
             gu_d1, gu_d2 = int(gu_t.shape[1]), int(gu_t.shape[2])
@@ -1886,6 +2042,7 @@ class BitPackedSafetensorsCodec:
             "total_bytes_before": int(total_bytes_before),
             "total_bytes_after": int(total_bytes_after),
             "total_compression_ratio": round(total_ratio, 4),
+            "hub_allocation": hub_alloc_stats,
         }
         return out_sd, bitpack_meta, stats
 

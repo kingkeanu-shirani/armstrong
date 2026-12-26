@@ -252,24 +252,36 @@ class CheckpointSurgicalPacker:
         out_dir: str | Path,
         *,
         raw_config: Optional[Dict[str, Any]] = None,
+        source_dir: Optional[str | Path] = None,
+        export_mask: Optional[BrodmannLaminarMask] = None,
+        max_shard_bytes: int = 4_500_000_000,
     ) -> Dict[str, Any]:
         """
         Exports a live ``CorticalSubstrate`` directly to a physically packed directory
-        (optionally bit-packed as ``ternary_uint8`` or ``mixed2p5_uint8`` via
-        ``BitPackedSafetensorsCodec``), writing ``model.safetensors``,
-        ``ghost_receptors.safetensors``, ``config.json``, ``armstrong_laminar_mask.json``,
-        and ``armstrong_pack_report.json``.
+        (optionally bit-packed as ``ternary_uint8``, ``mixed2p5_uint8``, or
+        ``hybrid_hub4_uint8`` via ``BitPackedSafetensorsCodec``), writing single or sharded
+        ``.safetensors``, ``model.safetensors.index.json``, ``ghost_receptors.safetensors``,
+        ``config.json``, ``armstrong_laminar_mask.json``, ``bitpack_manifest.json`` (when
+        bit-packed), copied tokenizer/processor assets (when ``source_dir`` is given), and
+        ``armstrong_pack_report.json``.
         """
         from safetensors.torch import save_file
 
         dst = Path(out_dir)
         dst.mkdir(parents=True, exist_ok=True)
         sd_raw = {k: v.detach().cpu().contiguous() for k, v in substrate.model.state_dict().items()}
+        preserved_mtp = getattr(substrate, "preserved_mtp_state_dict", None) or {}
+        for k, v in preserved_mtp.items():
+            if k not in sd_raw:
+                sd_raw[k] = v.detach().cpu().contiguous()
         packed_sd, ghost_bank, stats = self.pack_state_dict(sd_raw)
-        # Preserve any already-attached ghost router weights (e.g. from loaded pruned ckpt)
-        if not ghost_bank and getattr(substrate, "ghost_router_weights", None):
+        # Preserve original unpruned ghost router weights whenever attached to substrate
+        if getattr(substrate, "ghost_router_weights", None):
             for l_idx, g_w in sorted(substrate.ghost_router_weights.items()):
-                ghost_bank[f"layer_{int(l_idx)}.full_router_weight"] = g_w.detach().cpu().contiguous()
+                g_key = f"layer_{int(l_idx)}.full_router_weight"
+                cur_g = ghost_bank.get(g_key)
+                if cur_g is None or int(g_w.shape[0]) > int(cur_g.shape[0]):
+                    ghost_bank[g_key] = g_w.detach().cpu().contiguous()
 
         bytes_unquant_total = sum(int(t.numel()) * int(t.element_size()) for t in packed_sd.values())
         bytes_unquant_routed = sum(
@@ -291,14 +303,70 @@ class CheckpointSurgicalPacker:
             self._last_bitpack_meta = bitpack_meta
             self._last_bitpack_stats = bitpack_stats
 
-        model_file = dst / "model.safetensors"
-        save_file(dict(sorted(packed_sd.items())), str(model_file))
-        physical_model_bytes = int(model_file.stat().st_size)
+        # Write single or sharded .safetensors + model.safetensors.index.json
+        sorted_items = sorted(packed_sd.items())
+        est_total = sum(int(t.numel()) * int(t.element_size()) for _, t in sorted_items)
+        weight_map: Dict[str, str] = {}
+        shard_files: List[Path] = []
+        if est_total <= max_shard_bytes:
+            model_file = dst / "model.safetensors"
+            save_file(dict(sorted_items), str(model_file))
+            shard_files.append(model_file)
+            for k, _ in sorted_items:
+                weight_map[k] = model_file.name
+        else:
+            chunks: List[List[Tuple[str, torch.Tensor]]] = []
+            cur_chunk: List[Tuple[str, torch.Tensor]] = []
+            cur_bytes = 0
+            for k, t in sorted_items:
+                b = int(t.numel()) * int(t.element_size())
+                if cur_chunk and (cur_bytes + b > max_shard_bytes):
+                    chunks.append(cur_chunk)
+                    cur_chunk = []
+                    cur_bytes = 0
+                cur_chunk.append((k, t))
+                cur_bytes += b
+            if cur_chunk:
+                chunks.append(cur_chunk)
+            n_shards = len(chunks)
+            for idx, chunk in enumerate(chunks, start=1):
+                s_name = f"model-{idx:05d}-of-{n_shards:05d}.safetensors"
+                s_file = dst / s_name
+                save_file(dict(chunk), str(s_file))
+                shard_files.append(s_file)
+                for k, _ in chunk:
+                    weight_map[k] = s_name
+
+        physical_model_bytes = sum(int(sf.stat().st_size) for sf in shard_files)
+        total_bytes_after = sum(int(t.numel()) * int(t.element_size()) for t in packed_sd.values())
+        (dst / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {"total_size": int(total_bytes_after)},
+                    "weight_map": dict(sorted(weight_map.items())),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
         ghost_bytes = 0
         if ghost_bank:
             g_file = dst / "ghost_receptors.safetensors"
             save_file(dict(sorted(ghost_bank.items())), str(g_file))
             ghost_bytes = int(g_file.stat().st_size)
+
+        if self._last_bitpack_meta is not None:
+            manifest_payload = {
+                "schema": "armstrong_bitpack_manifest_v1",
+                "pack_format": self.pack_format,
+                "group_size": self.pack_group_size,
+                "use_hadamard": self.pack_use_hadamard,
+                "hadamard_seed": self.pack_hadamard_seed,
+                "stats": bitpack_stats,
+                "metadata": self._last_bitpack_meta,
+            }
+            (dst / "bitpack_manifest.json").write_text(json.dumps(manifest_payload, indent=2), encoding="utf-8")
 
         if raw_config is None:
             cfg_obj = getattr(substrate.model, "config", None)
@@ -319,17 +387,41 @@ class CheckpointSurgicalPacker:
                     "max_position_embeddings": substrate.cfg.max_position_embeddings,
                     "vocab_size": substrate.cfg.vocab_size,
                 }
-        patched_cfg = self.patch_hf_config(raw_config)
+        if export_mask is not None:
+            saved_mask = export_mask
+            orig_packer = CheckpointSurgicalPacker(
+                export_mask,
+                surgery_generation=self.surgery_generation,
+                connectome_3d=self.connectome_3d,
+                matryoshka_runtime=self.matryoshka_runtime,
+                pack_format=self.pack_format,
+                pack_group_size=self.pack_group_size,
+                pack_use_hadamard=self.pack_use_hadamard,
+                pack_hadamard_seed=self.pack_hadamard_seed,
+            )
+            orig_packer._last_bitpack_meta = self._last_bitpack_meta
+            patched_cfg = orig_packer.patch_hf_config(raw_config)
+        else:
+            saved_mask = self.mask
+            patched_cfg = self.patch_hf_config(raw_config)
         (dst / "config.json").write_text(json.dumps(patched_cfg, indent=2), encoding="utf-8")
-        self.mask.save_json(dst / "armstrong_laminar_mask.json")
+        saved_mask.save_json(dst / "armstrong_laminar_mask.json")
 
-        total_bytes_after = sum(int(t.numel()) * int(t.element_size()) for t in packed_sd.values())
+        if source_dir is not None:
+            src_path = Path(source_dir)
+            if src_path.is_dir():
+                for fname in ANCILLARY_FILENAMES:
+                    candidate = src_path / fname
+                    if candidate.is_file() and candidate.resolve() != (dst / fname).resolve():
+                        shutil.copy2(candidate, dst / fname)
+
         report = {
             **stats,
             "pack_format": self.pack_format or "unpacked_dense",
             "bytes_before_bitpack": int(bytes_unquant_total),
             "routed_bytes_before_bitpack": int(bytes_unquant_routed),
             "total_bytes_after": int(total_bytes_after),
+            "shard_count": len(shard_files),
             "physical_model_safetensors_bytes": physical_model_bytes,
             "physical_ghost_safetensors_bytes": ghost_bytes,
             "physical_total_safetensors_bytes": physical_model_bytes + ghost_bytes,

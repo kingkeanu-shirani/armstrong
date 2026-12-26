@@ -95,4 +95,18 @@ if [[ "$CHECK_ONLY" -eq 1 || "$#" -eq 0 ]]; then
   exit 0
 fi
 
+# Safely load optional local cloud credentials (chmod 0600, strictly outside git)
+ARMSTRONG_SECRETS_ENV="${ARMSTRONG_SECRETS_ENV:-${HOME}/.config/armstrong/cloud_secrets.env}"
+if [[ -f "${ARMSTRONG_SECRETS_ENV}" ]]; then
+  _sec_mode="$(stat -c '%a' "${ARMSTRONG_SECRETS_ENV}" 2>/dev/null || echo '777')"
+  if [[ "${_sec_mode}" == "600" || "${_sec_mode}" == "400" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "${ARMSTRONG_SECRETS_ENV}"
+    set +a
+  else
+    echo "WARNING: skipping ${ARMSTRONG_SECRETS_ENV} (insecure mode ${_sec_mode}; expected 600)." >&2
+  fi
+fi
+
 "$@"
