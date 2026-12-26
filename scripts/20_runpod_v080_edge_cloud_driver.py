@@ -567,26 +567,36 @@ def build_remote_execution_script(
             f"export HF_HOME='{nvme_cache_dir}'",
             "export HF_XET_HIGH_PERFORMANCE=1",
             "export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
-            "export ARMSTRONG_PURE_RSI_AIRGAP=1",
             f"mkdir -p '{nvme_cache_dir}' /tmp/armstrong_v080_out /tmp/armstrong_v070_src",
             f"cd {shlex.quote(repo_dir)}",
             "export PYTHONPATH=\"${PWD}/src:${PYTHONPATH:-}\"",
+            # System diagnostics + safe dependency bootstrap (never replaces CUDA PyTorch)
+            "python3 -c \"import torch; print(f'TORCH={torch.__version__} CUDA={torch.version.cuda} AVAIL={torch.cuda.is_available()}')\"",
+            "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || true",
+            "free -h || true",
+            "df -h /tmp /workspace || true",
+            "if ! python3 -c \"import transformers.models.qwen3_5_moe, accelerate, safetensors, huggingface_hub, sympy, networkx, pydantic, yaml, tqdm, rich, scipy, z3\" >/dev/null 2>&1; then "
+            "python3 -m pip install --quiet --no-cache-dir --break-system-packages 'transformers>=5.2.0' 'accelerate>=1.4.0' 'safetensors>=0.8.0' 'huggingface_hub>=2.0.0' 'numpy>=2.0.0' 'scipy>=1.14.0' 'sympy>=1.13.3' 'networkx>=3.4' 'pydantic>=2.10.0' 'pyyaml>=6.0.2' 'tqdm>=4.67.0' 'rich>=13.9.0' 'z3-solver>=4.13.0' || "
+            "python3 -m pip install --quiet --no-cache-dir 'transformers>=5.2.0' 'accelerate>=1.4.0' 'safetensors>=0.8.0' 'huggingface_hub>=2.0.0' 'numpy>=2.0.0' 'scipy>=1.14.0' 'sympy>=1.13.3' 'networkx>=3.4' 'pydantic>=2.10.0' 'pyyaml>=6.0.2' 'tqdm>=4.67.0' 'rich>=13.9.0' 'z3-solver>=4.13.0'; "
+            "python3 -m pip install --quiet --no-cache-dir --break-system-packages 'hf_transfer>=0.1.8' >/dev/null 2>&1 || true; "
+            "fi",
+            "python3 -c \"import torch, transformers.models.qwen3_5_moe; assert torch.cuda.is_available(), 'CUDA unavailable after pip bootstrap'\"",
             # >= 45 MB/s NVMe throughput gate
             f"python3 -c \"import time,os; d='{nvme_cache_dir}/.bw_probe'; data=os.urandom(64*1024*1024); s=time.time(); "
             "f=open(d,'wb'); [f.write(data) for _ in range(16)]; f.flush(); os.fsync(f.fileno()); f.close(); "
             "dt=max(time.time()-s,1e-6); mb=1024.0/dt; os.remove(d); print(f'DISK_MB_S={mb:.2f}'); "
             f"assert mb >= {min_throughput_mb_s}, f'NVMe throughput too low: {{mb:.2f}} MB/s'\"",
-            # Pull source v0.7.0 checkpoint
+            # Pull source v0.7.0 checkpoint (pre-airgap)
             f"python3 -c \"import os; from huggingface_hub import snapshot_download; "
             f"snapshot_download('{source_repo}', local_dir='/tmp/armstrong_v070_src', token=os.environ.get('HF_TOKEN'))\"",
-            # Execute scripts/18 end-to-end with Option A physical uint8 bitpack export
-            f"python3 scripts/18_run_v080_neuromorphic_hyper_rsi.py "
+            # Execute scripts/18 end-to-end strictly air-gapped with Option A physical uint8 bitpack export
+            f"ARMSTRONG_PURE_RSI_AIRGAP=1 python3 -u scripts/18_run_v080_neuromorphic_hyper_rsi.py "
             f"--checkpoint-dir /tmp/armstrong_v070_src "
             f"--pack-format '{pack_format}' "
             f"--pack-profile '{pack_profile}' "
             f"--structural-cut gen3 "
             f"--generations {int(generations)} "
-            f"--output-dir /tmp/armstrong_v080_out",
+            f"--output-dir /tmp/armstrong_v080_out 2>&1 | tee /tmp/armstrong_v080_out/run.log",
             # Enforce physical checkpoint byte guard before HF push
             f"python3 -c \"from pathlib import Path; b=sum(p.stat().st_size for p in Path('/tmp/armstrong_v080_out/final_checkpoint').rglob('*') if p.is_file()); "
             f"gb=b/{divisor_expr}; print(f'FINAL_CKPT_BYTES={{b}}'); print(f'FINAL_CKPT_{unit_lbl}={{gb:.4f}}'); "
@@ -627,6 +637,11 @@ def build_live_ssh_remote_runner(
         if int(getattr(info_res, "returncode", 1)) != 0:
             raise RuntimeError(f"runpodctl ssh info failed for {pod_id}: {str(getattr(info_res, 'stderr', ''))[:240]}")
         ssh_info = parse_ssh_info_payload(str(getattr(info_res, "stdout", "") or "{}"))
+        if not ssh_info.get("key_path"):
+            for cand_key in (Path.home() / ".runpod" / "ssh" / "runpodctl-ssh-key", Path.home() / ".ssh" / "armstrong_runpod"):
+                if cand_key.is_file():
+                    ssh_info["key_path"] = str(cand_key)
+                    break
         remote_target = f"{ssh_info['user']}@{ssh_info['host']}"
 
         with tempfile.TemporaryDirectory(prefix="armstrong_bundle_") as td:
@@ -665,38 +680,45 @@ def build_live_ssh_remote_runner(
             raise RuntimeError("Remote token/repo bootstrap failed (stderr redacted for secret safety).")
 
         # 3. Execute monitored remote script inside runtime cost watchdog
+        local_output_dir.mkdir(parents=True, exist_ok=True)
+        pulled_reports: List[str] = []
+
+        def _pull_small_reports() -> None:
+            for fname in ("v080_hyper_compact_report.json", "v080_hyper_compact_summary.md", "sentinel_ghost_thresholds.json", "run.log"):
+                dst = local_output_dir / fname
+                try:
+                    scp_dn = build_scp_command(ssh_info, f"{remote_target}:/tmp/armstrong_v080_out/{fname}", str(dst))
+                    d_res = subprocess_run(scp_dn, capture_output=True, text=True, check=False, timeout=90)
+                    if int(getattr(d_res, "returncode", 1)) == 0 and dst.is_file():
+                        if filter_report_files_for_sync([dst]):
+                            if str(dst) not in pulled_reports:
+                                pulled_reports.append(str(dst))
+                        else:
+                            dst.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
         try:
             exec_res = subprocess_run(
                 build_ssh_command(ssh_info, f"bash -c {shlex.quote(remote_script)}"),
                 capture_output=True, text=True, check=False, timeout=int(max_runtime_sec),
             )
         finally:
-            # Always shred remote token file even on timeout/failure
+            # Always shred remote token file and pull available < 5 MB logs/reports even on failure
             subprocess_run(
                 build_ssh_command(ssh_info, f"rm -f {shlex.quote(remote_token_file)}"),
                 capture_output=True, text=True, check=False, timeout=30,
             )
+            _pull_small_reports()
 
         out_txt = str(getattr(exec_res, "stdout", "") or "")
+        err_txt = str(getattr(exec_res, "stderr", "") or "")
         if int(getattr(exec_res, "returncode", 1)) != 0:
-            err_tail = str(getattr(exec_res, "stderr", "") or "")[-400:]
-            raise RuntimeError(f"Remote execution failed (rc={exec_res.returncode}): {err_tail}")
+            diag_tail = (err_txt + "\n" + out_txt)[-600:]
+            raise RuntimeError(f"Remote execution failed (rc={exec_res.returncode}): {diag_tail}")
 
         m_bytes = re.search(r"FINAL_CKPT_BYTES=(\d+)", out_txt)
         final_bytes = int(m_bytes.group(1)) if m_bytes else 0
-
-        # 4. Pull < 5 MB summary reports only (zero weights)
-        local_output_dir.mkdir(parents=True, exist_ok=True)
-        pulled_reports: List[str] = []
-        for fname in ("v080_hyper_compact_report.json", "v080_hyper_compact_summary.md", "sentinel_ghost_thresholds.json"):
-            dst = local_output_dir / fname
-            scp_dn = build_scp_command(ssh_info, f"{remote_target}:/tmp/armstrong_v080_out/{fname}", str(dst))
-            d_res = subprocess_run(scp_dn, capture_output=True, text=True, check=False, timeout=90)
-            if int(getattr(d_res, "returncode", 1)) == 0 and dst.is_file():
-                if filter_report_files_for_sync([dst]):
-                    pulled_reports.append(str(dst))
-                else:
-                    dst.unlink(missing_ok=True)
 
         return {
             "pod_id": pod_id,

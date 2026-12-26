@@ -22,6 +22,7 @@ import argparse
 import ast
 import copy
 from datetime import datetime, timezone
+import gc
 import importlib.util
 import json
 import math
@@ -1331,6 +1332,13 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
     val_manifest = push_mod.validate_checkpoint_dir(final_ckpt_dir)
 
     # (d) Cold reload from <output-dir>/final_checkpoint via CorticalSubstrate.from_pruned_checkpoint
+    # Free pre-pack GPU/CPU substrate first so 80 GB GPUs never hold both dense & packed models.
+    orig_mtp_keys = set((getattr(substrate, "preserved_mtp_state_dict", None) or {}).keys())
+    del substrate
+    gc.collect()
+    if use_cuda:
+        torch.cuda.empty_cache()
+
     reloaded = CorticalSubstrate.from_pruned_checkpoint(
         final_ckpt_dir,
         device_map="auto" if use_cuda else "cpu",
@@ -1348,7 +1356,6 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
             mtp_top1 = float((lg.argmax(dim=-1) == mtp.argmax(dim=-1)).float().mean().item())
         else:
             mtp_mode = "preserved_safetensors"
-            orig_mtp_keys = set((getattr(substrate, "preserved_mtp_state_dict", None) or {}).keys())
             rel_mtp_keys = set((getattr(reloaded, "preserved_mtp_state_dict", None) or {}).keys())
             if orig_mtp_keys == rel_mtp_keys:
                 mtp_top1 = 1.0
