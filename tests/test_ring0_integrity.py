@@ -509,6 +509,38 @@ class TestBlindPromotionGateAndRedaction(unittest.TestCase):
             self.assertIn("ece_degraded", verdict_ece.rejection_reason)
             self.assertAlmostEqual(verdict_ece.ece, 1.0, places=6)
 
+    def test_frontier_difficulty_zero_overlap_oracle_and_mismatch_guard(self) -> None:
+        # 4-Seed Wall enforced on frontier tier
+        with self.assertRaises(ValueError):
+            generate_gauntlet_tasks(seed=1969, difficulty="frontier")
+        with self.assertRaises(PermissionError):
+            generate_gauntlet_tasks(seed=2029, difficulty="frontier")
+
+        # Zero cross-seed overlap on frontier tier
+        ov = verify_zero_split_overlap(
+            seeds=(1969, 2027, 2028, 2029, 2030), per_track=8, sub_seed=0, difficulty="frontier"
+        )
+        self.assertTrue(ov.zero_overlap)
+        self.assertEqual(ov.overlap_count, 0)
+
+        # Oracle solves 100% of frontier tasks
+        oracle = _make_oracle_solver()
+        rep_f = evaluate_gauntlet(oracle, seed=OPEN_DEV_SEED, per_track=8, difficulty="frontier")
+        self.assertEqual(rep_f.difficulty, "frontier")
+        self.assertEqual(rep_f.total_passed, 48)
+        self.assertAlmostEqual(rep_f.composite_score, 1.0, places=6)
+
+        # Ring0Evaluator rejects mismatched incumbent vs candidate difficulty
+        evaluator = Ring0Evaluator(repo_root=REPO_ROOT, per_track=2)
+        base_std = evaluator.measure_incumbent_baseline(oracle, difficulty="standard")
+        with self.assertRaises(ValueError):
+            evaluator.evaluate_blind_promotion(
+                candidate_solver=oracle,
+                incumbent=base_std,
+                run_pytest=False,
+                difficulty="frontier",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

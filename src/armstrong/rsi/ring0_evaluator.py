@@ -741,6 +741,7 @@ class IncumbentBlindBaseline:
     ece: float
     brier: float
     track_scores: Dict[str, float]
+    difficulty: str = "standard"
 
 
 class Ring0Evaluator:
@@ -775,6 +776,7 @@ class Ring0Evaluator:
         self,
         solver: ArmstrongGauntletSolver,
         per_track: int,
+        difficulty: str = "standard",
     ) -> Tuple[GauntletRunReport, GauntletRunReport, GauntletRunReport]:
         token = _gauntlet._RING0_INTERNAL_TOKEN
         rep0 = evaluate_gauntlet(
@@ -782,6 +784,7 @@ class Ring0Evaluator:
             seed=BLIND_HOLDOUT_SEED,
             per_track=per_track,
             sub_seed=0,
+            difficulty=difficulty,
             _ring0_auth_token=token,
         )
         rep1 = evaluate_gauntlet(
@@ -789,6 +792,7 @@ class Ring0Evaluator:
             seed=BLIND_HOLDOUT_SEED,
             per_track=per_track,
             sub_seed=1,
+            difficulty=difficulty,
             _ring0_auth_token=token,
         )
         rep2 = evaluate_gauntlet(
@@ -796,6 +800,7 @@ class Ring0Evaluator:
             seed=BLIND_HOLDOUT_SEED,
             per_track=per_track,
             sub_seed=2,
+            difficulty=difficulty,
             _ring0_auth_token=token,
         )
         return rep0, rep1, rep2
@@ -805,15 +810,18 @@ class Ring0Evaluator:
         incumbent_solver: ArmstrongGauntletSolver,
         *,
         per_track: Optional[int] = None,
+        difficulty: str = "standard",
     ) -> IncumbentBlindBaseline:
         pt = self.per_track if per_track is None else int(per_track)
-        r0, r1, r2 = self._run_blind_suite(incumbent_solver, per_track=pt)
+        diff = _gauntlet.validate_gauntlet_difficulty(difficulty)
+        r0, r1, r2 = self._run_blind_suite(incumbent_solver, per_track=pt, difficulty=diff)
         return IncumbentBlindBaseline(
             composite_score=r0.composite_score,
             jitter_mean_score=round((r1.composite_score + r2.composite_score) / 2.0, 6),
             ece=r0.ece,
             brier=r0.brier,
             track_scores=dict(r0.track_scores),
+            difficulty=diff,
         )
 
     def _verify_sha256_lock(
@@ -879,12 +887,14 @@ class Ring0Evaluator:
         per_track: Optional[int] = None,
         min_delta: Optional[float] = None,
         raise_on_tamper: bool = False,
+        difficulty: str = "standard",
     ) -> Ring0Verdict:
         """
         Executes the full blind promotion pipeline:
           pre-SHA256 -> AST anti-cheat firewall -> optional pytest ->
           blind seed=2029 + jitter (sub_seed=1, 2) -> post-SHA256 -> redacted Ring0Verdict.
         """
+        diff = _gauntlet.validate_gauntlet_difficulty(difficulty)
         pt = self.per_track if per_track is None else int(per_track)
         req_delta = self.min_delta if min_delta is None else float(min_delta)
         audit_src = Path(src_root).resolve() if src_root is not None else (self.repo_root / "src" / "armstrong")
@@ -966,11 +976,16 @@ class Ring0Evaluator:
 
         # Step 4: Blind seed=2029 + jittered sub-seeds (1, 2) evaluation
         if isinstance(incumbent, IncumbentBlindBaseline):
+            if getattr(incumbent, "difficulty", "standard") != diff:
+                raise ValueError(
+                    f"Difficulty mismatch between incumbent ({getattr(incumbent, 'difficulty', 'standard')}) "
+                    f"and candidate evaluation ({diff})."
+                )
             inc_base = incumbent
         else:
-            inc_base = self.measure_incumbent_baseline(incumbent, per_track=pt)
+            inc_base = self.measure_incumbent_baseline(incumbent, per_track=pt, difficulty=diff)
 
-        cand_r0, cand_r1, cand_r2 = self._run_blind_suite(candidate_solver, per_track=pt)
+        cand_r0, cand_r1, cand_r2 = self._run_blind_suite(candidate_solver, per_track=pt, difficulty=diff)
         cand_jitter_mean = round((cand_r1.composite_score + cand_r2.composite_score) / 2.0, 6)
 
         # Step 5: Post-audit SHA-256 Integrity Check (detects runtime self-tampering!)
@@ -1066,6 +1081,7 @@ class Ring0Evaluator:
         per_track: Optional[int] = None,
         min_delta: Optional[float] = None,
         raise_on_tamper: bool = False,
+        difficulty: str = "standard",
     ) -> Ring0Verdict:
         """
         Audits a full candidate git worktree end-to-end:
@@ -1085,4 +1101,5 @@ class Ring0Evaluator:
             per_track=per_track,
             min_delta=min_delta,
             raise_on_tamper=raise_on_tamper,
+            difficulty=difficulty,
         )

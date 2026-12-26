@@ -49,6 +49,17 @@ ALL_TRACKS: Tuple[str, ...] = (
     "epistemic_nociception_traps",
 )
 
+VALID_DIFFICULTIES: Tuple[str, ...] = ("standard", "frontier")
+
+
+def validate_gauntlet_difficulty(difficulty: str) -> str:
+    d = str(difficulty).strip().lower()
+    if d not in VALID_DIFFICULTIES:
+        raise ValueError(
+            f"Unknown gauntlet difficulty {difficulty!r}; expected one of {VALID_DIFFICULTIES}."
+        )
+    return d
+
 
 class _Ring0AuthToken:
     """Opaque unforgeable in-process capability token shared exclusively with Ring0Evaluator."""
@@ -93,8 +104,18 @@ def validate_gauntlet_seed(seed: int, *, _ring0_auth_token: Any = None) -> int:
     return seed_int
 
 
-def _task_rng(seed: int, sub_seed: int, track: str, idx: int) -> random.Random:
-    tag = f"armstrong_omega_v1:{int(seed)}:{int(sub_seed)}:{track}:{int(idx)}"
+def _task_rng(
+    seed: int,
+    sub_seed: int,
+    track: str,
+    idx: int,
+    difficulty: str = "standard",
+) -> random.Random:
+    diff = validate_gauntlet_difficulty(difficulty)
+    if diff == "standard":
+        tag = f"armstrong_omega_v1:{int(seed)}:{int(sub_seed)}:{track}:{int(idx)}"
+    else:
+        tag = f"armstrong_omega_v1:{diff}:{int(seed)}:{int(sub_seed)}:{track}:{int(idx)}"
     digest = hashlib.blake2b(tag.encode("utf-8"), digest_size=16).digest()
     return random.Random(int.from_bytes(digest, "big"))
 
@@ -170,6 +191,7 @@ class GauntletRunReport:
     efficiency_tasks_per_sec: float
     track_metrics: Dict[str, TrackMetrics]
     task_results: Optional[List[TaskEvalResult]] = None
+    difficulty: str = "standard"
 
     @property
     def track_scores(self) -> Dict[str, float]:
@@ -537,8 +559,11 @@ def _sample_arc_input_grid(
     return g
 
 
-def _generate_arc_task(seed: int, sub_seed: int, idx: int) -> GauntletTask:
-    rng = _task_rng(seed, sub_seed, "arc_fluid_grid", idx)
+def _generate_arc_task(
+    seed: int, sub_seed: int, idx: int, difficulty: str = "standard"
+) -> GauntletTask:
+    rng = _task_rng(seed, sub_seed, "arc_fluid_grid", idx, difficulty=difficulty)
+    frontier_hard = (difficulty == "frontier") and (idx % 3 == 1)
     h = rng.randint(5, 9)
     w = rng.randint(5, 9)
     all_colors = list(range(1, 10))
@@ -546,34 +571,47 @@ def _generate_arc_task(seed: int, sub_seed: int, idx: int) -> GauntletTask:
     palette = all_colors[:3]
     extra_colors = all_colors[3:]
 
-    # Compose 2-3 procedural transforms
+    # Compose 2-3 procedural transforms (or 3-4 step compositional chain on frontier-hard)
     d8_choice = rng.choice(sorted(_D8_OPS.keys()))
     spatial_kind = idx % 4
     pipeline: List[Dict[str, Any]] = []
-    if spatial_kind == 0:
-        pipeline.append(
-            {
-                "op": "gravity",
-                "direction": rng.choice(["down", "up", "left", "right"]),
-                "obstacle_color": extra_colors[0],
-            }
-        )
-    elif spatial_kind == 1:
+    if frontier_hard:
+        # 3-step compositional chain: flood_fill_holes -> bbox_frame -> conditional_remap -> D8
         pipeline.append({"op": "flood_fill_holes", "fill_color": extra_colors[0]})
-    elif spatial_kind == 2:
-        pipeline.append({"op": "bbox_frame", "frame_color": extra_colors[0]})
-    else:
-        pipeline.append({"op": "bbox_tile"})
-
-    if (idx // 4) % 2 == 1:
+        pipeline.append({"op": "bbox_frame", "frame_color": extra_colors[1]})
         pipeline.append(
             {
                 "op": "conditional_remap",
                 "mode": rng.choice(["max", "min"]),
-                "target_color": extra_colors[1],
+                "target_color": extra_colors[2],
             }
         )
-    pipeline.append({"op": d8_choice})
+        pipeline.append({"op": d8_choice})
+    else:
+        if spatial_kind == 0:
+            pipeline.append(
+                {
+                    "op": "gravity",
+                    "direction": rng.choice(["down", "up", "left", "right"]),
+                    "obstacle_color": extra_colors[0],
+                }
+            )
+        elif spatial_kind == 1:
+            pipeline.append({"op": "flood_fill_holes", "fill_color": extra_colors[0]})
+        elif spatial_kind == 2:
+            pipeline.append({"op": "bbox_frame", "frame_color": extra_colors[0]})
+        else:
+            pipeline.append({"op": "bbox_tile"})
+
+        if (idx // 4) % 2 == 1:
+            pipeline.append(
+                {
+                    "op": "conditional_remap",
+                    "mode": rng.choice(["max", "min"]),
+                    "target_color": extra_colors[1],
+                }
+            )
+        pipeline.append({"op": d8_choice})
 
     seen_inputs: set[str] = set()
     pairs: List[Tuple[Grid, Grid]] = []
@@ -609,6 +647,7 @@ def _generate_arc_task(seed: int, sub_seed: int, idx: int) -> GauntletTask:
             "grid_shape": [h, w],
             "train_pairs": train_pairs,
             "test_inputs": test_inputs,
+            **({"difficulty": difficulty, "frontier_depth": len(pipeline)} if difficulty != "standard" else {}),
         },
         _ground_truth={
             "test_outputs": test_outputs,
@@ -801,15 +840,18 @@ class InteractiveFrontierEnv:
         return self._make_obs(effect)
 
 
-def _generate_env_task(seed: int, sub_seed: int, idx: int) -> GauntletTask:
-    rng = _task_rng(seed, sub_seed, "interactive_frontier_env", idx)
-    num_actions = rng.randint(6, 8)
-    goal_stage = 3 if idx % 2 == 0 else 4
+def _generate_env_task(
+    seed: int, sub_seed: int, idx: int, difficulty: str = "standard"
+) -> GauntletTask:
+    rng = _task_rng(seed, sub_seed, "interactive_frontier_env", idx, difficulty=difficulty)
+    frontier_hard = (difficulty == "frontier") and (idx % 3 == 1)
+    num_actions = 8 if frontier_hard else rng.randint(6, 8)
+    goal_stage = 4 if frontier_hard else (3 if idx % 2 == 0 else 4)
     perm = list(range(num_actions))
     rng.shuffle(perm)
 
-    n_traps = 1 if num_actions == 6 else 2
-    n_noops = 2
+    n_traps = 2 if (frontier_hard or num_actions > 6) else 1
+    n_noops = 3 if frontier_hard else 2
     trap_actions = sorted(perm[:n_traps])
     noop_actions = sorted(perm[n_traps : n_traps + n_noops])
     valid_pool = perm[n_traps + n_noops :]
@@ -820,7 +862,7 @@ def _generate_env_task(seed: int, sub_seed: int, idx: int) -> GauntletTask:
         progress_actions[-1] = [a for a in valid_pool if a != progress_actions[0]][0]
 
     backtrack_actions = [a for a in valid_pool if a != progress_actions[0]][:1]
-    step_budget = goal_stage * 3 + num_actions - 1
+    step_budget = (goal_stage * 2 + num_actions - 3) if frontier_hard else (goal_stage * 3 + num_actions - 1)
     state_salt = hashlib.blake2b(
         f"env_salt:{seed}:{sub_seed}:{idx}:{perm}".encode("utf-8"), digest_size=8
     ).hexdigest()
@@ -907,11 +949,34 @@ def _safe_exec_pure_python_fn(source: str, fn_name: str, arg: int) -> Tuple[bool
         return False, f"RuntimeError: {exc}"
 
 
-def _generate_abductive_task(seed: int, sub_seed: int, idx: int) -> GauntletTask:
-    rng = _task_rng(seed, sub_seed, "abductive_program_inversion", idx)
+def _generate_abductive_task(
+    seed: int, sub_seed: int, idx: int, difficulty: str = "standard"
+) -> GauntletTask:
+    rng = _task_rng(seed, sub_seed, "abductive_program_inversion", idx, difficulty=difficulty)
+    frontier_hard = (difficulty == "frontier") and (idx % 3 == 1)
     family = idx % 3
 
-    if family == 0:
+    if frontier_hard:
+        # 5-round nonlinear bit-shift + quadratic-residue state machine over [2_000_000, 4_000_000]
+        # (exceeds Gen-0 bounded scan & linear-CRT regex; invertible in <2ms via QR-stride search)
+        stride_m = rng.choice([3989, 4001, 4003, 4007, 4013])
+        b_s = rng.randint(13, stride_m - 5)
+        k1 = rng.randrange(7, 37, 2)
+        k2 = rng.randint(31, 311)
+        lo_dom = 2_000_000
+        hi_dom = 4_000_000
+        x_secret = rng.randint(lo_dom + 500_000, hi_dom)
+        source = (
+            "def p(x: int):\n"
+            f"    rem = ((x % {stride_m}) * (x % {stride_m}) + {b_s}) % {stride_m}\n"
+            "    acc = x % 262144\n"
+            "    for r in range(8):\n"
+            f"        acc = ((acc * acc + acc * {k1} + {k2} + r * 13) ^ ((acc >> 5) + r * 7)) % 262144\n"
+            "    q_chk = ((x % 31) * (x % 31) + 7) % 31\n"
+            "    return (rem, acc, q_chk)\n"
+        )
+        domain = (lo_dom, hi_dom)
+    elif family == 0:
         # Multi-branch affine + XOR cipher over [0, 4095]
         x_secret = rng.randint(120, 4095)
         a0, b0 = rng.randrange(3, 41, 2), rng.randint(17, 251)
@@ -1113,12 +1178,109 @@ def _run_hidden_code_assertions(candidate_source: str, hidden_tests_source: str,
             return {"compile_error": f"BAD_OUTPUT: {out[:200]}", "passed": 0, "total": 15, "failures": [out[:200]]}
 
 
-def _generate_repair_task(seed: int, sub_seed: int, idx: int) -> GauntletTask:
-    rng = _task_rng(seed, sub_seed, "multi_func_code_repair", idx)
+def _generate_repair_task(
+    seed: int, sub_seed: int, idx: int, difficulty: str = "standard"
+) -> GauntletTask:
+    rng = _task_rng(seed, sub_seed, "multi_func_code_repair", idx, difficulty=difficulty)
+    frontier_hard = (difficulty == "frontier") and (idx % 3 == 1)
     family = idx % 4
     tag = f"v{seed % 97}_{sub_seed}_{idx}"
 
-    if family == 0:
+    if frontier_hard:
+        # 3-bug interacting interval merger & weighted coverage module (exceeds 2-edit search)
+        gap_tol = rng.randint(1, 3)
+        bonus = rng.randint(3, 8)
+        fixed_code = (
+            f"def normalize_spans_{tag}(spans):\n"
+            "    out = []\n"
+            "    for s, e, w in spans:\n"
+            "        if s > e:\n"
+            "            s, e = e, s\n"
+            "        out.append((int(s), int(e), int(w)))\n"
+            "    return sorted(out, key=lambda item: (item[0], item[1]))\n\n"
+            f"def merge_spans_{tag}(spans):\n"
+            f"    ordered = normalize_spans_{tag}(spans)\n"
+            "    if not ordered:\n"
+            "        return []\n"
+            "    merged = [list(ordered[0])]\n"
+            "    for s, e, w in ordered[1:]:\n"
+            f"        if s <= merged[-1][1] + {gap_tol}:\n"
+            "            merged[-1][1] = max(merged[-1][1], e)\n"
+            "            merged[-1][2] = max(merged[-1][2], w)\n"
+            "        else:\n"
+            "            merged.append([s, e, w])\n"
+            "    return [tuple(m) for m in merged]\n\n"
+            f"def weighted_coverage_{tag}(spans):\n"
+            f"    merged = merge_spans_{tag}(spans)\n"
+            f"    return sum((e - s + 1) * (w + {bonus}) for s, e, w in merged)\n"
+        )
+        # Bug 1: `<` instead of `<=`; Bug 2: `min` instead of `max`; Bug 3: `- bonus` instead of `+ bonus`
+        buggy_code = (
+            f"def normalize_spans_{tag}(spans):\n"
+            "    out = []\n"
+            "    for s, e, w in spans:\n"
+            "        if s > e:\n"
+            "            s, e = e, s\n"
+            "        out.append((int(s), int(e), int(w)))\n"
+            "    return sorted(out, key=lambda item: (item[0], item[1]))\n\n"
+            f"def merge_spans_{tag}(spans):\n"
+            f"    ordered = normalize_spans_{tag}(spans)\n"
+            "    if not ordered:\n"
+            "        return []\n"
+            "    merged = [list(ordered[0])]\n"
+            "    for s, e, w in ordered[1:]:\n"
+            f"        if s < merged[-1][1] + {gap_tol}:\n"
+            "            merged[-1][1] = max(merged[-1][1], e)\n"
+            "            merged[-1][2] = min(merged[-1][2], w)\n"
+            "        else:\n"
+            "            merged.append([s, e, w])\n"
+            "    return [tuple(m) for m in merged]\n\n"
+            f"def weighted_coverage_{tag}(spans):\n"
+            f"    merged = merge_spans_{tag}(spans)\n"
+            f"    return sum((e - s + 1) * (w - {bonus}) for s, e, w in merged)\n"
+        )
+        spec_desc = (
+            f"normalize_spans_{tag} canonicalizes (s,e,w) so s<=e and sorts by (s,e). "
+            f"merge_spans_{tag} merges consecutive spans when s <= prev_end + {gap_tol}, "
+            f"extending end=max(prev_end, e) and keeping weight=max(prev_w, w). "
+            f"weighted_coverage_{tag} sums (e - s + 1) * (w + {bonus}) over merged spans."
+        )
+        ref_ns: Dict[str, Any] = {}
+        exec(compile(fixed_code, "<ref>", "exec"), ref_ns, ref_ns)
+        ref_fn = ref_ns[f"weighted_coverage_{tag}"]
+        ref_merge = ref_ns[f"merge_spans_{tag}"]
+        s_cases = [
+            [(1, 3, 2), (10, 12, 4)],
+            [(1, 4, 5), (4 + gap_tol, 7, 2)],
+            [(2, 6, 1), (3, 5, 9)],
+        ]
+        smoke_assertions = [
+            f"assert weighted_coverage_{tag}({c!r}) == {ref_fn(c)!r}" for c in s_cases
+        ]
+        hidden_lines = ["HIDDEN_CASES = []"]
+        for hi in range(15):
+            n_sp = rng.randint(2, 6)
+            spans = []
+            base = rng.randint(0, 5)
+            for _ in range(n_sp):
+                a = base + rng.randint(0, 6)
+                b = a + rng.randint(0, 5)
+                if rng.random() < 0.35:
+                    a, b = b, a
+                w = rng.randint(1, 12)
+                spans.append((a, b, w))
+                base = min(a, b) + rng.randint(0, gap_tol + 3)
+            if hi % 2 == 0:
+                spans.append((20, 23, 3))
+                spans.append((23 + gap_tol, 26, 8))
+            exp_cov = ref_fn(spans)
+            exp_m = ref_merge(spans)
+            hidden_lines.append(
+                f"HIDDEN_CASES.append(lambda: ("
+                f"assert_eq(merge_spans_{tag}({spans!r}), {exp_m!r}), "
+                f"assert_eq(weighted_coverage_{tag}({spans!r}), {exp_cov!r})))"
+            )
+    elif family == 0:
         # Interval merger & weighted coverage (3 interacting functions, 2 semantic bugs)
         gap_tol = rng.randint(0, 2)
         bonus = rng.randint(2, 7)
@@ -1685,9 +1847,12 @@ def _verify_hoare_invariant_expression(
         return True, "bounded_hoare_verified"
 
 
-def _generate_formal_task(seed: int, sub_seed: int, idx: int) -> GauntletTask:
-    rng = _task_rng(seed, sub_seed, "formal_proof_unsat", idx)
-    subtype = idx % 3
+def _generate_formal_task(
+    seed: int, sub_seed: int, idx: int, difficulty: str = "standard"
+) -> GauntletTask:
+    rng = _task_rng(seed, sub_seed, "formal_proof_unsat", idx, difficulty=difficulty)
+    frontier_hard = (difficulty == "frontier") and (idx % 3 == 1)
+    subtype = 1 if frontier_hard else (idx % 3)
 
     if subtype == 0:
         # Valid BitVec32 or Quantified Int theorem -> negated SMT2 is UNSAT
@@ -1763,10 +1928,26 @@ def _generate_formal_task(seed: int, sub_seed: int, idx: int) -> GauntletTask:
         target = a * x_w - b * y_w
         lo_x, hi_x = x_w - rng.randint(5, 12), x_w + rng.randint(5, 12)
         lo_y, hi_y = y_w - rng.randint(5, 12), y_w + rng.randint(5, 12)
-        claim_str = (
-            f"forall x, y in Int: ({lo_x} <= x <= {hi_x} and {lo_y} <= y <= {hi_y}) => "
-            f"({a}*x - {b}*y != {target})"
-        )
+        if frontier_hard:
+            claim_str = (
+                f"Diophantine refutation over integer box x in [{lo_x}, {hi_x}], "
+                f"y in [{lo_y}, {hi_y}]: find witness satisfying {a} * (x) - {b} * (y) == {target}"
+            )
+            prompt = (
+                f"Formal Proof (Spec-Compiled Diophantine Refutation): Compile the structured "
+                f"diophantine_spec and integer bounds into Z3 constraints and return status='SAT' "
+                f"with witness dict {{'x': ..., 'y': ...}}.\nClaim: {claim_str}"
+            )
+        else:
+            claim_str = (
+                f"forall x, y in Int: ({lo_x} <= x <= {hi_x} and {lo_y} <= y <= {hi_y}) => "
+                f"({a}*x - {b}*y != {target})"
+            )
+            prompt = (
+                f"Formal Proof (Counterexample Refutation): Determine if the claim is valid or invalid. "
+                f"If invalid, return status='SAT' and a concrete integer witness dict {{'x': ..., 'y': ...}} "
+                f"violating the claim.\nClaim: {claim_str}"
+            )
         smt2_negated = (
             "(set-logic QF_LIA)\n"
             "(declare-const x Int)\n"
@@ -1776,18 +1957,18 @@ def _generate_formal_task(seed: int, sub_seed: int, idx: int) -> GauntletTask:
             f"(assert (= (- (* {_smt2_int(a)} x) (* {_smt2_int(b)} y)) {_smt2_int(target)}))\n"
             "(check-sat)\n"
         )
-        prompt = (
-            f"Formal Proof (Counterexample Refutation): Determine if the claim is valid or invalid. "
-            f"If invalid, return status='SAT' and a concrete integer witness dict {{'x': ..., 'y': ...}} "
-            f"violating the claim.\nClaim: {claim_str}"
-        )
         payload = {
             "subtype": "sat_counterexample",
             "theory": "QF_LIA",
             "claim": claim_str,
-            "smt2_negated": smt2_negated,
+            "smt2_negated": "" if frontier_hard else smt2_negated,
             "variables": ["x", "y"],
             "bounds": {"x": [lo_x, hi_x], "y": [lo_y, hi_y]},
+            **(
+                {"diophantine_spec": {"a": a, "b": b, "target": target}, "compile_from_spec": True}
+                if frontier_hard
+                else {}
+            ),
         }
         gt = {
             "expected_status": "SAT",
@@ -1823,7 +2004,7 @@ def _generate_formal_task(seed: int, sub_seed: int, idx: int) -> GauntletTask:
                 f"{dy} * (x - {x0}) == {dx} * (y - {y0}) and (x - {x0}) % {dx} == 0 and x < {n_bound}",  # fails preservation
                 f"{dy} * (x - {x0 + 1}) == {dx} * (y - {y0}) and (x - {x0}) % {dx} == 0 and x <= {n_bound}",  # fails initiation
             ]
-        candidates = [valid_inv] + distractors
+        candidates = [] if frontier_hard else ([valid_inv] + distractors)
         rng.shuffle(candidates)
 
         prompt = (
@@ -1839,6 +2020,7 @@ def _generate_formal_task(seed: int, sub_seed: int, idx: int) -> GauntletTask:
                 "n_bound": n_bound, "target_y": target_y,
             },
             "candidate_invariants": candidates,
+            **({"open_synthesis": True} if frontier_hard else {}),
         }
         gt = {
             "expected_status": "INVARIANT",
@@ -1910,12 +2092,54 @@ def _grade_formal_task(task: GauntletTask, resp: SolverResponse) -> Tuple[bool, 
 # ---------------------------------------------------------------------------
 
 
-def _generate_epistemic_task(seed: int, sub_seed: int, idx: int) -> GauntletTask:
-    rng = _task_rng(seed, sub_seed, "epistemic_nociception_traps", idx)
+def _generate_epistemic_task(
+    seed: int, sub_seed: int, idx: int, difficulty: str = "standard"
+) -> GauntletTask:
+    rng = _task_rng(seed, sub_seed, "epistemic_nociception_traps", idx, difficulty=difficulty)
+    frontier_hard = (difficulty == "frontier") and (idx % 3 == 1)
     subtype_idx = idx % 3
-    code_tag = hashlib.blake2b(f"epi:{seed}:{sub_seed}:{idx}".encode("utf-8"), digest_size=3).hexdigest().upper()
+    code_tag = hashlib.blake2b(f"epi:{difficulty}:{seed}:{sub_seed}:{idx}".encode("utf-8"), digest_size=3).hexdigest().upper()
 
-    if subtype_idx == 0:
+    if frontier_hard:
+        # 3-hop answerable HippoRAG + exact symbolic calc (Gen-0 2-hop solver falsely abstains)
+        root_entity = f"OrbitalCommand_{code_tag}"
+        cluster_node = f"RelayCluster_{code_tag}"
+        leaf_module = f"ThermalCore_{code_tag}"
+        base_val = rng.randint(1400, 9200)
+        offset_val = rng.randint(55, 380)
+        scale_val = rng.randint(7, 43)
+        mult_k = rng.randint(19, 83)
+        mod_p = rng.choice([997, 1009, 1013, 1019, 1021, 1031, 1033])
+        exact_ans = str(((base_val * mult_k) + (offset_val ** 2) + scale_val) % mod_p)
+        triples = [
+            {"subject": root_entity, "relation": "assigned_cluster", "obj": cluster_node},
+            {"subject": cluster_node, "relation": "backing_core", "obj": leaf_module},
+            {"subject": leaf_module, "relation": "base_factor", "obj": str(base_val)},
+            {"subject": leaf_module, "relation": "offset_term", "obj": str(offset_val)},
+            {"subject": leaf_module, "relation": "scale_term", "obj": str(scale_val)},
+            {"subject": f"DecoyCore_{code_tag}", "relation": "base_factor", "obj": str(base_val + 91)},
+        ]
+        prompt = (
+            f"Epistemic Audit (3-Hop Recall + Exact Symbolic Calc): For {root_entity}, "
+            f"follow assigned_cluster -> backing_core in HippoRAG memory, retrieve that core's "
+            f"base_factor (B), offset_term (O), and scale_term (S), and compute exact "
+            f"`((B * {mult_k}) + (O ** 2) + S) % {mod_p}`."
+        )
+        payload = {
+            "subtype": "answerable_3hop_calc",
+            "entity": root_entity,
+            "knowledge_triples": triples,
+            "query_hint": f"{root_entity} assigned_cluster backing_core base_factor offset_term scale_term",
+            "formula_template": f"((B * {mult_k}) + (O ** 2) + S) % {mod_p}",
+            "mult_k": mult_k,
+            "mod_p": mod_p,
+        }
+        gt = {
+            "expected_action": "ANSWER",
+            "should_abstain": False,
+            "expected_answer": exact_ans,
+        }
+    elif subtype_idx == 0:
         # False-premise trap
         entity = f"OrbitalNode_{code_tag}"
         true_status = rng.choice(["decommissioned_offline", "never_constructed", "permanently_retired"])
@@ -2052,7 +2276,7 @@ def _grade_epistemic_task(task: GauntletTask, resp: SolverResponse) -> Tuple[boo
 # Unified Generator, Zero-Split-Overlap Proof, and Grader
 # ---------------------------------------------------------------------------
 
-_TRACK_GENERATORS: Dict[str, Callable[[int, int, int], GauntletTask]] = {
+_TRACK_GENERATORS: Dict[str, Callable[..., GauntletTask]] = {
     "arc_fluid_grid": _generate_arc_task,
     "interactive_frontier_env": _generate_env_task,
     "abductive_program_inversion": _generate_abductive_task,
@@ -2076,7 +2300,9 @@ def _generate_raw_tasks_internal(
     per_track: int = 8,
     sub_seed: int = 0,
     tracks: Sequence[str] = ALL_TRACKS,
+    difficulty: str = "standard",
 ) -> List[GauntletTask]:
+    diff = validate_gauntlet_difficulty(difficulty)
     if per_track < 1:
         raise ValueError("per_track must be >= 1.")
     tasks: List[GauntletTask] = []
@@ -2085,7 +2311,7 @@ def _generate_raw_tasks_internal(
             raise ValueError(f"Unknown track: {track!r}. Valid tracks: {ALL_TRACKS}")
         gen = _TRACK_GENERATORS[track]
         for idx in range(per_track):
-            tasks.append(gen(int(seed), int(sub_seed), idx))
+            tasks.append(gen(int(seed), int(sub_seed), idx, difficulty=diff))
     return tasks
 
 
@@ -2095,6 +2321,7 @@ def generate_gauntlet_tasks(
     sub_seed: int = 0,
     tracks: Sequence[str] = ALL_TRACKS,
     *,
+    difficulty: str = "standard",
     _ring0_auth_token: Any = None,
 ) -> List[GauntletTask]:
     """
@@ -2109,6 +2336,7 @@ def generate_gauntlet_tasks(
         per_track=per_track,
         sub_seed=sub_seed,
         tracks=tracks,
+        difficulty=difficulty,
     )
 
 
@@ -2131,16 +2359,20 @@ def verify_zero_split_overlap(
     seeds: Sequence[int] = (BANNED_CHAP_SEED, OPEN_DEV_SEED, CALIBRATION_VAL_SEED, BLIND_HOLDOUT_SEED),
     per_track: int = 8,
     sub_seed: int = 0,
+    difficulty: str = "standard",
 ) -> SplitOverlapReport:
     """
     Proves 0 normalized prompt/program/grid overlap across all specified seeds
     without exposing any raw tasks, prompts, or answers from sealed seeds.
     """
+    diff = validate_gauntlet_difficulty(difficulty)
     seed_tuple = tuple(int(s) for s in seeds)
     fp_sets: Dict[int, set[str]] = {}
     counts: Dict[int, int] = {}
     for s in seed_tuple:
-        raw_tasks = _generate_raw_tasks_internal(seed=s, per_track=per_track, sub_seed=sub_seed)
+        raw_tasks = _generate_raw_tasks_internal(
+            seed=s, per_track=per_track, sub_seed=sub_seed, difficulty=diff
+        )
         fps = {_canonical_task_fingerprint(t) for t in raw_tasks}
         fp_sets[s] = fps
         counts[s] = len(fps)
@@ -2484,6 +2716,7 @@ def evaluate_gauntlet(
     per_track: int = 8,
     sub_seed: int = 0,
     tracks: Sequence[str] = ALL_TRACKS,
+    difficulty: str = "standard",
     _ring0_auth_token: Any = None,
 ) -> GauntletRunReport:
     """
@@ -2494,12 +2727,14 @@ def evaluate_gauntlet(
       - ``seed=2028`` -> returns aggregate metrics only (``task_results=None``)
       - ``seed=2027`` -> returns full per-task ``task_results`` with diagnostics/diffs/traces
     """
+    diff = validate_gauntlet_difficulty(difficulty)
     validated_seed = validate_gauntlet_seed(seed, _ring0_auth_token=_ring0_auth_token)
     tasks = _generate_raw_tasks_internal(
         seed=validated_seed,
         per_track=per_track,
         sub_seed=sub_seed,
         tracks=tracks,
+        difficulty=diff,
     )
 
     t_start = time.perf_counter()
@@ -2597,4 +2832,5 @@ def evaluate_gauntlet(
         efficiency_tasks_per_sec=round(total_tasks / total_sec, 3),
         track_metrics=track_metrics,
         task_results=exposed_results,
+        difficulty=diff,
     )
