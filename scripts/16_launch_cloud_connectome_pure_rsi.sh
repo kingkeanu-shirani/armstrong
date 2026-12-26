@@ -24,6 +24,7 @@ BASE_MODEL_DIR=""
 OUTPUT_DIR=""
 GENERATIONS="5"
 RUN_GEN2_GEN3=0
+COMPRESS_AND_HEAL=""
 SYNTHETIC_SMOKE=0
 DRY_RUN=0
 THRESHOLD_CAL_SEED="2026"
@@ -37,6 +38,7 @@ Single-command 80 GB H100 cloud launcher chaining:
   Stage 1: 09_verify_real_checkpoint.py --enable-omega --enable-connectome --sentinel-filter (40L Ghost calibration)
   Stage 2: 12_run_omega_train_and_cut.py --enable-connectome (VRAM-safe SFT + AZR RLVR + optional Gen-2/Gen-3 cut)
   Stage 3: ARMSTRONG_PURE_RSI_AIRGAP=1 15_run_real_checkpoint_pure_rsi.py (Air-gapped 4-rung Pure RSI + Vault McNemar)
+  Stage 4: (Optional --compress-and-heal 2.5bit|ternary) ARMSTRONG_PURE_RSI_AIRGAP=1 17_run_compression_self_heal_rsi.py
 
 Options:
   --variant brodmann|uniform128  Packed checkpoint variant (default: brodmann)
@@ -48,6 +50,7 @@ Options:
   --output-dir PATH              Root output directory (default: artifacts/cloud_connectome_pure_rsi_<variant>)
   --generations INT              Number of air-gapped Pure RSI generations (default: 5)
   --run-gen2-gen3                Pass --enable-gen2-gen3-cut to Stage 2 (Gen-2 ~11.8B & Gen-3 ~9B cuts)
+  --compress-and-heal MODE       Optional Stage 4 low-bit compression + 4-rung self-healing RSI (2.5bit|ternary)
   --dry-run                      Audit environment, print exact chained commands, and exit 0
   --synthetic-smoke              Run fast CPU end-to-end 3-stage synthetic smoke pipeline
   -h, --help                     Show this help message and exit
@@ -84,6 +87,11 @@ while [[ $# -gt 0 ]]; do
     --run-gen2-gen3)
       RUN_GEN2_GEN3=1
       shift
+      ;;
+    --compress-and-heal)
+      [[ $# -ge 2 ]] || { echo "[Armstrong][ERROR] --compress-and-heal requires 2.5bit|ternary." >&2; exit 2; }
+      COMPRESS_AND_HEAL="$2"
+      shift 2
       ;;
     --dry-run)
       DRY_RUN=1
@@ -162,8 +170,38 @@ export PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
 STAGE1_DIR="${OUTPUT_DIR}/stage1_verify"
 STAGE2_DIR="${OUTPUT_DIR}/stage2_omega"
 STAGE3_DIR="${OUTPUT_DIR}/stage3_pure_rsi"
+STAGE4_DIR="${OUTPUT_DIR}/stage4_compress_self_heal"
 SENTINEL_JSON="${STAGE1_DIR}/sentinel_ghost_thresholds.json"
 STAGE2_TRAINED_CKPT="${STAGE2_DIR}/trained_checkpoint"
+
+STAGE4_CMD=()
+if [[ -n "${COMPRESS_AND_HEAL}" ]]; then
+  case "${COMPRESS_AND_HEAL}" in
+    2.5bit)
+      COMP_PROFILE="mixed_2p5bit"
+      ;;
+    ternary)
+      COMP_PROFILE="ternary_1p58bit"
+      ;;
+    *)
+      echo "[Armstrong][ERROR] Unsupported --compress-and-heal '${COMPRESS_AND_HEAL}'. Expected '2.5bit' or 'ternary'." >&2
+      exit 2
+      ;;
+  esac
+  STAGE4_CMD=(
+    "${PYTHON_BIN}" "${REPO_ROOT}/scripts/17_run_compression_self_heal_rsi.py"
+    --compression-profile "${COMP_PROFILE}"
+    --structural-cut "$( [[ "${RUN_GEN2_GEN3}" -eq 1 ]] && echo "gen3" || echo "none" )"
+    --generations "${GENERATIONS}"
+    --difficulty frontier
+    --output-dir "${STAGE4_DIR}"
+  )
+  if [[ "${SYNTHETIC_SMOKE}" -eq 1 ]]; then
+    STAGE4_CMD+=(--synthetic-smoke)
+  else
+    STAGE4_CMD+=(--checkpoint-dir "${STAGE3_DIR}/final_checkpoint")
+  fi
+fi
 
 # Optional Stage 0: materialize packed checkpoint from --base-model-dir if missing
 PACK_CMD=()
@@ -239,6 +277,7 @@ echo "  Base Model Dir         : ${BASE_MODEL_DIR:-<none>}"
 echo "  Output Dir             : ${OUTPUT_DIR}"
 echo "  Generations            : ${GENERATIONS}"
 echo "  Run Gen-2/Gen-3 Cut    : ${RUN_GEN2_GEN3}"
+echo "  Compress & Heal Mode   : ${COMPRESS_AND_HEAL:-<disabled>}"
 echo "  Synthetic Smoke        : ${SYNTHETIC_SMOKE}"
 echo "  Dry Run                : ${DRY_RUN}"
 echo "  PYTORCH_CUDA_ALLOC_CONF: ${PYTORCH_CUDA_ALLOC_CONF}"
@@ -262,6 +301,12 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   printf '    ARMSTRONG_PURE_RSI_AIRGAP=1'
   printf ' %q' "${STAGE3_CMD[@]}"
   echo ""
+  if [[ ${#STAGE4_CMD[@]} -gt 0 ]]; then
+    echo "  [Stage 4 — Air-Gapped ${COMPRESS_AND_HEAL} Compression + 4-Rung Self-Healing RSI (ARMSTRONG_PURE_RSI_AIRGAP=1)]"
+    printf '    ARMSTRONG_PURE_RSI_AIRGAP=1'
+    printf ' %q' "${STAGE4_CMD[@]}"
+    echo ""
+  fi
   exit 0
 fi
 
@@ -287,5 +332,10 @@ echo "[Armstrong][Stage 2] Running VRAM-Safe brain_v1 SFT + AZR RLVR + Connectom
 echo "[Armstrong][Stage 3] Running Air-Gapped Pure Endogenous RSI (ARMSTRONG_PURE_RSI_AIRGAP=1)..."
 ARMSTRONG_PURE_RSI_AIRGAP=1 "${STAGE3_CMD[@]}"
 
-echo "[Armstrong][DONE] Complete v0.7.0 Connectome + Pure RSI pipeline finished -> ${OUTPUT_DIR}"
+if [[ ${#STAGE4_CMD[@]} -gt 0 ]]; then
+  echo "[Armstrong][Stage 4] Running Air-Gapped ${COMPRESS_AND_HEAL} Compression + Self-Healing RSI..."
+  ARMSTRONG_PURE_RSI_AIRGAP=1 "${STAGE4_CMD[@]}"
+fi
+
+echo "[Armstrong][DONE] Complete v0.7.1 Connectome + Pure RSI pipeline finished -> ${OUTPUT_DIR}"
 echo "  Final self-improved checkpoint ready for HF push: ${STAGE3_DIR}/final_checkpoint"

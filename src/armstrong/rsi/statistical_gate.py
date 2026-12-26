@@ -171,6 +171,7 @@ def generate_split_tasks(
     per_track: int = 8,
     sub_seed: int = 0,
     tracks: Sequence[str] = ALL_TRACKS,
+    difficulty: str = "standard",
     _accept_gate_token: Any = None,
     _ring0_auth_token: Any = None,
 ) -> List[GauntletTask]:
@@ -189,6 +190,7 @@ def generate_split_tasks(
         per_track=per_track,
         sub_seed=sub_seed,
         tracks=tracks,
+        difficulty=difficulty,
         _ring0_auth_token=_ring0_auth_token,
     )
 
@@ -239,6 +241,7 @@ def verify_four_split_zero_overlap(
     per_track: int = 8,
     sub_seed: int = 0,
     *,
+    difficulty: str = "standard",
     manifest_path: Optional[Path | str] = None,
     repo_root: Optional[Path | str] = None,
 ) -> FourSplitOverlapReport:
@@ -253,6 +256,7 @@ def verify_four_split_zero_overlap(
         seeds=(SCREEN_SEED, SELECT_SEED, ACCEPT_SEED),
         per_track=per_track,
         sub_seed=sub_seed,
+        difficulty=difficulty,
     )
 
     # 2. Full 4-split + CHAP overlap check (hash-only, never exposes raw Vault/Accept tasks)
@@ -260,6 +264,7 @@ def verify_four_split_zero_overlap(
         seeds=(BANNED_CHAP_SEED, SCREEN_SEED, SELECT_SEED, ACCEPT_SEED, VAULT_SEED),
         per_track=per_track,
         sub_seed=sub_seed,
+        difficulty=difficulty,
     )
 
     # 3. Verify Ring-0 integrity (manifest SHA-256 lock when available + live file presence/hashing)
@@ -915,6 +920,7 @@ class StatisticalPromotionGate:
         per_track: int = 8,
         sub_seeds: Sequence[int] = (0, 1),
         tracks: Sequence[str] = ALL_TRACKS,
+        difficulty: str = "standard",
         alpha_accept: Optional[float] = None,
         max_lobe_regressions: Optional[int] = None,
         reason_nullspace_kl: float = 0.0,
@@ -946,6 +952,7 @@ class StatisticalPromotionGate:
                 per_track=per_track,
                 sub_seed=int(ss),
                 tracks=tracks,
+                difficulty=difficulty,
             )
             cand_rep = evaluate_gauntlet(
                 candidate_solver,
@@ -953,6 +960,7 @@ class StatisticalPromotionGate:
                 per_track=per_track,
                 sub_seed=int(ss),
                 tracks=tracks,
+                difficulty=difficulty,
             )
             inc_tasks = inc_rep.task_results or []
             cand_tasks = cand_rep.task_results or []
@@ -1034,6 +1042,7 @@ def evaluate_accept_paired(
     per_track: int = 8,
     sub_seeds: Sequence[int] = (0, 1),
     tracks: Sequence[str] = ALL_TRACKS,
+    difficulty: str = "standard",
     alpha_accept: float = 0.05,
     max_lobe_regressions: int = 0,
     reason_nullspace_kl: float = 0.0,
@@ -1055,6 +1064,7 @@ def evaluate_accept_paired(
         per_track=per_track,
         sub_seeds=sub_seeds,
         tracks=tracks,
+        difficulty=difficulty,
         reason_nullspace_kl=reason_nullspace_kl,
         mtp_kl_spike=mtp_kl_spike,
         cost_ratio_delta=cost_ratio_delta,

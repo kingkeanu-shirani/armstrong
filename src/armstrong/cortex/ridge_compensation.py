@@ -14,6 +14,25 @@ from armstrong.cortex.substrate import CorticalSubstrate
 _EVAL_SEED_FLOOR: int = 2027
 
 
+def resolve_effective_max_nullspace_kl(
+    dtype: Optional[torch.dtype],
+    base_max_kl: float = 1e-6,
+    *,
+    bfloat16_floor: float = 5e-5,
+) -> float:
+    """
+    Returns dtype-aware DualGPM D_reason nullspace KL ceiling:
+      - ``torch.bfloat16`` -> ``max(base_max_kl, 5e-5)`` (accounts for 7-bit mantissa rounding)
+      - ``torch.float32`` / ``torch.float64`` -> ``base_max_kl`` (default ``1e-6``)
+    """
+    base = max(0.0, float(base_max_kl))
+    if dtype == torch.bfloat16:
+        return max(base, float(bfloat16_floor))
+    if dtype == torch.float16:
+        return max(base, 2e-5)
+    return base
+
+
 class _StopAtLayerCapture(Exception):
     """Internal control-flow signal halting forward pass right after capturing a layer's inputs."""
 

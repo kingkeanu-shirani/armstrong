@@ -296,7 +296,7 @@ def apply_calibrated_thresholds(
     acc_monitor: AccGhostMonitor,
     thresholds_or_path: Union[Dict[str, Any], str, Path],
 ) -> AccGhostMonitor:
-    """Applies per-layer `tau_fact` and `tau_calc` thresholds onto an `AccGhostMonitor`."""
+    """Applies per-layer `tau_fact` and `tau_calc` thresholds (and optional consensus policy) onto an `AccGhostMonitor`."""
     payload = (
         load_calibrated_thresholds(thresholds_or_path)
         if isinstance(thresholds_or_path, (str, Path))
@@ -304,14 +304,32 @@ def apply_calibrated_thresholds(
     )
     tau_fact_map = payload.get("tau_fact", {})
     tau_calc_map = payload.get("tau_calc", {})
+    min_floor = float(payload.get("min_tau_floor", getattr(acc_monitor, "min_tau_floor", 0.0)))
     for l_key, val in tau_fact_map.items():
         l_idx = int(l_key)
         if l_idx in acc_monitor.tau_fact:
-            acc_monitor.tau_fact[l_idx] = float(val)
+            fv = float(val)
+            acc_monitor.tau_fact[l_idx] = fv if fv >= 1.0 else max(fv, min_floor)
     for l_key, val in tau_calc_map.items():
         l_idx = int(l_key)
         if l_idx in acc_monitor.tau_calc:
-            acc_monitor.tau_calc[l_idx] = float(val)
+            cv = float(val)
+            acc_monitor.tau_calc[l_idx] = cv if cv >= 1.0 else max(cv, min_floor)
+    if "min_trigger_layers" in payload and hasattr(acc_monitor, "min_trigger_layers"):
+        acc_monitor.min_trigger_layers = max(1, int(payload["min_trigger_layers"]))
+    if "mid_band_weight" in payload and hasattr(acc_monitor, "mid_band_weight"):
+        acc_monitor.mid_band_weight = max(0.25, float(payload["mid_band_weight"]))
+    if "min_tau_floor" in payload and hasattr(acc_monitor, "min_tau_floor"):
+        acc_monitor.min_tau_floor = max(0.0, float(payload["min_tau_floor"]))
+    if (
+        "persistence_window" in payload
+        and "min_persistent_tokens" in payload
+        and hasattr(acc_monitor, "set_persistence")
+    ):
+        acc_monitor.set_persistence(
+            int(payload["persistence_window"]),
+            int(payload["min_persistent_tokens"]),
+        )
     return acc_monitor
 
 
@@ -846,6 +864,7 @@ def build_sentinel_ghost_thresholds(
     min_youden_j: float = 0.70,
     max_fpr_at_85_tpr: float = 0.15,
     mute_tau: float = 1.01,
+    min_tau_floor: float = 0.08,
     sentinel_filter: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -855,6 +874,7 @@ def build_sentinel_ghost_thresholds(
     `youden_j < min_youden_j` (default `0.70`) OR `fpr_at_85_tpr > max_fpr_at_85_tpr`
     (default `0.15`) — such as noisy Full-Attention layers like `L23` — has that modality's
     threshold muted to `mute_tau` (`1.01`, strictly above max softmax probability `1.0`).
+    Active layers are floored at `min_tau_floor` (default `0.08`).
     """
     tau_fact_out: Dict[str, float] = {}
     tau_calc_out: Dict[str, float] = {}
@@ -863,6 +883,7 @@ def build_sentinel_ghost_thresholds(
     active_fact_layers: List[int] = []
     active_calc_layers: List[int] = []
     layers_detail: Dict[str, Any] = {}
+    floor_v = max(0.0, float(min_tau_floor))
 
     for l_idx in sorted(cal_report.per_layer_fact.keys()):
         f_res = cal_report.per_layer_fact[l_idx]
@@ -877,8 +898,8 @@ def build_sentinel_ghost_thresholds(
             and (float(c_res.youden_j) < float(min_youden_j) or float(c_res.fpr_at_85_tpr) > float(max_fpr_at_85_tpr))
         )
 
-        f_tau = float(mute_tau) if f_muted else float(cal_report.tau_fact[l_idx])
-        c_tau = float(mute_tau) if c_muted else float(cal_report.tau_calc[l_idx])
+        f_tau = float(mute_tau) if f_muted else max(float(cal_report.tau_fact[l_idx]), floor_v)
+        c_tau = float(mute_tau) if c_muted else max(float(cal_report.tau_calc[l_idx]), floor_v)
 
         tau_fact_out[str(l_idx)] = round(f_tau, 6)
         tau_calc_out[str(l_idx)] = round(c_tau, 6)
@@ -906,6 +927,7 @@ def build_sentinel_ghost_thresholds(
             "calc_muted": c_muted,
         }
 
+    eff_min_trigger = (2 if int(cal_report.num_layers) >= 8 else 1) if sentinel_filter else 1
     return {
         "seed": int(cal_report.seed),
         "model_id": str(cal_report.model_id),
@@ -916,6 +938,11 @@ def build_sentinel_ghost_thresholds(
         "min_youden_j": round(float(min_youden_j), 6),
         "max_fpr_at_85_tpr": round(float(max_fpr_at_85_tpr), 6),
         "mute_tau": round(float(mute_tau), 6),
+        "min_tau_floor": round(floor_v, 6),
+        "min_trigger_layers": int(eff_min_trigger),
+        "mid_band_weight": 1.35 if sentinel_filter else 1.0,
+        "persistence_window": 3 if sentinel_filter else 1,
+        "min_persistent_tokens": 1,
         "muted_fact_layers": muted_fact_layers,
         "muted_calc_layers": muted_calc_layers,
         "active_fact_layers": active_fact_layers,

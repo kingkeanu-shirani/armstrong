@@ -25,6 +25,12 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "format_brain_v1_episode": (".azr_self_play", "format_brain_v1_episode"),
     "encode_brain_v1_with_obs_mask": (".azr_self_play", "encode_brain_v1_with_obs_mask"),
     "AbsoluteZeroSelfPlayEngine": (".azr_self_play", "AbsoluteZeroSelfPlayEngine"),
+    "MoeRlvrPolicyConfig": (".moe_rlvr_stabilizer", "MoeRlvrPolicyConfig"),
+    "MoeRlvrStabilizer": (".moe_rlvr_stabilizer", "MoeRlvrStabilizer"),
+    "R3RoutingReplayLock": (".moe_rlvr_stabilizer", "R3RoutingReplayLock"),
+    "is_1d_rmsnorm_param": (".moe_rlvr_stabilizer", "is_1d_rmsnorm_param"),
+    "is_router_gate_param": (".moe_rlvr_stabilizer", "is_router_gate_param"),
+    "resolve_moe_rlvr_policy": (".moe_rlvr_stabilizer", "resolve_moe_rlvr_policy"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())

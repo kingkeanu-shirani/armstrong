@@ -622,6 +622,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--nullspace-energy-threshold", type=float, default=0.999999, help="DualGPM energy threshold (default: 0.999999).")
     parser.add_argument("--per-track", type=int, default=None, help="Tasks per track for probes/Vault (default: 2 in --synthetic-smoke, 8 otherwise).")
     parser.add_argument("--max-seq-len", type=int, default=64, help="Max prompt token length for real forward passes (default: 64).")
+    parser.add_argument(
+        "--difficulty",
+        choices=("standard", "frontier"),
+        default="frontier",
+        help="AGI Gauntlet difficulty tier for symmetric Accept/Vault audit (default: frontier).",
+    )
     parser.add_argument("--cpu-threads", type=int, default=None, help="Explicit CPU thread cap (<= 32).")
     parser.add_argument(
         "--synthetic-smoke",
@@ -636,8 +642,13 @@ def run_real_checkpoint_pure_rsi(args: argparse.Namespace) -> Dict[str, Any]:
 
     # 1. Enforce strict 6-seed hygiene + 4-split zero overlap before touching weights
     seed_map = _validate_six_seed_hygiene(args.threshold_calibration_seed)
+    difficulty = str(getattr(args, "difficulty", "frontier"))
     per_track = int(args.per_track) if args.per_track is not None else (2 if args.synthetic_smoke else 8)
-    four_split_audit = verify_four_split_zero_overlap(per_track=max(2, min(per_track, 8)), repo_root=_REPO_ROOT)
+    four_split_audit = verify_four_split_zero_overlap(
+        per_track=max(2, min(per_track, 8)),
+        repo_root=_REPO_ROOT,
+        difficulty=difficulty,
+    )
     if not four_split_audit.zero_overlap:
         raise RuntimeError(f"4-split zero-overlap verification failed: {four_split_audit.to_dict()}")
 
@@ -840,7 +851,14 @@ def run_real_checkpoint_pure_rsi(args: argparse.Namespace) -> Dict[str, Any]:
             manifest_path=ring0_manifest if ring0_manifest.is_file() else None,
             per_track=per_track,
         )
-        incumbent_solver = ArmstrongGauntletSolver(mode="v0.4.5_control")
+        # Symmetric Full-Stack Audit: BOTH Before (Gen-0) and After (Gen-N) execute with the
+        # EXACT same ArmstrongBrainOrchestrator / Omega / TTT / Venn-Abers full stack; the ONLY
+        # difference is `runner.promoted_capabilities` earned during air-gapped RSI generations.
+        pre_hooks = runner.orchestrator.build_omega_solver_hooks(
+            response_cls=SolverResponse,
+            promoted_capabilities={},
+        )
+        incumbent_solver = ArmstrongGauntletSolver(mode="v0.4.5_control", **pre_hooks)
 
         prev_airgap_env = os.environ.get("ARMSTRONG_PURE_RSI_AIRGAP")
         os.environ["ARMSTRONG_PURE_RSI_AIRGAP"] = "1"
@@ -848,20 +866,23 @@ def run_real_checkpoint_pure_rsi(args: argparse.Namespace) -> Dict[str, Any]:
             with AirGappedExecutionGuard() as campaign_airgap:
                 pre_health = _check_live_model_health_on_probes(runner, select_probe_batches)
                 vault_before_baseline = ring0_eval.measure_incumbent_baseline(
-                    incumbent_solver, per_track=per_track
+                    incumbent_solver,
+                    per_track=per_track,
+                    difficulty=difficulty,
                 )
 
                 campaign_result = runner.run_trajectory(num_generations=int(args.num_generations))
 
                 post_health = _check_live_model_health_on_probes(runner, select_probe_batches)
-                post_hooks = (
-                    build_omega_solver_hooks(response_cls=SolverResponse)
-                    if campaign_result.promoted_count > 0
-                    else {}
+                post_hooks = runner.orchestrator.build_omega_solver_hooks(
+                    response_cls=SolverResponse,
+                    promoted_capabilities=dict(runner.promoted_capabilities),
                 )
                 post_solver = ArmstrongGauntletSolver(mode="v0.4.5_control", **post_hooks)
                 vault_after_baseline = ring0_eval.measure_incumbent_baseline(
-                    post_solver, per_track=per_track
+                    post_solver,
+                    per_track=per_track,
+                    difficulty=difficulty,
                 )
                 vault_ring0_verdict = StatisticalPromotionGate.evaluate_vault_via_ring0(
                     ring0_eval,
@@ -869,6 +890,7 @@ def run_real_checkpoint_pure_rsi(args: argparse.Namespace) -> Dict[str, Any]:
                     incumbent=vault_before_baseline,
                     per_track=per_track,
                     manifest_path=ring0_manifest if ring0_manifest.is_file() else None,
+                    difficulty=difficulty,
                 )
                 accept_paired = evaluate_accept_paired(
                     incumbent_solver,
@@ -878,6 +900,7 @@ def run_real_checkpoint_pure_rsi(args: argparse.Namespace) -> Dict[str, Any]:
                     alpha_accept=float(args.alpha_accept),
                     reason_nullspace_kl=float(campaign_result.max_reason_nullspace_kl),
                     max_nullspace_kl=float(args.max_nullspace_kl),
+                    difficulty=difficulty,
                 )
 
                 assert campaign_airgap.blocked_attempts == 0, (
@@ -968,8 +991,11 @@ def run_real_checkpoint_pure_rsi(args: argparse.Namespace) -> Dict[str, Any]:
         )
 
         report: Dict[str, Any] = {
-            "pipeline": "armstrong_real_checkpoint_pure_rsi_v070",
+            "pipeline": "armstrong_real_checkpoint_pure_rsi_v071",
             "incumbent_profile": PROMOTED_META_RSI_ID,
+            "difficulty": difficulty,
+            "symmetric_fullstack_audit": True,
+            "promoted_capabilities": dict(runner.promoted_capabilities),
             "timestamp_utc": utc_now_iso(),
             "mode": mode_label,
             "device": str(device),

@@ -157,6 +157,8 @@ class MetaRsiGenome:
     rung_weights: Tuple[float, float, float, float] = (0.25, 0.25, 0.25, 0.25)
     matryoshka_screen_fraction: float = 0.50
     tabu_ttl: int = 3
+    rung2_depth_band: str = "mid_connectome"
+    rung2_max_slots_per_layer: int = 24
     operator_origin: str = "seed_incumbent"
 
     def __post_init__(self) -> None:
@@ -173,6 +175,9 @@ class MetaRsiGenome:
         self.rung_weights = _normalize_rung_weights(self.rung_weights)
         self.matryoshka_screen_fraction = round(_clamp(self.matryoshka_screen_fraction, 0.40, 0.70), 6)
         self.tabu_ttl = int(round(_clamp(self.tabu_ttl, 1, 6)))
+        if self.rung2_depth_band not in ("early", "mid_connectome", "late"):
+            self.rung2_depth_band = "mid_connectome"
+        self.rung2_max_slots_per_layer = int(round(_clamp(self.rung2_max_slots_per_layer, 4, 32)))
 
     def mutate(
         self,
@@ -192,6 +197,8 @@ class MetaRsiGenome:
         rw = list(self.rung_weights)
         mat_frac = self.matryoshka_screen_fraction
         tabu = self.tabu_ttl
+        depth_band = self.rung2_depth_band
+        max_slots = self.rung2_max_slots_per_layer
 
         if operator_name == "mutate_trn_gain":
             beta_core = _clamp(beta_core + rng.uniform(-0.22, 0.25), 0.50, 1.40)
@@ -202,6 +209,8 @@ class MetaRsiGenome:
             ridge_lam = _clamp(10.0 ** log_lam, 1e-3, 1e-1)
             ridge_tr = _clamp(ridge_tr + rng.uniform(-0.15, 0.18), 0.15, 0.75)
             ns_energy = _clamp(ns_energy + rng.uniform(-0.04, 0.03), 0.85, 0.99)
+            depth_band = rng.choice(["mid_connectome", "mid_connectome", "late", "early"])
+            max_slots = int(round(_clamp(max_slots + rng.choice([-8, -4, 0, 4, 8]), 4, 32)))
         elif operator_name == "mutate_rung_schedule":
             idx_a = rng.randrange(4)
             idx_b = (idx_a + rng.randint(1, 3)) % 4
@@ -269,6 +278,8 @@ class MetaRsiGenome:
             rung_weights=norm_rw,
             matryoshka_screen_fraction=mat_frac,
             tabu_ttl=tabu,
+            rung2_depth_band=depth_band,
+            rung2_max_slots_per_layer=max_slots,
             operator_origin=str(operator_name),
         )
 
@@ -322,6 +333,8 @@ class MetaRsiGenome:
             rung_weights=rw,
             matryoshka_screen_fraction=mat_frac,
             tabu_ttl=tabu,
+            rung2_depth_band=self.rung2_depth_band if rng.random() < 0.5 else other.rung2_depth_band,
+            rung2_max_slots_per_layer=int(round(_clamp(w * self.rung2_max_slots_per_layer + (1.0 - w) * other.rung2_max_slots_per_layer, 4, 32))),
             operator_origin="crossover_elites",
         )
 
@@ -424,6 +437,8 @@ class MetaRsiGenome:
             rung_weights=rw,
             matryoshka_screen_fraction=mat_frac,
             tabu_ttl=tabu,
+            rung2_depth_band=self.rung2_depth_band if rng.random() < w_ridge else other.rung2_depth_band,
+            rung2_max_slots_per_layer=int(round(_clamp(w_ridge * self.rung2_max_slots_per_layer + (1.0 - w_ridge) * other.rung2_max_slots_per_layer, 4, 32))),
             operator_origin="adaptive_lobe_rung_crossover",
         )
 
@@ -444,6 +459,8 @@ class MetaRsiGenome:
             "rung_weights": [float(x) for x in self.rung_weights],
             "matryoshka_screen_fraction": float(self.matryoshka_screen_fraction),
             "tabu_ttl": int(self.tabu_ttl),
+            "rung2_depth_band": str(self.rung2_depth_band),
+            "rung2_max_slots_per_layer": int(self.rung2_max_slots_per_layer),
             "operator_origin": self.operator_origin,
         }
 
@@ -466,6 +483,8 @@ class MetaRsiGenome:
             rung_weights=tuple(float(x) for x in rw_raw),  # type: ignore[arg-type]
             matryoshka_screen_fraction=float(data.get("matryoshka_screen_fraction", 0.50)),
             tabu_ttl=int(data.get("tabu_ttl", 3)),
+            rung2_depth_band=str(data.get("rung2_depth_band", "mid_connectome")),
+            rung2_max_slots_per_layer=int(data.get("rung2_max_slots_per_layer", 24)),
             operator_origin=str(data.get("operator_origin", "restored")),
         )
 
@@ -1182,6 +1201,8 @@ def evaluate_meta_genome_seed(
                 seed=int(seed),
                 calibration_seed=int(calibration_seed),
                 accept_items_per_lobe=max(12, int(accept_items_per_lobe)),
+                rung2_preferred_depth_band=str(genome.rung2_depth_band),
+                rung2_max_slots_per_layer=int(genome.rung2_max_slots_per_layer),
             )
 
             runner = EndogenousRsiRunner(
@@ -2235,6 +2256,8 @@ class MetaGenomeAggregateEval:
             rung_weights=rw,
             matryoshka_screen_fraction=mat_frac,
             tabu_ttl=tabu,
+            rung2_depth_band=self.rung2_depth_band if rng.random() < w_ridge else other.rung2_depth_band,
+            rung2_max_slots_per_layer=int(round(_clamp(w_ridge * self.rung2_max_slots_per_layer + (1.0 - w_ridge) * other.rung2_max_slots_per_layer, 4, 32))),
             operator_origin="adaptive_lobe_rung_crossover",
         )
 

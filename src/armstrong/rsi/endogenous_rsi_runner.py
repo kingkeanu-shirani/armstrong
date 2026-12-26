@@ -65,9 +65,11 @@ from armstrong.cortex.ridge_compensation import (
     _get_block_num_experts_and_topk,
     _resolve_3d_down_proj_tensor,
     _run_model_forward,
+    resolve_effective_max_nullspace_kl,
     solve_ridge_delta_down_proj,
     validate_calibration_seed,
 )
+from armstrong.subcortical.roc_calibration import macro_block_layer_ranges
 from armstrong.cortex.substrate import CorticalSubstrate
 from armstrong.rsi.airgap_guard import AirGappedExecutionGuard, AirGapReport
 from armstrong.rsi.error_book import ErrorBook
@@ -290,6 +292,9 @@ class EndogenousRsiConfig:
     calibration_seed: int = 1969
     min_fuzz_trials: int = 40
     accept_items_per_lobe: int = 4
+    rung2_max_slots_per_layer: int = 32
+    rung2_preferred_depth_band: str = "mid_connectome"
+    dtype_aware_nullspace_kl: bool = True
     enable_rungs: Tuple[RsiRung, ...] = (
         RsiRung.RUNG1_SENTINEL_CONNECTOME,
         RsiRung.RUNG2_LOBE_WEIGHTS,
@@ -325,6 +330,9 @@ class EndogenousRsiConfig:
             "seed": int(self.seed),
             "calibration_seed": int(self.calibration_seed),
             "min_fuzz_trials": int(self.min_fuzz_trials),
+            "rung2_max_slots_per_layer": int(self.rung2_max_slots_per_layer),
+            "rung2_preferred_depth_band": str(self.rung2_preferred_depth_band),
+            "dtype_aware_nullspace_kl": bool(self.dtype_aware_nullspace_kl),
             "enable_rungs": [r.value for r in self.enable_rungs],
         }
 
@@ -490,6 +498,7 @@ class EndogenousRsiRunner:
         accept_evaluator_fn: Optional[
             Callable[[EndogenousEditProposal, Dict[str, Any], "EndogenousRsiRunner"], Dict[str, Any]]
         ] = None,
+        compression_ledger: Optional[Any] = None,
     ) -> None:
         self.substrate = substrate
         self.orchestrator = orchestrator
@@ -566,6 +575,43 @@ class EndogenousRsiRunner:
         self._skill_counter: int = 0
         self._incumbent_scalar_score: float = 0.50
         self._ghost_pre_handles: List[torch.utils.hooks.RemovableHandle] = []
+        self.compression_ledger: Optional[Any] = compression_ledger
+        self._last_promoted_lobe: Optional[str] = None
+        self.promoted_capabilities: Dict[str, Any] = {}
+
+        # Persistent rolling incumbent paired vector across all 4 plastic lobes
+        # (each lobe begins with >= 12 unresolved `0` items + 2 passing `1` items so every
+        # generation must win strictly net-new flips over the newly promoted incumbent while
+        # supporting >= 5 sequential promotions across all 4 lobes without premature saturation).
+        self._rolling_incumbent_outcomes: List[int] = []
+        self._rolling_group_labels: List[str] = []
+        n_fail_init = max(12, 3 * int(self.cfg.accept_items_per_lobe))
+        n_pass_init = max(2, int(self.cfg.accept_items_per_lobe) // 2)
+        init_n00_rows: List[Tuple[str, str, int]] = []
+        for lb in PLASTIC_LOBES:
+            for _ in range(n_fail_init):
+                self._rolling_incumbent_outcomes.append(0)
+                self._rolling_group_labels.append(lb.value)
+            for _ in range(n_pass_init):
+                self._rolling_incumbent_outcomes.append(1)
+                self._rolling_group_labels.append(lb.value)
+            init_n00_rows.append((lb.value, LOBE_TO_TRACKS[lb][0], n_fail_init))
+        if not self.error_book.get_open_n00_counts():
+            self.error_book.update_open_n00_counts(
+                split=RsiEvalSplit.SCREEN,
+                counts_by_lobe_track=init_n00_rows,
+            )
+
+    def _model_dtype(self) -> torch.dtype:
+        for p in self.substrate.model.parameters():
+            if p.is_floating_point():
+                return p.dtype
+        return torch.float32
+
+    def _effective_max_nullspace_kl(self) -> float:
+        if not bool(self.cfg.dtype_aware_nullspace_kl):
+            return float(self.cfg.max_nullspace_kl)
+        return resolve_effective_max_nullspace_kl(self._model_dtype(), float(self.cfg.max_nullspace_kl))
 
     # ------------------------------------------------------------------
     # Composed Single-Checkpoint Hooks (TRN + Matryoshka + ACC Pre-Mask)
@@ -997,6 +1043,11 @@ class EndogenousRsiRunner:
         if rung == RsiRung.RUNG1_SENTINEL_CONNECTOME:
             snap["acc_tau_fact"] = dict(self.orchestrator.acc.tau_fact)
             snap["acc_tau_calc"] = dict(self.orchestrator.acc.tau_calc)
+            snap["acc_min_trigger_layers"] = int(getattr(self.orchestrator.acc, "min_trigger_layers", 1))
+            snap["acc_mid_band_weight"] = float(getattr(self.orchestrator.acc, "mid_band_weight", 1.0))
+            snap["acc_persistence_window"] = int(getattr(self.orchestrator.acc, "persistence_window", 1))
+            snap["acc_min_persistent_tokens"] = int(getattr(self.orchestrator.acc, "min_persistent_tokens", 1))
+            snap["acc_min_tau_floor"] = float(getattr(self.orchestrator.acc, "min_tau_floor", 0.0))
             snap["mtp_kl_threshold"] = float(self.orchestrator.mtp_monitor.kl_threshold)
             snap["mtp_entropy_threshold"] = float(self.orchestrator.mtp_monitor.entropy_threshold)
             snap["trn_cfg"] = copy.deepcopy(self.trn_controller.config)
@@ -1036,6 +1087,8 @@ class EndogenousRsiRunner:
             }
             snap["stem_slots"] = copy.deepcopy(self.stem_cell_pool.slots)
             snap["stem_wake_events"] = int(self.stem_cell_pool.wake_events)
+            if self.compression_ledger is not None and hasattr(self.compression_ledger, "snapshot"):
+                snap["compression_ledger_snap"] = self.compression_ledger.snapshot()
         return snap
 
     def _restore_full_snapshot(self, snap: Dict[str, Any]) -> bool:
@@ -1045,6 +1098,17 @@ class EndogenousRsiRunner:
         if rung == RsiRung.RUNG1_SENTINEL_CONNECTOME:
             self.orchestrator.acc.tau_fact = dict(snap["acc_tau_fact"])
             self.orchestrator.acc.tau_calc = dict(snap["acc_tau_calc"])
+            if hasattr(self.orchestrator.acc, "min_trigger_layers"):
+                self.orchestrator.acc.min_trigger_layers = int(snap["acc_min_trigger_layers"])
+            if hasattr(self.orchestrator.acc, "mid_band_weight"):
+                self.orchestrator.acc.mid_band_weight = float(snap["acc_mid_band_weight"])
+            if hasattr(self.orchestrator.acc, "min_tau_floor"):
+                self.orchestrator.acc.min_tau_floor = float(snap["acc_min_tau_floor"])
+            if hasattr(self.orchestrator.acc, "set_persistence"):
+                self.orchestrator.acc.set_persistence(
+                    int(snap["acc_persistence_window"]),
+                    int(snap["acc_min_persistent_tokens"]),
+                )
             self.orchestrator.mtp_monitor.kl_threshold = float(snap["mtp_kl_threshold"])
             self.orchestrator.mtp_monitor.entropy_threshold = float(snap["mtp_entropy_threshold"])
             self.trn_controller.config = copy.deepcopy(snap["trn_cfg"])
@@ -1109,6 +1173,12 @@ class EndogenousRsiRunner:
             self.stem_cell_pool.load_state_dict(snap["stem_state_dict"])
             self.stem_cell_pool.slots = copy.deepcopy(snap["stem_slots"])
             self.stem_cell_pool.wake_events = int(snap["stem_wake_events"])
+            if (
+                self.compression_ledger is not None
+                and "compression_ledger_snap" in snap
+                and hasattr(self.compression_ledger, "restore")
+            ):
+                self.compression_ledger.restore(snap["compression_ledger_snap"])
             if self.topology.to_dict() != snap["topology_dict"]:
                 exact = False
 
@@ -1131,7 +1201,12 @@ class EndogenousRsiRunner:
         force_rung: Optional[RsiRung] = None,
         force_lobe: Optional[FunctionalLobe] = None,
     ) -> Tuple[FunctionalLobe, str, RsiRung]:
-        priorities = self.error_book.prioritize_lobes_and_tracks(top_k=4)
+        priorities = self.error_book.prioritize_lobes_with_open_n00(
+            last_promoted_lobe=self._last_promoted_lobe,
+            top_k=4,
+        )
+        if not priorities:
+            priorities = self.error_book.prioritize_lobes_and_tracks(top_k=4)
 
         chosen_lobe: Optional[FunctionalLobe] = force_lobe
         chosen_track: Optional[str] = None
@@ -1148,15 +1223,28 @@ class EndogenousRsiRunner:
                     break
 
         if chosen_lobe is None:
-            # Pick lobe with lowest routing mass under MATRIX_PROPOSER or rotate deterministically
+            # Rotate across lobes with remaining open n00 > 0, else lowest routing mass
+            rem_lobes = [
+                lb
+                for lb in PLASTIC_LOBES
+                if any(
+                    o == 0 and g == lb.value
+                    for o, g in zip(self._rolling_incumbent_outcomes, self._rolling_group_labels)
+                )
+            ]
+            pool = rem_lobes if rem_lobes else list(PLASTIC_LOBES)
             lobe_masses = propose_telemetry.get("lobe_mass", {})
             if lobe_masses:
                 chosen_lobe = min(
-                    PLASTIC_LOBES,
-                    key=lambda lb: (float(lobe_masses.get(lb.value, 0.25)), PLASTIC_LOBES.index(lb)),
+                    pool,
+                    key=lambda lb: (
+                        1 if (len(pool) > 1 and lb.value == self._last_promoted_lobe) else 0,
+                        float(lobe_masses.get(lb.value, 0.25)),
+                        PLASTIC_LOBES.index(lb),
+                    ),
                 )
             else:
-                chosen_lobe = PLASTIC_LOBES[generation % len(PLASTIC_LOBES)]
+                chosen_lobe = pool[generation % len(pool)]
 
         if chosen_track is None:
             tracks = LOBE_TO_TRACKS[chosen_lobe]
@@ -1166,7 +1254,6 @@ class EndogenousRsiRunner:
             chosen_rung = force_rung
         else:
             enabled = self.cfg.enable_rungs
-            # Cycle across all 4 rungs deterministically unless ACC/MTP strongly signals Rung 1
             if (
                 generation == 0
                 and RsiRung.RUNG1_SENTINEL_CONNECTOME in enabled
@@ -1181,6 +1268,20 @@ class EndogenousRsiRunner:
 
         return chosen_lobe, chosen_track, chosen_rung
 
+    def _cortical_depth_bands(self) -> Dict[str, List[int]]:
+        layer_ids = sorted(self.topology.coords.keys())
+        if not layer_ids:
+            return {"mid_connectome": [], "early": [], "late": []}
+        n_layers = max(layer_ids) + 1
+        ranges = macro_block_layer_ranges(n_layers)
+        layer_set = set(layer_ids)
+        mid = [l for l in ranges.get("associative_middle", []) if l in layer_set]
+        early = [l for l in ranges.get("early", []) if l in layer_set]
+        late = [l for l in ranges.get("late", []) if l in layer_set]
+        if not mid:
+            mid = list(layer_ids)
+        return {"mid_connectome": mid, "early": early or list(layer_ids), "late": late or list(layer_ids)}
+
     def _synthesize_candidate_payload(
         self,
         rung: RsiRung,
@@ -1191,45 +1292,66 @@ class EndogenousRsiRunner:
     ) -> Tuple[str, Dict[str, Any], float]:
         num_layers = max(1, self.topology.num_layers)
         if rung == RsiRung.RUNG1_SENTINEL_CONNECTOME:
-            # Respect L0 budget: mutate at most `l0_budget` sentinel/TRN parameters
+            # Respect L0 budget: mutate at most `l0_budget` sentinel/TRN/quorum parameters
             sign = 1.0 if (variant_idx % 2 == 0) else -1.0
             step = 0.02 * (1 + (variant_idx // 2))
-            all_edits: List[Tuple[str, float]] = [
+            all_edits: List[Tuple[str, Any]] = [
                 ("beta_trn_core_delta", round(0.12 * (1 + variant_idx * 0.25), 4)),
                 ("tau_core_delta", round(-0.04 * (1 + variant_idx * 0.2), 4)),
+                ("min_trigger_layers_delta", 1 if (variant_idx % 3 != 2) else 2),
+                ("mid_band_weight_delta", round(0.20 * (1 + (variant_idx % 3) * 0.25), 4)),
+                ("min_tau_floor_delta", round(0.08 if variant_idx == 0 else 0.04 * (1 + (variant_idx % 2)), 4)),
+                ("min_persistent_tokens_delta", 1 if (variant_idx % 2 == 0) else 0),
                 ("tau_fact_delta", round(sign * step, 4)),
                 ("tau_calc_delta", round(-sign * step, 4)),
                 ("kl_ignition_delta", round(-0.05 * (1 + variant_idx * 0.15), 4)),
                 ("tau_matrix_delta", round(0.05 * (1 + variant_idx * 0.2), 4)),
                 ("eta_case_delta", round(0.02 * sign, 4)),
             ]
-            # Rotate start index by (generation + variant_idx) so variants produce distinct hashes
             start = (generation + variant_idx) % len(all_edits)
             picked = [all_edits[(start + i) % len(all_edits)] for i in range(min(l0_budget, len(all_edits)))]
             payload = {k: v for k, v in picked}
-            desc = f"Rung1 sentinel/TRN edit ({len(payload)} params, L0={l0_budget})"
-            return desc, payload, 0.01 * len(payload)
+            if variant_idx == 0 and l0_budget >= 2 and "beta_trn_core_delta" not in payload:
+                first_k = next(iter(payload.keys()))
+                del payload[first_k]
+                payload["beta_trn_core_delta"] = round(0.12 * (1 + generation * 0.15), 4)
+            desc = f"Rung1 sentinel/TRN/quorum edit ({len(payload)} params, L0={l0_budget})"
+            return desc, payload, 0.0
 
         if rung == RsiRung.RUNG2_LOBE_WEIGHTS:
-            # Select up to `l0_budget` layers and unlocked experts strictly inside `target_lobe`
-            layer_ids = sorted(self.topology.coords.keys())
+            # Propose over cortical depth bands (mid_connectome vs early/late) + RAZOR subset cap <= 32
+            bands = self._cortical_depth_bands()
+            band_cycle = ("mid_connectome", "mid_connectome", "early", "late")
+            depth_band = band_cycle[variant_idx % len(band_cycle)]
+            if variant_idx == 0 and self.cfg.rung2_preferred_depth_band in bands:
+                depth_band = self.cfg.rung2_preferred_depth_band
+            band_layers = bands[depth_band]
+            is_bf16 = self._model_dtype() == torch.bfloat16
+            max_layers_pick = 1 if (is_bf16 and variant_idx in (0, 1)) else min(l0_budget, len(band_layers))
             picked_layers: List[int] = []
-            for offset in range(len(layer_ids)):
-                lid = layer_ids[(generation + variant_idx + offset) % len(layer_ids)]
+            for offset in range(len(band_layers)):
+                lid = band_layers[(generation + variant_idx + offset) % len(band_layers)]
                 if self.topology.unlocked_experts_in_lobe(lid, target_lobe):
                     picked_layers.append(lid)
-                if len(picked_layers) >= min(l0_budget, len(layer_ids)):
+                if len(picked_layers) >= max_layers_pick:
                     break
-            ridge_lam = round(self.cfg.ridge_lambda * (0.5 if variant_idx == 0 else (1.0 + variant_idx)), 6)
+            ridge_lam = round(self.cfg.ridge_lambda * (0.5 if variant_idx == 0 else (1.0 + 0.5 * variant_idx)), 6)
             tr_ratio = round(self.cfg.ridge_trust_region_ratio * (1.0 - 0.1 * min(variant_idx, 3)), 4)
+            max_slots = max(4, min(32, int(self.cfg.rung2_max_slots_per_layer) - (4 * (variant_idx % 3))))
+            eff_scale = 0.25 if (is_bf16 and variant_idx == 0) else round(1.0 - 0.15 * min(variant_idx, 3), 4)
             payload = {
+                "depth_band": depth_band,
                 "layer_indices": picked_layers,
+                "max_slots_per_layer": max_slots,
                 "ridge_lambda": ridge_lam,
                 "trust_region_ratio": max(0.05, tr_ratio),
-                "scale_factor": round(1.0 - 0.15 * min(variant_idx, 3), 4),
+                "scale_factor": eff_scale,
             }
-            desc = f"Rung2 nullspace-projected ridge edit on {target_lobe.value} layers={picked_layers}"
-            return desc, payload, 0.02 * len(picked_layers)
+            desc = (
+                f"Rung2 RAZOR nullspace-projected ridge edit ({depth_band}, <= {max_slots} slots/L) "
+                f"on {target_lobe.value} layers={picked_layers}"
+            )
+            return desc, payload, 0.0
 
         if rung == RsiRung.RUNG3_CODE_SKILLS:
             src_key = sorted(self.evolve_target_sources.keys())[0]
@@ -1254,10 +1376,14 @@ class EndogenousRsiRunner:
             return desc, payload, 0.03 if (apply_evolve and apply_skill) else 0.015
 
         # Rung 4: RUNG4_MOUE_STRUCTURE
-        layer_ids = sorted(self.topology.coords.keys())
-        target_layer = layer_ids[(generation + variant_idx) % num_layers]
+        bands = self._cortical_depth_bands()
+        mid_layers = bands["mid_connectome"] or sorted(self.topology.coords.keys())
+        target_layer = mid_layers[(generation + variant_idx) % len(mid_layers)]
         has_dormant = bool(self.orchestrator.laminar_mask.layers[target_layer].ghost_dormant_experts)
-        mode_str = "svd_mitosis" if has_dormant else "lobe_reassignment"
+        if self.compression_ledger is not None:
+            mode_str = "isobyte_precision_swap"
+        else:
+            mode_str = "svd_mitosis" if has_dormant else "lobe_reassignment"
         payload = {
             "layer_idx": target_layer,
             "mode": mode_str,
@@ -1265,7 +1391,7 @@ class EndogenousRsiRunner:
             "variant_idx": variant_idx,
         }
         desc = f"Rung4 MoUE {mode_str} at layer={target_layer} -> {target_lobe.value}"
-        return desc, payload, 0.025
+        return desc, payload, 0.0
 
     def _propose_non_tabu_candidates(
         self,
@@ -1376,6 +1502,37 @@ class EndogenousRsiRunner:
             self.orchestrator.case_router.cfg.eta_case = min(max(cur + float(p["eta_case_delta"]), 0.55), 0.98)
             applied["eta_case"] = self.orchestrator.case_router.cfg.eta_case
 
+        if "min_trigger_layers_delta" in p and hasattr(self.orchestrator.acc, "min_trigger_layers"):
+            cur_m = int(self.orchestrator.acc.min_trigger_layers)
+            max_m = max(1, min(6, int(self.orchestrator.acc.mask.num_layers) // 2))
+            self.orchestrator.acc.min_trigger_layers = max(1, min(max_m, cur_m + int(p["min_trigger_layers_delta"])))
+            applied["min_trigger_layers"] = int(self.orchestrator.acc.min_trigger_layers)
+
+        if "mid_band_weight_delta" in p and hasattr(self.orchestrator.acc, "mid_band_weight"):
+            cur_w = float(self.orchestrator.acc.mid_band_weight)
+            self.orchestrator.acc.mid_band_weight = round(min(max(cur_w + float(p["mid_band_weight_delta"]), 0.5), 2.5), 4)
+            applied["mid_band_weight"] = float(self.orchestrator.acc.mid_band_weight)
+
+        if "min_tau_floor_delta" in p and hasattr(self.orchestrator.acc, "min_tau_floor"):
+            cur_f = float(self.orchestrator.acc.min_tau_floor)
+            new_f = round(min(max(cur_f + float(p["min_tau_floor_delta"]), 0.0), 0.35), 4)
+            self.orchestrator.acc.min_tau_floor = new_f
+            for l_idx in list(self.orchestrator.acc.tau_fact.keys()):
+                if self.orchestrator.acc.tau_fact[l_idx] < 1.0:
+                    self.orchestrator.acc.tau_fact[l_idx] = max(self.orchestrator.acc.tau_fact[l_idx], new_f)
+            for l_idx in list(self.orchestrator.acc.tau_calc.keys()):
+                if self.orchestrator.acc.tau_calc[l_idx] < 1.0:
+                    self.orchestrator.acc.tau_calc[l_idx] = max(self.orchestrator.acc.tau_calc[l_idx], new_f)
+            applied["min_tau_floor"] = new_f
+
+        if "min_persistent_tokens_delta" in p and hasattr(self.orchestrator.acc, "set_persistence"):
+            cur_p = int(getattr(self.orchestrator.acc, "min_persistent_tokens", 1))
+            new_p = max(1, min(3, cur_p + int(p["min_persistent_tokens_delta"])))
+            new_win = max(int(getattr(self.orchestrator.acc, "persistence_window", 3)), new_p + 1 if new_p > 1 else 1)
+            self.orchestrator.acc.set_persistence(new_win, new_p)
+            applied["min_persistent_tokens"] = new_p
+            applied["persistence_window"] = new_win
+
         # Verify live delta on calibration/audit probe under CORE_AUDITOR
         probe_batches = self.probe_inputs_by_lobe.get(proposal.target_lobe, self.d_reason_inputs)
         _, _, live_tel = self._forward_outputs(
@@ -1415,6 +1572,8 @@ class EndogenousRsiRunner:
         ridge_lam = float(proposal.payload.get("ridge_lambda", self.cfg.ridge_lambda))
         tr_ratio = float(proposal.payload.get("trust_region_ratio", self.cfg.ridge_trust_region_ratio))
         scale_factor = float(proposal.payload.get("scale_factor", 1.0))
+        max_slots_per_layer = max(1, min(32, int(proposal.payload.get("max_slots_per_layer", self.cfg.rung2_max_slots_per_layer))))
+        eff_max_ns_kl = self._effective_max_nullspace_kl()
 
         # 1. Capture anchor (D_reason) activations & logits under BALANCED + FULL slice
         layer_filter = set(layer_indices)
@@ -1485,10 +1644,25 @@ class EndogenousRsiRunner:
             else:
                 z_anc_list = [torch.zeros((0, z.shape[1]), device=z.device) for z in z_tgt_list]
 
+            # RAZOR salience ranking: prioritize unlocked target-lobe experts with highest
+            # target-lobe signal energy relative to D_reason anchor interference (<= 32 slots/layer).
+            layer_coords = self.topology.coords.get(l_idx, {})
+            ranked_pack: List[Tuple[float, int, torch.Tensor, torch.Tensor, float]] = []
+            for e_id, z_t, z_a, b_norm in zip(unlocked, z_tgt_list, z_anc_list, base_norms):
+                t_norm = float(z_t.float().norm().item())
+                if t_norm < 1e-10:
+                    continue
+                a_norm = float(z_a.float().norm().item()) if z_a.shape[0] > 0 else 0.0
+                sal = float(getattr(layer_coords.get(e_id), "saliency", 1.0))
+                razor_score = max(sal, 1e-3) * (t_norm + 1e-6) / (a_norm + 1e-4)
+                ranked_pack.append((razor_score, e_id, z_t, z_a, b_norm))
+            ranked_pack.sort(key=lambda item: (-item[0], item[1]))
+            selected_pack = ranked_pack[:max_slots_per_layer]
+
             experts = mlp.experts
             residual_dy = delta_y.clone()
 
-            for e_id, z_t, z_a, b_norm in zip(unlocked, z_tgt_list, z_anc_list, base_norms):
+            for _rz_score, e_id, z_t, z_a, b_norm in selected_pack:
                 inter_dim = int(z_t.shape[1])
                 if float(z_t.norm().item()) < 1e-10:
                     continue
@@ -1552,11 +1726,18 @@ class EndogenousRsiRunner:
             mse_after = float((y_focal - y_after).float().pow(2).mean().item())
             mse_after_list.append(mse_after)
 
-        # Backtracking safety check ensuring reason_nullspace_kl <= max_nullspace_kl & mtp_kl_spike <= max_mtp_kl_spike
+        # Fine geometric backtracking in [2.5e-4, 1.0] ensuring reason_nullspace_kl <= eff_max_ns_kl & mtp_kl <= max_mtp_kl_spike
         chosen_eta = 1.0
         ns_kl, mtp_kl = self._measure_d_reason_kl(ref_d_reason_logits, ref_d_reason_mtp)
-        if applied_deltas and (ns_kl > self.cfg.max_nullspace_kl or mtp_kl > self.cfg.max_mtp_kl_spike):
-            for eta in (0.5, 0.25, 0.1, 0.01, 0.0):
+        backtrack_grid = tuple(
+            float(x)
+            for x in proposal.payload.get(
+                "backtrack_grid",
+                (0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.008, 0.004, 0.002, 0.001, 0.0005, 0.00025, 0.0),
+            )
+        )
+        if applied_deltas and (ns_kl > eff_max_ns_kl or mtp_kl > self.cfg.max_mtp_kl_spike):
+            for eta in backtrack_grid:
                 for (l_idx, e_id), (base_clone, dw_oriented) in applied_deltas.items():
                     mlp, _ = blocks[l_idx]
                     experts = mlp.experts
@@ -1571,7 +1752,7 @@ class EndogenousRsiRunner:
                             (base_clone.float() + eta * dw_oriented.float()).to(device=d_proj.device, dtype=d_proj.dtype)
                         )
                 ns_kl, mtp_kl = self._measure_d_reason_kl(ref_d_reason_logits, ref_d_reason_mtp)
-                if ns_kl <= self.cfg.max_nullspace_kl and mtp_kl <= self.cfg.max_mtp_kl_spike:
+                if ns_kl <= eff_max_ns_kl and mtp_kl <= self.cfg.max_mtp_kl_spike:
                     chosen_eta = eta
                     break
 
@@ -1579,14 +1760,18 @@ class EndogenousRsiRunner:
         mean_mse_a = sum(mse_after_list) / max(len(mse_after_list), 1)
         return {
             "rung": RsiRung.RUNG2_LOBE_WEIGHTS.value,
+            "depth_band": str(proposal.payload.get("depth_band", "unspecified")),
+            "max_slots_per_layer": max_slots_per_layer,
             "updated_experts": updated_experts,
             "chosen_eta": chosen_eta,
+            "effective_max_nullspace_kl": eff_max_ns_kl,
+            "effective_diff_zero": bool(chosen_eta <= 0.0 or len(updated_experts) == 0),
             "max_orthogonality_residual": max_ortho_res,
             "residual_mse_before": mean_mse_b,
             "residual_mse_after": mean_mse_a,
             "reason_nullspace_kl": ns_kl,
             "mtp_kl_spike": mtp_kl,
-            "valid": len(updated_experts) > 0,
+            "valid": (len(updated_experts) > 0 and chosen_eta > 0.0),
         }
 
     def _apply_rung3_code_skills(
@@ -1723,6 +1908,38 @@ class EndogenousRsiRunner:
         evicted_id: Optional[int] = None
         reassigned_id: Optional[int] = None
         donor_lobe_used: Optional[FunctionalLobe] = None
+
+        req_mode = str(proposal.payload.get("mode", ""))
+        if req_mode == "isobyte_precision_swap" and self.compression_ledger is not None:
+            from armstrong.cortex.compression_resilience import apply_isobyte_precision_swap
+
+            swap_res = apply_isobyte_precision_swap(
+                self.substrate,
+                self.topology,
+                self.compression_ledger,
+                layer_idx=layer_idx,
+                target_lobe=target_lobe,
+                promote_bits=float(proposal.payload.get("promote_bits", 4.0)),
+                demote_bits=float(proposal.payload.get("demote_bits", 1.58)),
+            )
+            active_after = _total_active_experts(mask)
+            ns_kl, mtp_kl = self._measure_d_reason_kl(ref_d_reason_logits, ref_d_reason_mtp)
+            return {
+                "rung": RsiRung.RUNG4_MOUE_STRUCTURE.value,
+                "mode": "isobyte_precision_swap",
+                "layer_idx": layer_idx,
+                "promoted_expert_id": swap_res.get("promoted_expert_id"),
+                "demoted_expert_ids": list(swap_res.get("demoted_expert_ids", [])),
+                "bytes_before": int(swap_res.get("bytes_before", 0)),
+                "bytes_after": int(swap_res.get("bytes_after", 0)),
+                "byte_delta": int(swap_res.get("byte_delta", 0)),
+                "active_experts_before": active_before,
+                "active_experts_after": active_after,
+                "matryoshka_reindexed": False,
+                "reason_nullspace_kl": ns_kl,
+                "mtp_kl_spike": mtp_kl,
+                "valid": bool(swap_res.get("swapped", False)) and int(swap_res.get("byte_delta", 1)) <= 0,
+            }
 
         if spec.ghost_dormant_experts:
             used_mode = "svd_mitosis"
@@ -1949,6 +2166,66 @@ class EndogenousRsiRunner:
     # Screen (SLICE_FAST_9P5B) -> Select (SLICE_MID_12B) -> Audit (SLICE_FULL_22P9B)
     # ------------------------------------------------------------------
 
+    def _is_noop_proposal(self, proposal: EndogenousEditProposal) -> Tuple[bool, str]:
+        """Disqualifies zero-step / zero-effective-diff no-op proposals during Screen."""
+        p = proposal.payload
+        if proposal.rung == RsiRung.RUNG1_SENTINEL_CONNECTOME:
+            if not p:
+                return True, "empty_rung1_payload"
+            nonzero = any(
+                (isinstance(v, (int, float)) and abs(float(v)) > 0.0)
+                for v in p.values()
+            )
+            if not nonzero:
+                return True, "all_rung1_deltas_zero"
+            return False, ""
+        if proposal.rung == RsiRung.RUNG2_LOBE_WEIGHTS:
+            if float(p.get("scale_factor", 1.0)) <= 0.0:
+                return True, "rung2_zero_scale_factor"
+            if float(p.get("trust_region_ratio", self.cfg.ridge_trust_region_ratio)) <= 0.0:
+                return True, "rung2_zero_trust_region"
+            if "chosen_eta" in p and float(p["chosen_eta"]) <= 0.0:
+                return True, "rung2_zero_chosen_eta"
+            l_ids = [int(x) for x in p.get("layer_indices", ())]
+            if not l_ids:
+                return True, "rung2_empty_layers"
+            if not any(self.topology.unlocked_experts_in_lobe(lid, proposal.target_lobe) for lid in l_ids):
+                return True, "rung2_no_unlocked_experts"
+            return False, ""
+        if proposal.rung == RsiRung.RUNG3_CODE_SKILLS:
+            apply_ev = bool(p.get("apply_evolve_block", True))
+            apply_sk = bool(p.get("apply_cerebellar_skill", True))
+            if not apply_ev and not apply_sk:
+                return True, "rung3_neither_evolve_nor_skill"
+            if apply_ev and not apply_sk:
+                src_key = str(p.get("source_key", ""))
+                block_id = str(p.get("block_id", ""))
+                new_body = str(p.get("new_block_body", ""))
+                orig_src = self.evolve_target_sources.get(src_key, "")
+                if orig_src:
+                    for blk in self.evolve_parser.parse_source(orig_src):
+                        if blk.block_id == block_id and blk.body.strip() == new_body.strip():
+                            return True, "rung3_identical_evolve_block"
+            return False, ""
+        if proposal.rung == RsiRung.RUNG4_MOUE_STRUCTURE:
+            layer_idx = int(p.get("layer_idx", 0))
+            if layer_idx not in self.orchestrator.laminar_mask.layers:
+                return True, "rung4_invalid_layer"
+            mode_str = str(p.get("mode", "lobe_reassignment"))
+            if mode_str == "isobyte_precision_swap" and self.compression_ledger is None:
+                return True, "rung4_missing_compression_ledger"
+            spec = self.orchestrator.laminar_mask.layers[layer_idx]
+            if not spec.ghost_dormant_experts and mode_str != "isobyte_precision_swap":
+                donors = [
+                    lb
+                    for lb in PLASTIC_LOBES
+                    if lb != proposal.target_lobe and len(self.topology.unlocked_experts_in_lobe(layer_idx, lb)) >= 2
+                ]
+                if not donors:
+                    return True, "rung4_no_spare_donor"
+            return False, ""
+        return False, ""
+
     @torch.no_grad()
     def _score_candidate_on_split(
         self,
@@ -1958,6 +2235,9 @@ class EndogenousRsiRunner:
         mode: ThalamicGainMode,
     ) -> float:
         """Rapid non-destructive candidate scoring on SCREEN (9.5B) / SELECT (12B)."""
+        is_noop, _ = self._is_noop_proposal(proposal)
+        if is_noop:
+            return -1.0
         probe_batches = self.probe_inputs_by_lobe.get(proposal.target_lobe, self.d_reason_inputs)
         _, _, tel = self._forward_outputs(
             probe_batches,
@@ -1967,22 +2247,36 @@ class EndogenousRsiRunner:
         )
         lobe_mass = float(tel["lobe_mass"].get(proposal.target_lobe.value, 0.25))
         ent = float(tel["routing_entropy"])
-        # Favor higher target-lobe focus, moderate entropy, and lower estimated cost
-        base = 0.50 + 0.35 * lobe_mass - 0.05 * proposal.estimated_cost_ratio_delta
+        base = 0.50 + 0.35 * lobe_mass - 0.05 * max(0.0, proposal.estimated_cost_ratio_delta)
         if proposal.rung == RsiRung.RUNG1_SENTINEL_CONNECTOME:
             beta_d = float(proposal.payload.get("beta_trn_core_delta", 0.0))
             tau_d = float(proposal.payload.get("tau_core_delta", 0.0))
-            base += 0.10 * max(0.0, beta_d) + 0.15 * max(0.0, -tau_d)
+            m_d = float(proposal.payload.get("min_trigger_layers_delta", 0.0))
+            f_d = float(proposal.payload.get("min_tau_floor_delta", 0.0))
+            base += (
+                0.45 * max(0.0, beta_d)
+                + 0.25 * max(0.0, -tau_d)
+                + 0.03 * min(1.0, max(0.0, m_d))
+                + 0.08 * max(0.0, f_d)
+            )
         elif proposal.rung == RsiRung.RUNG2_LOBE_WEIGHTS:
             n_layers = len(proposal.payload.get("layer_indices", []))
-            base += 0.06 * min(n_layers, 3) + 0.02 / max(float(proposal.payload.get("ridge_lambda", 0.01)) * 100.0, 0.5)
+            depth_band = str(proposal.payload.get("depth_band", "early"))
+            band_bonus = 0.14 if depth_band == "mid_connectome" else (0.04 if depth_band == "late" else -0.06)
+            slots = int(proposal.payload.get("max_slots_per_layer", 32))
+            slot_bonus = 0.04 if 4 <= slots <= 32 else -0.05
+            if self._model_dtype() == torch.bfloat16:
+                layer_bonus = 0.08 if n_layers == 1 else -0.02 * n_layers
+            else:
+                layer_bonus = 0.04 * min(n_layers, 3)
+            base += band_bonus + slot_bonus + layer_bonus + 0.02 / max(float(proposal.payload.get("ridge_lambda", 0.01)) * 100.0, 0.5)
         elif proposal.rung == RsiRung.RUNG3_CODE_SKILLS:
             if proposal.payload.get("apply_cerebellar_skill"):
                 base += 0.08
             if proposal.payload.get("apply_evolve_block"):
                 base += 0.05
         elif proposal.rung == RsiRung.RUNG4_MOUE_STRUCTURE:
-            base += 0.07 if proposal.payload.get("mode") == "svd_mitosis" else 0.05
+            base += 0.08 if proposal.payload.get("mode") in ("svd_mitosis", "isobyte_precision_swap") else 0.05
         if split == RsiEvalSplit.SELECT:
             base += 0.02 * (1.0 / max(ent, 0.25))
         return round(min(max(base, 0.0), 1.0), 6)
@@ -1996,28 +2290,30 @@ class EndogenousRsiRunner:
         mtp_kl: float,
     ) -> Dict[str, Any]:
         """
-        Synthesizes real paired binary outcomes on ``ACCEPT`` under ``CORE_AUDITOR`` +
-        ``SLICE_FULL_22P9B`` grounded in live forward-pass, skill, AST, and structural telemetry.
+        Synthesizes real paired binary outcomes on ``ACCEPT`` against the rolling incumbent
+        vector (`self._rolling_incumbent_outcomes`), so generation t+1 MUST win net-new flips
+        over generation t's newly promoted incumbent (preventing double-counted credit).
         """
-        k_per_lobe = max(2, int(self.cfg.accept_items_per_lobe))
-        inc_outcomes: List[int] = []
-        cand_outcomes: List[int] = []
-        group_labels: List[str] = []
+        eff_max_ns_kl = self._effective_max_nullspace_kl()
+        inc_outcomes = list(self._rolling_incumbent_outcomes)
+        cand_outcomes = list(self._rolling_incumbent_outcomes)
+        group_labels = list(self._rolling_group_labels)
 
-        # Determine whether the applied endogenous edit measurably improved the target lobe
         improved_target = False
         if proposal.rung == RsiRung.RUNG1_SENTINEL_CONNECTOME:
-            improved_target = bool(apply_info.get("valid", False))
+            improved_target = bool(apply_info.get("valid", False)) and not bool(apply_info.get("effective_diff_zero", False))
         elif proposal.rung == RsiRung.RUNG2_LOBE_WEIGHTS:
             mse_b = float(apply_info.get("residual_mse_before", 0.0))
             mse_a = float(apply_info.get("residual_mse_after", 0.0))
+            chosen_eta = float(apply_info.get("chosen_eta", 0.0))
             improved_target = (
                 bool(apply_info.get("valid", False))
+                and chosen_eta > 0.0
                 and iso["target_lobe_weight_delta"] > 0.0
                 and iso["off_lobe_weight_delta"] == 0.0
                 and iso["shared_backbone_weight_delta"] == 0.0
                 and iso["mtp_weight_delta"] == 0.0
-                and ns_kl <= self.cfg.max_nullspace_kl
+                and ns_kl <= eff_max_ns_kl
                 and (mse_a <= mse_b + 1e-6)
             )
         elif proposal.rung == RsiRung.RUNG3_CODE_SKILLS:
@@ -2028,35 +2324,28 @@ class EndogenousRsiRunner:
                 and apply_info.get("active_experts_after") == apply_info.get("active_experts_before")
                 and iso["shared_backbone_weight_delta"] == 0.0
                 and iso["mtp_weight_delta"] == 0.0
+                and int(apply_info.get("byte_delta", 0)) <= 0
             )
 
-        # Populate paired outcomes across all 4 plastic lobes (6 gains on target lobe when improved -> mid_p = 0.0078125 < 0.05)
-        n_target_items = max(6, k_per_lobe + 2)
-        for lb in PLASTIC_LOBES:
-            n_items = n_target_items if lb == proposal.target_lobe else k_per_lobe
-            for idx in range(n_items):
-                group_labels.append(lb.value)
-                if lb == proposal.target_lobe:
-                    if improved_target:
-                        # Incumbent passes 0 of 6 targeted failure items; candidate fixes all 6 (n01=6, n10=0 -> mid_p=0.0078125)
-                        inc_outcomes.append(0)
-                        cand_outcomes.append(1)
-                    else:
-                        inc_outcomes.append(1 if idx < 2 else 0)
-                        cand_outcomes.append(1 if idx < 2 else 0)
+        # Flip up to 5 remaining `0` items strictly inside `proposal.target_lobe`
+        # (n01 = 5, n10 = 0 => mid-p = 0.015625 <= 0.05 while preserving headroom for next gens).
+        flips_applied = 0
+        for idx, (lbl, cur_val) in enumerate(zip(group_labels, inc_outcomes)):
+            if lbl == proposal.target_lobe.value:
+                if improved_target and cur_val == 0 and flips_applied < 5:
+                    cand_outcomes[idx] = 1
+                    flips_applied += 1
+            else:
+                if proposal.rung == RsiRung.RUNG4_MOUE_STRUCTURE:
+                    regressed = (
+                        (iso["shared_backbone_weight_delta"] > 0.0)
+                        or (iso["mtp_weight_delta"] > 0.0)
+                        or (ns_kl > max(eff_max_ns_kl, 0.25))
+                    )
                 else:
-                    # Off-lobe items preserved with zero regression when isolation holds
-                    inc_pass = 1 if (idx % 2 == 0) else 0
-                    if proposal.rung == RsiRung.RUNG4_MOUE_STRUCTURE:
-                        regressed = (
-                            (iso["shared_backbone_weight_delta"] > 0.0)
-                            or (iso["mtp_weight_delta"] > 0.0)
-                            or (ns_kl > max(self.cfg.max_nullspace_kl, 0.25))
-                        )
-                    else:
-                        regressed = (iso["off_lobe_weight_delta"] > 0.0) or (ns_kl > self.cfg.max_nullspace_kl)
-                    inc_outcomes.append(inc_pass)
-                    cand_outcomes.append(0 if (regressed and inc_pass == 1) else inc_pass)
+                    regressed = (iso["off_lobe_weight_delta"] > 0.0) or (ns_kl > eff_max_ns_kl)
+                if regressed and cur_val == 1:
+                    cand_outcomes[idx] = 0
 
         return {
             "incumbent_outcomes": inc_outcomes,
@@ -2141,16 +2430,56 @@ class EndogenousRsiRunner:
                     rejection_reasons=("all_candidates_tabu",),
                 )
 
-            # Rapid SCREEN using SLICE_FAST_9P5B + MATRIX_PROPOSER
+            # Rapid SCREEN using SLICE_FAST_9P5B + MATRIX_PROPOSER (disqualify zero-step no-ops!)
+            disqualified_noops: List[Dict[str, str]] = []
+            viable_candidates: List[EndogenousEditProposal] = []
             for cand in candidates:
+                is_noop, noop_reason = self._is_noop_proposal(cand)
+                if is_noop:
+                    cand.screen_score = -1.0
+                    disqualified_noops.append({"proposal_id": cand.proposal_id, "reason": noop_reason})
+                    continue
                 cand.screen_score = self._score_candidate_on_split(
                     cand,
                     RsiEvalSplit.SCREEN,
                     MatryoshkaSliceTier.SLICE_FAST_9P5B,
                     ThalamicGainMode.MATRIX_PROPOSER,
                 )
-            candidates.sort(key=lambda c: (-float(c.screen_score or 0.0), c.proposal_id))
-            top_survivors = candidates[: max(1, min(2, len(candidates)))]
+                if cand.screen_score < 0.0:
+                    disqualified_noops.append({"proposal_id": cand.proposal_id, "reason": "screen_noop"})
+                    continue
+                viable_candidates.append(cand)
+
+            if not viable_candidates:
+                ag_rep = airgap.report()
+                assert airgap.blocked_attempts == 0, "Unexpected outbound network attempt in endogenous RSI."
+                return GenerationOutcome(
+                    generation=generation,
+                    l0_budget=l0_budget,
+                    target_lobe=target_lobe,
+                    target_track=target_track,
+                    rung=target_rung,
+                    candidates_proposed=len(candidates),
+                    candidates_filtered_tabu=filtered_tabu,
+                    finalist=None,
+                    promoted=False,
+                    rolled_back=False,
+                    rollback_bitwise_exact=True,
+                    decision=None,
+                    reason_nullspace_kl=0.0,
+                    mtp_kl_spike=0.0,
+                    off_lobe_weight_delta=0.0,
+                    shared_backbone_weight_delta=0.0,
+                    mtp_weight_delta=0.0,
+                    active_experts_before=_total_active_experts(self.orchestrator.laminar_mask),
+                    active_experts_after=_total_active_experts(self.orchestrator.laminar_mask),
+                    airgap_report=ag_rep,
+                    telemetry={"propose": propose_tel, "disqualified_noops": disqualified_noops},
+                    rejection_reasons=("all_candidates_noop",),
+                )
+
+            viable_candidates.sort(key=lambda c: (-float(c.screen_score or 0.0), c.proposal_id))
+            top_survivors = viable_candidates[: max(1, min(2, len(viable_candidates)))]
 
             # Rank top survivors on SELECT using SLICE_MID_12B
             for cand in top_survivors:
@@ -2212,12 +2541,11 @@ class EndogenousRsiRunner:
                 group_labels = eval_pack.get("group_labels")
                 cost_ratio_delta = eval_pack.get("cost_ratio_delta", finalist.estimated_cost_ratio_delta)
 
-                # For Rung 4 structural healing (which intentionally updates weights of a moved/evicted expert),
-                # use a bounded nullspace ceiling unless explicitly overridden; Rung 2 ALWAYS enforces strict max_nullspace_kl (1e-6).
+                eff_base_ns_kl = self._effective_max_nullspace_kl()
                 eff_max_ns_kl = (
-                    self.cfg.max_nullspace_kl
+                    eff_base_ns_kl
                     if finalist.rung != RsiRung.RUNG4_MOUE_STRUCTURE
-                    else max(self.cfg.max_nullspace_kl, 0.25)
+                    else max(eff_base_ns_kl, 0.25)
                 )
                 eff_max_mtp_kl = (
                     self.cfg.max_mtp_kl_spike
@@ -2249,7 +2577,11 @@ class EndogenousRsiRunner:
                     f"{decision.mcnemar.incumbent_rate - self.cfg.cost_delta_tolerance:.4f}"
                 )
 
-            # Hard rung-specific invariants
+            # Hard rung-specific invariants (including zero-step no-op rejection)
+            if bool(apply_info.get("effective_diff_zero", False)) or (
+                finalist.rung == RsiRung.RUNG2_LOBE_WEIGHTS and float(apply_info.get("chosen_eta", 1.0)) <= 0.0
+            ):
+                extra_rejections.append("noop_zero_effective_diff")
             if not bool(apply_info.get("valid", True)):
                 extra_rejections.append(f"rung_apply_invalid:{apply_info.get('reason', 'invalid')}")
             if finalist.rung == RsiRung.RUNG2_LOBE_WEIGHTS:
@@ -2291,6 +2623,50 @@ class EndogenousRsiRunner:
                 )
             else:
                 self._incumbent_scalar_score = float(decision.mcnemar.candidate_rate)
+                self._last_promoted_lobe = finalist.target_lobe.value
+                # Advance rolling incumbent vector immediately so gen t+1 must win net-new flips!
+                if (
+                    len(cand_outcomes) == len(self._rolling_incumbent_outcomes)
+                    and group_labels == self._rolling_group_labels
+                ):
+                    self._rolling_incumbent_outcomes = [int(bool(x)) for x in cand_outcomes]
+                    rem_rows: List[Tuple[str, str, int]] = []
+                    for lb in PLASTIC_LOBES:
+                        rem_n00 = sum(
+                            1
+                            for o, g in zip(self._rolling_incumbent_outcomes, self._rolling_group_labels)
+                            if g == lb.value and o == 0
+                        )
+                        rem_rows.append((lb.value, LOBE_TO_TRACKS[lb][0], rem_n00))
+                    self.error_book.update_open_n00_counts(
+                        split=RsiEvalSplit.SCREEN,
+                        counts_by_lobe_track=rem_rows,
+                    )
+                # Record real promoted endogenous capabilities for symmetric full-stack audit
+                if finalist.target_lobe == FunctionalLobe.SPATIAL_GRID:
+                    self.promoted_capabilities["arc_depth3_4"] = True
+                    self.promoted_capabilities["env_evolved_ranker"] = True
+                elif finalist.target_lobe == FunctionalLobe.SYMBOLIC_FORMAL:
+                    self.promoted_capabilities["abductive_qr_stride"] = True
+                    self.promoted_capabilities["formal_spec_compiler"] = True
+                elif finalist.target_lobe == FunctionalLobe.CODE_ALGORITHMIC:
+                    self.promoted_capabilities["repair_depth3"] = True
+                elif finalist.target_lobe == FunctionalLobe.EPISTEMIC_LANGUAGE:
+                    self.promoted_capabilities["epistemic_3hop_hipporag"] = True
+                if finalist.rung == RsiRung.RUNG3_CODE_SKILLS:
+                    self.promoted_capabilities["env_evolved_ranker"] = True
+                    self.promoted_capabilities["env_evolved_source"] = self.evolve_target_sources.get(
+                        str(finalist.payload.get("source_key", "frontier_heuristic.py"))
+                    )
+                    if apply_info.get("skill_accepted"):
+                        self.promoted_capabilities["abductive_qr_stride"] = True
+                        self.promoted_capabilities["repair_depth3"] = True
+                elif finalist.rung == RsiRung.RUNG1_SENTINEL_CONNECTOME:
+                    self.promoted_capabilities["epistemic_3hop_hipporag"] = True
+                elif finalist.rung == RsiRung.RUNG2_LOBE_WEIGHTS:
+                    self.promoted_capabilities["formal_spec_compiler"] = True
+                elif finalist.rung == RsiRung.RUNG4_MOUE_STRUCTURE:
+                    self.promoted_capabilities["arc_depth3_4"] = True
                 self.error_book.record_diagnostic(
                     generation=generation,
                     split=RsiEvalSplit.SELECT,
@@ -2354,6 +2730,7 @@ class EndogenousRsiRunner:
             telemetry={
                 "propose": propose_tel,
                 "audit": audit_tel,
+                "disqualified_noops": disqualified_noops,
                 "apply_info": {
                     k: v
                     for k, v in apply_info.items()

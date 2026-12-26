@@ -88,6 +88,11 @@ from armstrong.training.azr_self_play import (
     AzrTaskType,
 )
 from armstrong.training.distill_rewriter import DistillationTrajectoryRewriter
+from armstrong.training.moe_rlvr_stabilizer import (
+    MoeRlvrPolicyConfig,
+    MoeRlvrStabilizer,
+    R3RoutingReplayLock,
+)
 from armstrong.training.tree_grpo_loss import (
     TreeBranchSample,
     TreeGrpoLoss,
@@ -712,7 +717,14 @@ def run_stage1_brain_v1_sft(
     ckpt_audit = _audit_47467_checkpointing(model, ckpt_audit_raw)
 
     trainable_params, orig_req_grad, vram_audit = configure_vram_safe_trainable_params(model, device)
-    optimizer = torch.optim.AdamW(trainable_params, lr=float(lr), weight_decay=0.0)
+    stabilizer = MoeRlvrStabilizer(variant="gspo_r3_stabilized")
+    if orig_req_grad is None:
+        orig_req_grad = {n: bool(p.requires_grad) for n, p in model.named_parameters()}
+    optimizer, eff_trainable_params, frozen_norms, stab_summary = stabilizer.build_optimizer(
+        model,
+        trainable_params,
+        lr_override=float(lr),
+    )
 
     effective_mask = (obs_mask_t > 0) & (resp_mask_t > 0)
     obs_positions = (obs_mask_t == 0) & (resp_mask_t > 0)
@@ -720,12 +732,14 @@ def run_stage1_brain_v1_sft(
         raise RuntimeError("Stage 1 SFT has zero <obs> positions in batch.")
 
     loss_history: List[float] = []
+    grad_norm_history: List[float] = []
     max_obs_grad_seen = 0.0
     last_cortex_grad_norm = 0.0
 
     model.train()
     try:
         for _step in range(max(1, int(sft_steps))):
+            stabilizer.apply_warmup(optimizer, _step)
             optimizer.zero_grad(set_to_none=True)
             logits_full = _forward_model_logits(model, full_input_ids)
             pred_logits = logits_full[:, :-1, :]
@@ -764,8 +778,8 @@ def run_stage1_brain_v1_sft(
                     f"Stage 1 SFT invalid gradient flow: loss={loss.item()}, cortex_grad_norm={cortex_grad_norm}"
                 )
 
-            torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
-            optimizer.step()
+            g_norm = stabilizer.clip_and_step(optimizer, eff_trainable_params)
+            grad_norm_history.append(round(float(g_norm), 6))
             loss_history.append(round(float(loss.item()), 6))
     finally:
         model.eval()
@@ -774,6 +788,12 @@ def run_stage1_brain_v1_sft(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    s1_health = MoeRlvrStabilizer.assert_stage1_health(
+        initial_loss=loss_history[0],
+        final_loss=loss_history[-1],
+        obs_max_abs_grad=max_obs_grad_seen,
+        loss_history=loss_history,
+    )
     elapsed_sec = round(time.perf_counter() - t0, 3)
     return {
         "passed": True,
@@ -784,6 +804,9 @@ def run_stage1_brain_v1_sft(
         "final_loss": loss_history[-1],
         "loss_delta": round(loss_history[-1] - loss_history[0], 6),
         "loss_history": loss_history,
+        "grad_norm_history": grad_norm_history,
+        "stabilizer": stab_summary,
+        "circuit_breakers": s1_health,
         "active_cortex_tokens": int(effective_mask.sum().item()),
         "obs_tokens_masked": int(obs_positions.sum().item()),
         "obs_max_abs_grad": float(max_obs_grad_seen),
@@ -943,20 +966,30 @@ def run_stage2_azr_tree_grpo(
     ckpt_audit_raw = configure_qwen35_moe_checkpointing(model, use_reentrant=False)
     ckpt_audit = _audit_47467_checkpointing(model, ckpt_audit_raw)
 
-    # Snapshot initial reference & rollout log-probs before RL updates
+    # Snapshot initial reference & rollout log-probs AND R3 top-K routing masks before RL updates
+    stabilizer = MoeRlvrStabilizer(variant="gspo_r3_stabilized")
+    r3_lock = R3RoutingReplayLock(top_k=int(getattr(substrate.cfg, "num_experts_per_tok", 4)))
     model.eval()
     with torch.no_grad():
-        ref_logits = _forward_model_logits(model, full_input_ids)[:, :-1, :].float()
+        with r3_lock.capture_rollout(substrate):
+            ref_logits = _forward_model_logits(model, full_input_ids)[:, :-1, :].float()
         ref_lp_vocab = F.log_softmax(ref_logits, dim=-1)
         ref_log_probs = ref_lp_vocab.gather(dim=-1, index=target_ids.unsqueeze(-1)).squeeze(-1)
         old_log_probs = ref_log_probs.detach().clone()
 
-    loss_fn = TreeGrpoLoss(clip_eps=0.2, kl_beta=0.04)
     trainable_params, orig_req_grad, vram_audit = configure_vram_safe_trainable_params(model, device)
-    optimizer = torch.optim.AdamW(trainable_params, lr=float(lr), weight_decay=0.0)
+    if orig_req_grad is None:
+        orig_req_grad = {n: bool(p.requires_grad) for n, p in model.named_parameters()}
+    optimizer, eff_trainable_params, _frozen_norms, stab_summary = stabilizer.build_optimizer(
+        model,
+        trainable_params,
+        lr_override=float(lr),
+    )
 
     loss_history: List[float] = []
     kl_history: List[float] = []
+    approx_kl_history: List[float] = []
+    grad_norm_history: List[float] = []
     max_obs_grad_seen = 0.0
     last_cortex_grad_norm = 0.0
     last_metrics: Dict[str, float] = {}
@@ -964,18 +997,19 @@ def run_stage2_azr_tree_grpo(
     model.train()
     try:
         for _step in range(max(1, int(rlvr_steps))):
+            stabilizer.apply_warmup(optimizer, _step)
             optimizer.zero_grad(set_to_none=True)
-            cur_logits = _forward_model_logits(model, full_input_ids)[:, :-1, :]
+            with r3_lock.replay_locked(substrate, enabled=bool(stabilizer.cfg.use_r3_routing_replay)):
+                cur_logits = _forward_model_logits(model, full_input_ids)[:, :-1, :]
             cur_logits.retain_grad()
 
-            loss, metrics_t = loss_fn.compute_from_brain_v1_logits(
+            loss, metrics_t = stabilizer.compute_stabilized_grpo_loss(
                 logits=cur_logits,
                 target_ids=target_ids,
                 old_log_probs=old_log_probs,
                 ref_log_probs=ref_log_probs,
                 advantages=combined_adv,
-                texts=texts,
-                tokenizer=tokenizer,
+                obs_mask=obs_mask_verify,
                 response_mask=resp_mask,
             )
             loss.backward()
@@ -993,11 +1027,12 @@ def run_stage2_azr_tree_grpo(
             if not math.isfinite(float(loss.item())):
                 raise AssertionError(f"Stage 2 Tree-GRPO produced non-finite loss: {loss.item()}")
 
-            torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
-            optimizer.step()
+            g_norm = stabilizer.clip_and_step(optimizer, eff_trainable_params)
+            grad_norm_history.append(round(float(g_norm), 6))
 
             loss_history.append(round(float(loss.item()), 6))
             kl_history.append(round(float(metrics_t["kl_loss"].item()), 6))
+            approx_kl_history.append(round(float(metrics_t["approx_kl"].item()), 6))
             last_metrics = {k: round(float(v.item()), 6) for k, v in metrics_t.items()}
     finally:
         model.eval()
@@ -1006,6 +1041,14 @@ def run_stage2_azr_tree_grpo(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    max_approx_kl = max(approx_kl_history) if approx_kl_history else 0.0
+    s2_health = MoeRlvrStabilizer.assert_stage2_health(
+        max_approx_kl=max_approx_kl,
+        obs_max_abs_grad=max_obs_grad_seen,
+        loss_history=loss_history,
+        grad_norms=grad_norm_history,
+        kl_ceiling=0.5,
+    )
     elapsed_sec = round(time.perf_counter() - t0, 3)
     return {
         "passed": True,
@@ -1023,6 +1066,11 @@ def run_stage2_azr_tree_grpo(
         "loss_delta": round(loss_history[-1] - loss_history[0], 6),
         "loss_history": loss_history,
         "kl_history": kl_history,
+        "approx_kl_history": approx_kl_history,
+        "max_approx_kl": round(float(max_approx_kl), 6),
+        "grad_norm_history": grad_norm_history,
+        "stabilizer": {**stab_summary, "r3_capture_hits": r3_lock.capture_hits, "r3_replay_hits": r3_lock.replay_hits},
+        "circuit_breakers": s2_health,
         "final_metrics": last_metrics,
         "active_cortex_tokens": int(cortex_positions.sum().item()),
         "obs_tokens_masked": int(obs_positions.sum().item()),

@@ -1760,10 +1760,7 @@ class TestRing0IntegrityAndFirewallCompatibility(unittest.TestCase):
         self.assertGreater(fw.files_scanned, 0)
 
         # Verify against real repo manifest if present, and also round-trip a temp manifest on worktree
-        repo_manifest = Path(
-            "/home/keanu/.gemini/antigravity/worktrees/armstrong/"
-            "project_armstrong_omega_frontier/artifacts/ring0_sha256_manifest.json"
-        )
+        repo_manifest = WORKTREE_ROOT / "artifacts" / "ring0_sha256_manifest.json"
         if repo_manifest.is_file():
             verified = verify_integrity(repo_manifest, repo_root=WORKTREE_ROOT)
             self.assertEqual(len(verified), 4)

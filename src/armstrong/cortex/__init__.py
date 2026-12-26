@@ -49,6 +49,19 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "compute_razor_consensus_salience": (".matryoshka_slicing", "compute_razor_consensus_salience"),
     "build_nested_order": (".matryoshka_slicing", "build_nested_order"),
     "MatryoshkaSliceRuntime": (".matryoshka_slicing", "MatryoshkaSliceRuntime"),
+    "ExpertPrecisionEntry": (".compression_resilience", "ExpertPrecisionEntry"),
+    "ExpertPrecisionLedger": (".compression_resilience", "ExpertPrecisionLedger"),
+    "GdnRecurrentStateGuard": (".compression_resilience", "GdnRecurrentStateGuard"),
+    "GdnStateCheckpoint": (".compression_resilience", "GdnStateCheckpoint"),
+    "HybridMoeMixedPrecisionCompressor": (".compression_resilience", "HybridMoeMixedPrecisionCompressor"),
+    "apply_isobyte_precision_swap": (".compression_resilience", "apply_isobyte_precision_swap"),
+    "apply_structural_gen_cut": (".compression_resilience", "apply_structural_gen_cut"),
+    "capture_pre_compression_reference": (".compression_resilience", "capture_pre_compression_reference"),
+    "estimate_tensor_compressed_bytes": (".compression_resilience", "estimate_tensor_compressed_bytes"),
+    "fwht_blockwise": (".compression_resilience", "fwht_blockwise"),
+    "heal_compressed_moe_and_mtp": (".compression_resilience", "heal_compressed_moe_and_mtp"),
+    "ifwht_blockwise": (".compression_resilience", "ifwht_blockwise"),
+    "quantize_tensor_lowbit": (".compression_resilience", "quantize_tensor_lowbit"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())

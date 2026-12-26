@@ -645,8 +645,11 @@ class CorticalSubstrate:
 
             # Pre-initialize torch._dynamo BEFORE entering `with torch.device("meta"):` to avoid
             # PyTorch 2.8 + transformers 5.x circular import in torch._dynamo.variables.torch_function.
+            # Use importlib.import_module so `torch` is never bound as a local variable.
             try:
-                import torch._dynamo  # noqa: F401
+                import importlib
+
+                importlib.import_module("torch._dynamo")
             except Exception:
                 pass
 

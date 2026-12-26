@@ -29,6 +29,7 @@ def build_omega_solver_hooks(
     z3_timeout_ms: int = 800,
     enable_venn_abers_calibration: bool = True,
     trajectory_calibrator: Optional[Any] = None,
+    promoted_capabilities: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Callable[..., Any]]:
     """
     Returns the surviving Phase-2/Gen-3 Omega solver hook dict for ``ArmstrongGauntletSolver``:
@@ -70,6 +71,14 @@ def build_omega_solver_hooks(
         "formal_solver": formal.solve_formal_task,
         "epistemic_solver": w1.solve_epistemic_task,
     }
+    if promoted_capabilities:
+        from armstrong.runtime.frontier_rsi_hooks import wrap_omega_hooks_with_promoted_capabilities
+
+        hooks = wrap_omega_hooks_with_promoted_capabilities(
+            hooks,
+            promoted_capabilities=promoted_capabilities,
+            response_cls=response_cls,
+        )
     if enable_venn_abers_calibration:
         from armstrong.runtime.venn_abers_calibration import HolisticTrajectoryCalibrator
 
@@ -388,6 +397,7 @@ class ArmstrongBrainOrchestrator:
         z3_timeout_ms: int = 800,
         enable_venn_abers_calibration: bool = True,
         trajectory_calibrator: Optional[Any] = None,
+        promoted_capabilities: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Callable[..., Any]]:
         """Builds the surviving Phase-2 Omega solver hooks bound for gauntlet evaluation."""
         return build_omega_solver_hooks(
@@ -396,6 +406,7 @@ class ArmstrongBrainOrchestrator:
             z3_timeout_ms=z3_timeout_ms,
             enable_venn_abers_calibration=enable_venn_abers_calibration,
             trajectory_calibrator=trajectory_calibrator,
+            promoted_capabilities=promoted_capabilities,
         )
 
     def compile_trace_skill(
