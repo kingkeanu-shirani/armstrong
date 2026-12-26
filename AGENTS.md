@@ -13,6 +13,7 @@ Armstrong is a neuromorphic cognitive core built on `Qwen/Qwen3.6-35B-A3B` (`Qwe
    - Exact `pytest` and benchmark metrics
    - Any open blockers or architectural questions for the Carbon High Orchestrator
 5. Mission Control Telemetry: Update `artifacts/progress.json` for live milestone/worker tracking (served locally via `scripts/05_serve_progress.py` on `http://127.0.0.1:8765`).
+6. Google Drive `Armstrong_Sync` Bus: After every milestone or `/goal` run, sync `artifacts/carbon_sync.md`, `artifacts/progress.json`, and `< 5 MB` summary JSON/Markdown reports (never `.safetensors`/`.pt`/`.bin` weights) to Google Drive `Armstrong_Sync/` via the `drive` MCP server, and read/update queued specs in `Armstrong_Task_Queue` via the `docs` MCP server (see `scripts/sync_drive_bus.md` and `.agents/rules/drive_sync_bus.md`).
 
 ## Custom Subagents
 - `.agents/agents/cortex-surgeon.md` — CHAP/Brodmann MoE surgery, Cale masking, Ghost-Receptor preservation, and multi-shard safetensors packing.
