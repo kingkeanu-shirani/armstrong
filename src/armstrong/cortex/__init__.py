@@ -62,6 +62,20 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "heal_compressed_moe_and_mtp": (".compression_resilience", "heal_compressed_moe_and_mtp"),
     "ifwht_blockwise": (".compression_resilience", "ifwht_blockwise"),
     "quantize_tensor_lowbit": (".compression_resilience", "quantize_tensor_lowbit"),
+    "DEFAULT_PACK_GROUP_SIZE": (".compression_resilience", "DEFAULT_PACK_GROUP_SIZE"),
+    "VALID_PACK_FORMATS": (".compression_resilience", "VALID_PACK_FORMATS"),
+    "BitPackedLinear": (".compression_resilience", "BitPackedLinear"),
+    "BitPackedExperts3D": (".compression_resilience", "BitPackedExperts3D"),
+    "BitPackedSafetensorsCodec": (".compression_resilience", "BitPackedSafetensorsCodec"),
+    "pack_ternary_5per_byte": (".compression_resilience", "pack_ternary_5per_byte"),
+    "unpack_ternary_5per_byte": (".compression_resilience", "unpack_ternary_5per_byte"),
+    "pack_2bit_4per_byte": (".compression_resilience", "pack_2bit_4per_byte"),
+    "unpack_2bit_4per_byte": (".compression_resilience", "unpack_2bit_4per_byte"),
+    "pack_4bit_2per_byte": (".compression_resilience", "pack_4bit_2per_byte"),
+    "unpack_4bit_2per_byte": (".compression_resilience", "unpack_4bit_2per_byte"),
+    "PrefrontalWorldModel": (".prefrontal_world_model", "PrefrontalWorldModel"),
+    "RolloutScore": (".prefrontal_world_model", "RolloutScore"),
+    "TransitionStats": (".prefrontal_world_model", "TransitionStats"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())

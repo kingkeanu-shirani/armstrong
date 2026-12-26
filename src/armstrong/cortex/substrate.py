@@ -212,7 +212,12 @@ def _dispatch_model_to_device(
                         param.data.to(dtype=dtype), requires_grad=param.requires_grad
                     )
             for b_name, buf in list(mod._buffers.items()):
-                if buf is not None and buf.dtype in _STANDARD_FLOAT_DTYPES and buf.dtype != dtype:
+                if (
+                    buf is not None
+                    and buf.dtype in _STANDARD_FLOAT_DTYPES
+                    and buf.dtype != dtype
+                    and not b_name.endswith("_scales")
+                ):
                     mod._buffers[b_name] = buf.to(dtype=dtype)
 
     if device_map is None or device_map == "cpu":
@@ -698,6 +703,16 @@ class CorticalSubstrate:
             state_dict.update(load_file(str(sp), device="cpu"))
 
         # Strict shape validation before loading (required especially when `assign=True` on meta tensors)
+        bitpack_meta = surgery_meta.get("bitpack") if isinstance(surgery_meta, dict) else None
+        bitpack_enabled = bool(isinstance(bitpack_meta, dict) and bitpack_meta.get("enabled", False))
+        bitpack_installed = 0
+        if bitpack_enabled:
+            from armstrong.cortex.compression_resilience import BitPackedSafetensorsCodec
+
+            bitpack_installed, state_dict = BitPackedSafetensorsCodec.install_bitpacked_modules(
+                model, bitpack_meta, state_dict
+            )
+
         model_sd = model.state_dict()
         shape_mismatches: List[Tuple[str, Tuple[int, ...], Tuple[int, ...]]] = []
         for k, expected in model_sd.items():
@@ -732,7 +747,15 @@ class CorticalSubstrate:
             hf_tie = bool(getattr(getattr(model, "config", None), "tie_word_embeddings", False))
             if hf_tie:
                 tied_key_set.add("lm_head.weight")
-            non_tied_missing = [k for k in missing_keys if k not in tied_key_set]
+            if bitpack_enabled:
+                # Buffers already bound inside installed BitPackedLinear / BitPackedExperts3D
+                non_tied_missing = [
+                    k for k in missing_keys
+                    if k not in tied_key_set
+                    and not k.endswith(("_packed", "_scales", ".qweight_packed", ".weight_scales"))
+                ]
+            else:
+                non_tied_missing = [k for k in missing_keys if k not in tied_key_set]
             if non_tied_missing:
                 raise RuntimeError(
                     f"Missing key(s) in pruned checkpoint state_dict: {non_tied_missing[:10]}"
@@ -745,7 +768,8 @@ class CorticalSubstrate:
 
         # 8. Cast floating-point weights to dtype & dispatch to device_map
         _dispatch_model_to_device(model, device_map=device_map, dtype=dtype)
-        cls._maybe_enable_grouped_mm_experts(model)
+        if not bitpack_enabled:
+            cls._maybe_enable_grouped_mm_experts(model)
         model.eval()
 
         # 9. Attach laminar_mask and ghost_router_weights onto CorticalSubstrate
@@ -764,6 +788,9 @@ class CorticalSubstrate:
             laminar_mask=laminar_mask,
         )
         inst.preserved_mtp_state_dict = preserved_mtp_state_dict
+        inst.bitpack_enabled = bitpack_enabled
+        inst.bitpack_installed_modules = bitpack_installed
+        inst.bitpack_format = str(bitpack_meta.get("pack_format")) if bitpack_enabled else None
         return inst
 
     def _max_main_language_layers(self) -> Optional[int]:

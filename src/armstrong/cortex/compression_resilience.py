@@ -45,8 +45,12 @@ from armstrong.cortex.substrate import CorticalSubstrate
 from armstrong.sleep.cortical_plasticity import NullSpaceSleepConsolidator
 
 DEFAULT_GROUP_SIZE: int = 64
+DEFAULT_PACK_GROUP_SIZE: int = 128
 REFERENCE_22P89B_TOTAL_PARAMS: int = 22_890_000_000
 REFERENCE_22P89B_PROTECTED_FRAC: float = 0.085  # embeddings, lm_head, ViT, routers, MTP, norms, shared
+
+_HADAMARD_CACHE: Dict[Tuple[int, str, torch.dtype], torch.Tensor] = {}
+_RADEMACHER_CACHE: Dict[Tuple[int, int, str], torch.Tensor] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +66,10 @@ def _largest_pow2_divisor(n: int, cap: int = 64) -> int:
 
 
 def _hadamard_matrix(size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (int(size), str(device), dtype)
+    cached = _HADAMARD_CACHE.get(key)
+    if cached is not None:
+        return cached
     h = torch.ones((1, 1), device=device, dtype=torch.float32)
     cur = 1
     while cur < size:
@@ -69,13 +77,23 @@ def _hadamard_matrix(size: int, device: torch.device, dtype: torch.dtype) -> tor
         bot = torch.cat([h, -h], dim=1)
         h = torch.cat([top, bot], dim=0)
         cur *= 2
-    return (h / math.sqrt(float(size))).to(dtype=dtype)
+    out = (h / math.sqrt(float(size))).to(dtype=dtype)
+    if len(_HADAMARD_CACHE) < 64:
+        _HADAMARD_CACHE[key] = out
+    return out
 
 
 def _rademacher_signs(length: int, seed: int, device: torch.device) -> torch.Tensor:
+    key = (int(length), int(seed), str(device))
+    cached = _RADEMACHER_CACHE.get(key)
+    if cached is not None:
+        return cached
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
     bits = torch.randint(0, 2, (int(length),), generator=gen)
-    return (bits.float() * 2.0 - 1.0).to(device=device)
+    out = (bits.float() * 2.0 - 1.0).to(device=device)
+    if len(_RADEMACHER_CACHE) < 256:
+        _RADEMACHER_CACHE[key] = out
+    return out
 
 
 def fwht_blockwise(weight: torch.Tensor, *, seed: int = 1969, max_block: int = 64) -> torch.Tensor:
@@ -1070,6 +1088,7 @@ def heal_compressed_moe_and_mtp(
     ridge_lambda: float = 1e-2,
     trust_region_ratio: float = 0.35,
     layer_indices: Optional[Sequence[int]] = None,
+    mtp_alpha_align: float = 0.92,
 ) -> Dict[str, Any]:
     """
     Zero-SGD closed-form post-compression healing:
@@ -1207,7 +1226,7 @@ def heal_compressed_moe_and_mtp(
     if isinstance(mtp_head, nn.Linear) and isinstance(main_lm_head, nn.Linear):
         if tuple(mtp_head.weight.shape) == tuple(main_lm_head.weight.shape):
             # Blend mtp_head toward healed main_lm_head in closed form to eliminate post-quant draft/target KL drift
-            alpha_align = 0.92
+            alpha_align = max(0.0, min(1.0, float(mtp_alpha_align)))
             new_mtp_w = (1.0 - alpha_align) * mtp_head.weight.detach().float() + alpha_align * main_lm_head.weight.detach().float().to(device=mtp_head.weight.device)
             mtp_head.weight.data.copy_(new_mtp_w.to(dtype=mtp_head.weight.dtype))
             mtp_aligned = True
@@ -1231,3 +1250,726 @@ def heal_compressed_moe_and_mtp(
         "mtp_top1_agreement_before": round(mtp_acc_before, 6),
         "mtp_top1_agreement_after": round(mtp_acc_after, 6),
     }
+
+
+# ---------------------------------------------------------------------------
+# 7. True Physical uint8 Bit-Packed Safetensors Codec (1.58-Bit & 2.5-Bit)
+# ---------------------------------------------------------------------------
+
+VALID_PACK_FORMATS: Tuple[str, ...] = ("ternary_uint8", "mixed2p5_uint8")
+
+
+def _pad_and_group(flat: torch.Tensor, group_size: int) -> Tuple[torch.Tensor, int, int]:
+    n = int(flat.numel())
+    g = max(1, min(int(group_size), n)) if n > 0 else 1
+    pad = (g - (n % g)) % g
+    if pad > 0:
+        flat_pad = torch.cat([flat, torch.zeros(pad, device=flat.device, dtype=flat.dtype)], dim=0)
+    else:
+        flat_pad = flat
+    return flat_pad.view(-1, g), n, g
+
+
+def pack_ternary_5per_byte(
+    weight: torch.Tensor,
+    *,
+    group_size: int = DEFAULT_PACK_GROUP_SIZE,
+    use_hadamard: bool = True,
+    hadamard_seed: int = 1969,
+    max_block: int = 64,
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
+    """
+    Physically packs a float weight tensor into base-3 ``uint8`` bytes (5 trits
+    ``{-1, 0, +1}`` per byte = 1.60 physical bits/weight) + FP16 per-group scales.
+    """
+    orig_shape = list(weight.shape)
+    w_f = weight.detach().float()
+    w_work = fwht_blockwise(w_f, seed=hadamard_seed, max_block=max_block) if use_hadamard else w_f
+    groups, n, g = _pad_and_group(w_work.reshape(-1), group_size)
+
+    mean_abs = groups.abs().mean(dim=-1, keepdim=True).clamp_min(1e-8)
+    thresh = 0.7 * mean_abs
+    trits = torch.where(
+        groups > thresh,
+        torch.ones_like(groups),
+        torch.where(groups < -thresh, -torch.ones_like(groups), torch.zeros_like(groups)),
+    )
+    nz_mask = trits != 0
+    nz_counts = nz_mask.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
+    scales_fp16 = ((groups.abs() * nz_mask.float()).sum(dim=-1, keepdim=True) / nz_counts).squeeze(-1).to(torch.float16)
+
+    digits = (trits.reshape(-1) + 1.0).round().clamp(0, 2).to(torch.uint8)
+    n_digits = int(digits.numel())
+    pad5 = (5 - (n_digits % 5)) % 5
+    if pad5 > 0:
+        digits = torch.cat([digits, torch.ones(pad5, device=digits.device, dtype=torch.uint8)], dim=0)
+    d5 = digits.view(-1, 5).to(torch.int32)
+    packed = (d5[:, 0] + d5[:, 1] * 3 + d5[:, 2] * 9 + d5[:, 3] * 27 + d5[:, 4] * 81).to(torch.uint8).contiguous()
+
+    meta: Dict[str, Any] = {
+        "codec": "ternary_5per_byte",
+        "bits": 1.58,
+        "orig_shape": orig_shape,
+        "orig_numel": int(n),
+        "padded_numel": int(n_digits),
+        "group_size": int(g),
+        "use_hadamard": bool(use_hadamard),
+        "hadamard_seed": int(hadamard_seed),
+        "max_block": int(max_block),
+        "orig_dtype": str(weight.dtype).replace("torch.", ""),
+    }
+    return packed, scales_fp16.contiguous(), meta
+
+
+def unpack_ternary_5per_byte(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    meta: Mapping[str, Any],
+) -> torch.Tensor:
+    """Losslessly unpacks ``uint8`` 5-trits/byte tensor + FP16 scales with optional inverse FWHT."""
+    b = packed.to(torch.int32)
+    d0 = b % 3
+    b = b // 3
+    d1 = b % 3
+    b = b // 3
+    d2 = b % 3
+    b = b // 3
+    d3 = b % 3
+    b = b // 3
+    d4 = b % 3
+    padded_n = int(meta["padded_numel"])
+    orig_n = int(meta["orig_numel"])
+    g = int(meta["group_size"])
+    digits = torch.stack([d0, d1, d2, d3, d4], dim=-1).reshape(-1)[:padded_n]
+    trits = (digits.to(torch.float32) - 1.0).view(-1, g)
+    deq = (trits * scales.to(device=packed.device, dtype=torch.float32).unsqueeze(-1)).reshape(-1)[:orig_n]
+    deq = deq.reshape(tuple(int(x) for x in meta["orig_shape"]))
+    if bool(meta.get("use_hadamard", False)):
+        deq = ifwht_blockwise(
+            deq,
+            seed=int(meta.get("hadamard_seed", 1969)),
+            max_block=int(meta.get("max_block", 64)),
+        )
+    return deq
+
+
+def pack_2bit_4per_byte(
+    weight: torch.Tensor,
+    *,
+    group_size: int = DEFAULT_PACK_GROUP_SIZE,
+    use_hadamard: bool = True,
+    hadamard_seed: int = 1969,
+    max_block: int = 64,
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
+    """
+    Physically packs a float weight tensor into ``uint8`` bytes (4 symmetric 2-bit
+    levels ``{-1.5, -0.5, +0.5, +1.5}`` per byte = 2.00 physical bits/weight) + FP16 scales.
+    """
+    orig_shape = list(weight.shape)
+    w_f = weight.detach().float()
+    w_work = fwht_blockwise(w_f, seed=hadamard_seed, max_block=max_block) if use_hadamard else w_f
+    groups, n, g = _pad_and_group(w_work.reshape(-1), group_size)
+
+    max_abs = groups.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+    scales_fp16 = (max_abs / 1.5).squeeze(-1).to(torch.float16)
+    sc_f = scales_fp16.float().unsqueeze(-1).clamp_min(1e-8)
+    q_idx = torch.clamp(torch.round((groups / sc_f) + 1.5), 0, 3).to(torch.uint8).reshape(-1)
+    n_padded = int(q_idx.numel())
+    pad4 = (4 - (n_padded % 4)) % 4
+    if pad4 > 0:
+        q_idx = torch.cat([q_idx, torch.zeros(pad4, device=q_idx.device, dtype=torch.uint8)], dim=0)
+    q4 = q_idx.view(-1, 4)
+    packed = (q4[:, 0] | (q4[:, 1] << 2) | (q4[:, 2] << 4) | (q4[:, 3] << 6)).contiguous()
+
+    meta: Dict[str, Any] = {
+        "codec": "int2_4per_byte",
+        "bits": 2.0,
+        "orig_shape": orig_shape,
+        "orig_numel": int(n),
+        "padded_numel": int(n_padded),
+        "group_size": int(g),
+        "use_hadamard": bool(use_hadamard),
+        "hadamard_seed": int(hadamard_seed),
+        "max_block": int(max_block),
+        "orig_dtype": str(weight.dtype).replace("torch.", ""),
+    }
+    return packed, scales_fp16.contiguous(), meta
+
+
+def unpack_2bit_4per_byte(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    meta: Mapping[str, Any],
+) -> torch.Tensor:
+    """Losslessly unpacks ``uint8`` 4x2-bit/byte tensor + FP16 scales with optional inverse FWHT."""
+    p = packed.to(torch.uint8)
+    q0 = p & 0x03
+    q1 = (p >> 2) & 0x03
+    q2 = (p >> 4) & 0x03
+    q3 = (p >> 6) & 0x03
+    padded_n = int(meta["padded_numel"])
+    orig_n = int(meta["orig_numel"])
+    g = int(meta["group_size"])
+    q_flat = torch.stack([q0, q1, q2, q3], dim=-1).reshape(-1)[:padded_n]
+    vals = (q_flat.to(torch.float32) - 1.5).view(-1, g)
+    deq = (vals * scales.to(device=packed.device, dtype=torch.float32).unsqueeze(-1)).reshape(-1)[:orig_n]
+    deq = deq.reshape(tuple(int(x) for x in meta["orig_shape"]))
+    if bool(meta.get("use_hadamard", False)):
+        deq = ifwht_blockwise(
+            deq,
+            seed=int(meta.get("hadamard_seed", 1969)),
+            max_block=int(meta.get("max_block", 64)),
+        )
+    return deq
+
+
+def pack_4bit_2per_byte(
+    weight: torch.Tensor,
+    *,
+    group_size: int = DEFAULT_PACK_GROUP_SIZE,
+    use_hadamard: bool = True,
+    hadamard_seed: int = 1969,
+    max_block: int = 64,
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
+    """
+    Physically packs a float weight tensor into ``uint8`` bytes (2 signed 4-bit
+    weights ``[-7, +7]`` per byte = 4.00 physical bits/weight) + FP16 scales.
+    """
+    orig_shape = list(weight.shape)
+    w_f = weight.detach().float()
+    w_work = fwht_blockwise(w_f, seed=hadamard_seed, max_block=max_block) if use_hadamard else w_f
+    groups, n, g = _pad_and_group(w_work.reshape(-1), group_size)
+
+    max_abs = groups.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+    scales_fp16 = (max_abs / 7.0).squeeze(-1).to(torch.float16)
+    sc_f = scales_fp16.float().unsqueeze(-1).clamp_min(1e-8)
+    q_signed = torch.clamp(torch.round(groups / sc_f), -7.0, 7.0)
+    q_idx = (q_signed + 8.0).to(torch.uint8).reshape(-1)
+    n_padded = int(q_idx.numel())
+    if n_padded % 2 != 0:
+        q_idx = torch.cat([q_idx, torch.full((1,), 8, device=q_idx.device, dtype=torch.uint8)], dim=0)
+    q2 = q_idx.view(-1, 2)
+    packed = (q2[:, 0] | (q2[:, 1] << 4)).contiguous()
+
+    meta: Dict[str, Any] = {
+        "codec": "int4_2per_byte",
+        "bits": 4.0,
+        "orig_shape": orig_shape,
+        "orig_numel": int(n),
+        "padded_numel": int(n_padded),
+        "group_size": int(g),
+        "use_hadamard": bool(use_hadamard),
+        "hadamard_seed": int(hadamard_seed),
+        "max_block": int(max_block),
+        "orig_dtype": str(weight.dtype).replace("torch.", ""),
+    }
+    return packed, scales_fp16.contiguous(), meta
+
+
+def unpack_4bit_2per_byte(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    meta: Mapping[str, Any],
+) -> torch.Tensor:
+    """Losslessly unpacks ``uint8`` 2x4-bit/byte tensor + FP16 scales with optional inverse FWHT."""
+    p = packed.to(torch.uint8)
+    q0 = p & 0x0F
+    q1 = (p >> 4) & 0x0F
+    padded_n = int(meta["padded_numel"])
+    orig_n = int(meta["orig_numel"])
+    g = int(meta["group_size"])
+    q_flat = torch.stack([q0, q1], dim=-1).reshape(-1)[:padded_n]
+    vals = (q_flat.to(torch.float32) - 8.0).view(-1, g)
+    deq = (vals * scales.to(device=packed.device, dtype=torch.float32).unsqueeze(-1)).reshape(-1)[:orig_n]
+    deq = deq.reshape(tuple(int(x) for x in meta["orig_shape"]))
+    if bool(meta.get("use_hadamard", False)):
+        deq = ifwht_blockwise(
+            deq,
+            seed=int(meta.get("hadamard_seed", 1969)),
+            max_block=int(meta.get("max_block", 64)),
+        )
+    return deq
+
+
+def pack_tensor_by_codec(
+    weight: torch.Tensor,
+    codec: str,
+    *,
+    group_size: int = DEFAULT_PACK_GROUP_SIZE,
+    use_hadamard: bool = True,
+    hadamard_seed: int = 1969,
+    max_block: int = 64,
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
+    if codec == "ternary_5per_byte":
+        return pack_ternary_5per_byte(
+            weight, group_size=group_size, use_hadamard=use_hadamard, hadamard_seed=hadamard_seed, max_block=max_block
+        )
+    if codec == "int2_4per_byte":
+        return pack_2bit_4per_byte(
+            weight, group_size=group_size, use_hadamard=use_hadamard, hadamard_seed=hadamard_seed, max_block=max_block
+        )
+    if codec == "int4_2per_byte":
+        return pack_4bit_2per_byte(
+            weight, group_size=group_size, use_hadamard=use_hadamard, hadamard_seed=hadamard_seed, max_block=max_block
+        )
+    raise ValueError(f"Unsupported bitpack codec: {codec!r}")
+
+
+def unpack_tensor_by_codec(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    meta: Mapping[str, Any],
+) -> torch.Tensor:
+    codec = str(meta["codec"])
+    if codec == "ternary_5per_byte":
+        return unpack_ternary_5per_byte(packed, scales, meta)
+    if codec == "int2_4per_byte":
+        return unpack_2bit_4per_byte(packed, scales, meta)
+    if codec == "int4_2per_byte":
+        return unpack_4bit_2per_byte(packed, scales, meta)
+    raise ValueError(f"Unsupported bitpack codec: {codec!r}")
+
+
+class BitPackedLinear(nn.Module):
+    """
+    Drop-in replacement for ``nn.Linear`` holding ONLY physically packed ``uint8``
+    weights and ``FP16`` group scales, executing on-the-fly dequant + inverse FWHT.
+    """
+
+    def __init__(
+        self,
+        packed: torch.Tensor,
+        scales: torch.Tensor,
+        meta: Mapping[str, Any],
+        bias: Optional[torch.Tensor] = None,
+    ) -> None:
+        super().__init__()
+        self.meta: Dict[str, Any] = dict(meta)
+        orig_shape = tuple(int(x) for x in meta["orig_shape"])
+        self.out_features = int(orig_shape[0])
+        self.in_features = int(orig_shape[1])
+        self.register_buffer("qweight_packed", packed.to(torch.uint8).contiguous())
+        self.register_buffer("weight_scales", scales.to(torch.float16).contiguous())
+        if bias is not None:
+            self.register_buffer("bias", bias.detach().clone())
+        else:
+            self.register_buffer("bias", None)
+
+    def dequantize_weight(self, target_dtype: torch.dtype) -> torch.Tensor:
+        w = unpack_tensor_by_codec(self.qweight_packed, self.weight_scales, self.meta)
+        return w.to(device=self.qweight_packed.device, dtype=target_dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.dequantize_weight(target_dtype=x.dtype)
+        b = None if self.bias is None else self.bias.to(device=x.device, dtype=x.dtype)
+        return F.linear(x, w, b)
+
+
+class BitPackedExperts3D(nn.Module):
+    """
+    Physically bit-packed 3D routed MoE experts matching HF ``Qwen3_5MoeExperts``.
+    Stores ONLY ``uint8`` packed buffers + ``FP16`` scales (grouped by bitwidth bucket
+    in ``mixed2p5_uint8`` or single tensor in ``ternary_uint8``), dequantizing ONLY
+    the routed experts invoked during ``forward(...)`` with inverse FWHT.
+    """
+
+    def __init__(
+        self,
+        num_experts: int,
+        hidden_dim: int,
+        intermediate_dim: int,
+        buckets: Mapping[str, Mapping[str, Any]],
+        act_fn_name: str = "silu",
+        gate_up_transposed: bool = False,
+        down_transposed: bool = False,
+    ) -> None:
+        super().__init__()
+        self.num_experts = int(num_experts)
+        self.hidden_dim = int(hidden_dim)
+        self.intermediate_dim = int(intermediate_dim)
+        self.act_fn_name = str(act_fn_name)
+        self.gate_up_transposed = bool(gate_up_transposed)
+        self.down_transposed = bool(down_transposed)
+        self.bucket_meta: Dict[str, Dict[str, Any]] = {}
+        self.expert_to_bucket: Dict[int, Tuple[str, int]] = {}
+
+        for b_name in sorted(buckets.keys()):
+            b_info = buckets[b_name]
+            expert_ids = [int(e) for e in b_info["expert_ids"]]
+            for local_i, eid in enumerate(expert_ids):
+                self.expert_to_bucket[eid] = (b_name, local_i)
+            self.register_buffer(f"{b_name}_gu_packed", b_info["gu_packed"].to(torch.uint8).contiguous())
+            self.register_buffer(f"{b_name}_gu_scales", b_info["gu_scales"].to(torch.float16).contiguous())
+            self.register_buffer(f"{b_name}_dn_packed", b_info["dn_packed"].to(torch.uint8).contiguous())
+            self.register_buffer(f"{b_name}_dn_scales", b_info["dn_scales"].to(torch.float16).contiguous())
+            self.bucket_meta[b_name] = {
+                "expert_ids": expert_ids,
+                "gu_meta": dict(b_info["gu_meta"]),
+                "dn_meta": dict(b_info["dn_meta"]),
+            }
+
+    def _unpack_bucket(self, b_name: str, target_dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+        meta = self.bucket_meta[b_name]
+        gu = unpack_tensor_by_codec(
+            getattr(self, f"{b_name}_gu_packed"),
+            getattr(self, f"{b_name}_gu_scales"),
+            meta["gu_meta"],
+        ).to(dtype=target_dtype)
+        dn = unpack_tensor_by_codec(
+            getattr(self, f"{b_name}_dn_packed"),
+            getattr(self, f"{b_name}_dn_scales"),
+            meta["dn_meta"],
+        ).to(dtype=target_dtype)
+        return gu, dn
+
+    def dequantize_full_3d(self, target_dtype: torch.dtype = torch.bfloat16) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Materializes temporary full `[E, ...]` tensors (used only by explicit audit/inspection)."""
+        first_b = next(iter(self.bucket_meta.keys()))
+        gu0_shape = self.bucket_meta[first_b]["gu_meta"]["orig_shape"]
+        dn0_shape = self.bucket_meta[first_b]["dn_meta"]["orig_shape"]
+        dev = getattr(self, f"{first_b}_gu_packed").device
+        gu_full = torch.zeros((self.num_experts, int(gu0_shape[1]), int(gu0_shape[2])), device=dev, dtype=target_dtype)
+        dn_full = torch.zeros((self.num_experts, int(dn0_shape[1]), int(dn0_shape[2])), device=dev, dtype=target_dtype)
+        for b_name, meta in self.bucket_meta.items():
+            gu_b, dn_b = self._unpack_bucket(b_name, target_dtype=target_dtype)
+            for local_i, eid in enumerate(meta["expert_ids"]):
+                gu_full[eid] = gu_b[local_i]
+                dn_full[eid] = dn_b[local_i]
+        return gu_full, dn_full
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        orig_dtype = hidden_states.dtype
+        final_hidden = torch.zeros_like(hidden_states)
+        with torch.no_grad():
+            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts).permute(2, 1, 0)
+            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero(as_tuple=False).reshape(-1)
+        hit_ids = set(int(x.item()) for x in expert_hit)
+        if not hit_ids:
+            return final_hidden
+
+        # Dequantize only buckets containing hit experts
+        active_buckets: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+        for eid in hit_ids:
+            if eid in self.expert_to_bucket:
+                b_name, _ = self.expert_to_bucket[eid]
+                if b_name not in active_buckets:
+                    active_buckets[b_name] = self._unpack_bucket(b_name, target_dtype=orig_dtype)
+
+        for eid in sorted(hit_ids):
+            if eid not in self.expert_to_bucket:
+                continue
+            b_name, local_i = self.expert_to_bucket[eid]
+            gu_w = active_buckets[b_name][0][local_i]
+            dn_w = active_buckets[b_name][1][local_i]
+            if self.gate_up_transposed:
+                gu_w = gu_w.T
+            if self.down_transposed:
+                dn_w = dn_w.T
+            top_k_pos, token_idx = torch.where(expert_mask[eid])
+            cur_state = hidden_states[token_idx]
+            proj = F.linear(cur_state, gu_w)
+            gate, up = proj.chunk(2, dim=-1)
+            cur_h = F.silu(gate) * up
+            cur_h = F.linear(cur_h, dn_w)
+            cur_h = cur_h * top_k_weights[token_idx, top_k_pos, None].to(dtype=cur_h.dtype)
+            final_hidden.index_add_(0, token_idx, cur_h.to(dtype=final_hidden.dtype))
+        return final_hidden
+
+
+class BitPackedSafetensorsCodec:
+    """
+    Physical disk-compacting codec writing real ``uint8`` bit-packed MoE expert tensors
+    + ``FP16`` per-group scales + FWHT metadata into ``.safetensors`` checkpoints:
+      - ``ternary_uint8``: 5 trits/byte (1.60 bpw raw + 0.125 bpw FP16/g128 = 1.725 bpw)
+      - ``mixed2p5_uint8``: 2-bit unlocked plastic lobe experts (2.125 bpw) + 4-bit locked
+        high-salience CHAP hub experts (4.125 bpw)
+    Strictly preserves routers, ``ghost_receptors.safetensors``, 1D RMSNorms, Gated
+    DeltaNet ``A_log``/``dt_bias``, ``shared_expert``, embeddings, ViT, and ``NEXTN`` ``mtp.*``.
+    """
+
+    def __init__(
+        self,
+        *,
+        pack_format: str = "mixed2p5_uint8",
+        group_size: int = DEFAULT_PACK_GROUP_SIZE,
+        use_hadamard: bool = True,
+        hadamard_seed: int = 1969,
+        max_block: int = 64,
+    ) -> None:
+        if pack_format not in VALID_PACK_FORMATS:
+            raise ValueError(f"Unsupported pack_format {pack_format!r}; expected one of {VALID_PACK_FORMATS}.")
+        validate_calibration_seed(hadamard_seed)
+        self.pack_format = str(pack_format)
+        self.group_size = int(group_size)
+        self.use_hadamard = bool(use_hadamard)
+        self.hadamard_seed = int(hadamard_seed)
+        self.max_block = int(max_block)
+
+    def pack_expert_state_dict(
+        self,
+        state_dict: Mapping[str, torch.Tensor],
+        laminar_mask: BrodmannLaminarMask,
+    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any], Dict[str, Any]]:
+        """
+        Compresses an already-sliced/packed state_dict's routed MoE expert weights into
+        physical ``uint8`` tensors + ``FP16`` group scales while leaving every non-expert
+        tensor (routers, norms, ``A_log``/``dt_bias``, shared_expert, embeddings, ViT,
+        ``mtp.*``) bitwise untouched in FP16/BF16.
+        """
+        import re as _re
+
+        fused_re = _re.compile(r"^(.*\.layers\.(\d+)\.mlp\.experts)\.(gate_up_proj|down_proj)$")
+        per_exp_re = _re.compile(r"^(.*\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj))\.weight$")
+
+        out_sd: Dict[str, torch.Tensor] = {}
+        meta_entries: Dict[str, Any] = {}
+        fused_pairs: Dict[Tuple[str, int], Dict[str, torch.Tensor]] = {}
+        routed_bytes_before = 0
+        routed_bytes_after = 0
+        total_bytes_before = sum(int(t.numel()) * int(t.element_size()) for t in state_dict.values())
+
+        for key, tensor in state_dict.items():
+            # Strictly preserve MTP, vision, shared_expert, routers, norms, A_log, dt_bias
+            if _is_protected_param_name(key) or ".shared_expert" in key or "a_log" in key.lower() or "dt_bias" in key.lower():
+                out_sd[key] = tensor.contiguous()
+                continue
+
+            m_f = fused_re.match(key)
+            if m_f and tensor.ndim == 3:
+                prefix, l_str, proj_name = m_f.group(1), m_f.group(2), m_f.group(3)
+                fused_pairs.setdefault((prefix, int(l_str)), {})[proj_name] = tensor
+                routed_bytes_before += int(tensor.numel()) * int(tensor.element_size())
+                continue
+
+            m_e = per_exp_re.match(key)
+            if m_e and tensor.ndim == 2:
+                base_prefix, l_str, e_str, _proj = m_e.group(1), m_e.group(2), m_e.group(3), m_e.group(4)
+                l_idx = int(l_str)
+                packed_eid = int(e_str)
+                spec = laminar_mask.layers.get(l_idx)
+                orig_eid = (
+                    spec.active_experts[packed_eid]
+                    if (spec is not None and packed_eid < len(spec.active_experts))
+                    else packed_eid
+                )
+                locked = (set(spec.super_experts) | set(spec.outlier_experts)) if spec is not None else set()
+                if self.pack_format == "ternary_uint8":
+                    codec = "ternary_5per_byte"
+                else:
+                    codec = "int4_2per_byte" if orig_eid in locked else "int2_4per_byte"
+                seed_k = self.hadamard_seed + l_idx * 1009 + orig_eid * 17
+                routed_bytes_before += int(tensor.numel()) * int(tensor.element_size())
+                pk, sc, meta = pack_tensor_by_codec(
+                    tensor,
+                    codec,
+                    group_size=self.group_size,
+                    use_hadamard=self.use_hadamard,
+                    hadamard_seed=seed_k,
+                    max_block=self.max_block,
+                )
+                out_sd[f"{base_prefix}.qweight_packed"] = pk
+                out_sd[f"{base_prefix}.weight_scales"] = sc
+                routed_bytes_after += int(pk.numel()) * int(pk.element_size()) + int(sc.numel()) * int(sc.element_size())
+                meta_entries[base_prefix] = {
+                    "kind": "linear",
+                    "layer_idx": l_idx,
+                    "meta": meta,
+                }
+                continue
+
+            out_sd[key] = tensor.contiguous()
+
+        # Pack 3D fused experts grouped into bitwidth buckets for exact group-128 efficiency
+        for (prefix, l_idx), projs in sorted(fused_pairs.items()):
+            if "gate_up_proj" not in projs or "down_proj" not in projs:
+                for p_name, t_raw in projs.items():
+                    out_sd[f"{prefix}.{p_name}"] = t_raw.contiguous()
+                    routed_bytes_before -= int(t_raw.numel()) * int(t_raw.element_size())
+                continue
+
+            gu_t = projs["gate_up_proj"]
+            dn_t = projs["down_proj"]
+            n_exp = int(gu_t.shape[0])
+            spec = laminar_mask.layers.get(l_idx)
+            locked = (set(spec.super_experts) | set(spec.outlier_experts)) if spec is not None else set()
+
+            if self.pack_format == "ternary_uint8":
+                bucket_specs = [("b_tern", "ternary_5per_byte", list(range(n_exp)))]
+            else:
+                locked_pos: List[int] = []
+                unlocked_pos: List[int] = []
+                for pos in range(n_exp):
+                    orig_e = spec.active_experts[pos] if (spec is not None and pos < len(spec.active_experts)) else pos
+                    if orig_e in locked:
+                        locked_pos.append(pos)
+                    else:
+                        unlocked_pos.append(pos)
+                bucket_specs = []
+                if unlocked_pos:
+                    bucket_specs.append(("b2", "int2_4per_byte", unlocked_pos))
+                if locked_pos:
+                    bucket_specs.append(("b4", "int4_2per_byte", locked_pos))
+
+            # Infer orientation cleanly from shapes
+            gu_d1, gu_d2 = int(gu_t.shape[1]), int(gu_t.shape[2])
+            dn_d1, dn_d2 = int(dn_t.shape[1]), int(dn_t.shape[2])
+            if gu_d1 == 2 * dn_d2 and gu_d2 == dn_d1:
+                hidden_dim, inter_dim = gu_d2, dn_d2
+                gu_trans, dn_trans = False, False
+            elif gu_d2 == 2 * dn_d1 and gu_d1 == dn_d2:
+                hidden_dim, inter_dim = gu_d1, dn_d1
+                gu_trans, dn_trans = True, True
+            else:
+                hidden_dim, inter_dim = gu_d2, gu_d1 // 2
+                gu_trans, dn_trans = False, False
+
+            layer_buckets_meta: Dict[str, Any] = {}
+            for b_name, codec, pos_ids in bucket_specs:
+                gu_sub = gu_t[pos_ids].contiguous()
+                dn_sub = dn_t[pos_ids].contiguous()
+                seed_l = self.hadamard_seed + l_idx * 1009
+                gu_pk, gu_sc, gu_meta = pack_tensor_by_codec(
+                    gu_sub, codec, group_size=self.group_size, use_hadamard=self.use_hadamard,
+                    hadamard_seed=seed_l + 3, max_block=self.max_block,
+                )
+                dn_pk, dn_sc, dn_meta = pack_tensor_by_codec(
+                    dn_sub, codec, group_size=self.group_size, use_hadamard=self.use_hadamard,
+                    hadamard_seed=seed_l + 7, max_block=self.max_block,
+                )
+                out_sd[f"{prefix}.{b_name}_gu_packed"] = gu_pk
+                out_sd[f"{prefix}.{b_name}_gu_scales"] = gu_sc
+                out_sd[f"{prefix}.{b_name}_dn_packed"] = dn_pk
+                out_sd[f"{prefix}.{b_name}_dn_scales"] = dn_sc
+                routed_bytes_after += (
+                    int(gu_pk.numel()) + int(gu_sc.numel()) * 2
+                    + int(dn_pk.numel()) + int(dn_sc.numel()) * 2
+                )
+                layer_buckets_meta[b_name] = {
+                    "expert_ids": pos_ids,
+                    "gu_meta": gu_meta,
+                    "dn_meta": dn_meta,
+                }
+
+            meta_entries[prefix] = {
+                "kind": "experts_3d",
+                "layer_idx": l_idx,
+                "num_experts": n_exp,
+                "hidden_dim": hidden_dim,
+                "intermediate_dim": inter_dim,
+                "gate_up_transposed": gu_trans,
+                "down_transposed": dn_trans,
+                "buckets": layer_buckets_meta,
+            }
+
+        total_bytes_after = sum(int(t.numel()) * int(t.element_size()) for t in out_sd.values())
+        routed_ratio = routed_bytes_before / float(max(1, routed_bytes_after))
+        total_ratio = total_bytes_before / float(max(1, total_bytes_after))
+        bitpack_meta: Dict[str, Any] = {
+            "enabled": True,
+            "pack_format": self.pack_format,
+            "group_size": self.group_size,
+            "use_hadamard": self.use_hadamard,
+            "hadamard_seed": self.hadamard_seed,
+            "max_block": self.max_block,
+            "entries": meta_entries,
+        }
+        stats: Dict[str, Any] = {
+            "pack_format": self.pack_format,
+            "routed_bytes_before": int(routed_bytes_before),
+            "routed_bytes_after": int(routed_bytes_after),
+            "routed_compression_ratio": round(routed_ratio, 4),
+            "total_bytes_before": int(total_bytes_before),
+            "total_bytes_after": int(total_bytes_after),
+            "total_compression_ratio": round(total_ratio, 4),
+        }
+        return out_sd, bitpack_meta, stats
+
+    @staticmethod
+    def install_bitpacked_modules(
+        model: nn.Module,
+        bitpack_meta: Mapping[str, Any],
+        state_dict: Dict[str, torch.Tensor],
+    ) -> Tuple[int, Dict[str, torch.Tensor]]:
+        """
+        Replaces target `nn.Linear` / `Qwen3_5MoeExperts` submodules inside `model` with
+        `BitPackedLinear` / `BitPackedExperts3D` backed by the `uint8` + `FP16` entries in
+        `state_dict`. Returns `(num_installed, remaining_state_dict)`.
+        """
+        entries = bitpack_meta.get("entries", {}) or {}
+        if not entries:
+            return 0, state_dict
+
+        consumed_keys: set[str] = set()
+        installed = 0
+
+        def _set_child(root: nn.Module, dotted: str, new_mod: nn.Module) -> bool:
+            parts = dotted.split(".")
+            parent: Any = root
+            for seg in parts[:-1]:
+                if not hasattr(parent, seg):
+                    return False
+                parent = getattr(parent, seg)
+            if not hasattr(parent, parts[-1]):
+                return False
+            setattr(parent, parts[-1], new_mod)
+            return True
+
+        for target_path, info in sorted(entries.items()):
+            kind = str(info["kind"])
+            if kind == "linear":
+                pk_k = f"{target_path}.qweight_packed"
+                sc_k = f"{target_path}.weight_scales"
+                if pk_k not in state_dict or sc_k not in state_dict:
+                    continue
+                mod = BitPackedLinear(
+                    packed=state_dict[pk_k],
+                    scales=state_dict[sc_k],
+                    meta=info["meta"],
+                )
+                if _set_child(model, target_path, mod):
+                    consumed_keys.add(pk_k)
+                    consumed_keys.add(sc_k)
+                    installed += 1
+            elif kind == "experts_3d":
+                buckets_data: Dict[str, Dict[str, Any]] = {}
+                ok = True
+                for b_name, b_meta in info["buckets"].items():
+                    keys = {
+                        "gu_packed": f"{target_path}.{b_name}_gu_packed",
+                        "gu_scales": f"{target_path}.{b_name}_gu_scales",
+                        "dn_packed": f"{target_path}.{b_name}_dn_packed",
+                        "dn_scales": f"{target_path}.{b_name}_dn_scales",
+                    }
+                    if not all(k in state_dict for k in keys.values()):
+                        ok = False
+                        break
+                    buckets_data[b_name] = {
+                        "expert_ids": b_meta["expert_ids"],
+                        "gu_meta": b_meta["gu_meta"],
+                        "dn_meta": b_meta["dn_meta"],
+                        "gu_packed": state_dict[keys["gu_packed"]],
+                        "gu_scales": state_dict[keys["gu_scales"]],
+                        "dn_packed": state_dict[keys["dn_packed"]],
+                        "dn_scales": state_dict[keys["dn_scales"]],
+                    }
+                    consumed_keys.update(keys.values())
+                if not ok:
+                    continue
+                mod3d = BitPackedExperts3D(
+                    num_experts=int(info["num_experts"]),
+                    hidden_dim=int(info["hidden_dim"]),
+                    intermediate_dim=int(info["intermediate_dim"]),
+                    buckets=buckets_data,
+                    gate_up_transposed=bool(info.get("gate_up_transposed", False)),
+                    down_transposed=bool(info.get("down_transposed", False)),
+                )
+                if _set_child(model, target_path, mod3d):
+                    installed += 1
+
+        remaining = {k: v for k, v in state_dict.items() if k not in consumed_keys}
+        return installed, remaining

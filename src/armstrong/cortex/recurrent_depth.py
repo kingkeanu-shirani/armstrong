@@ -267,25 +267,28 @@ def _resolve_backbone_components(model: nn.Module) -> Dict[str, Any]:
       - ``Qwen3_5MoeForCausalLM``
       - ``SyntheticQwen36MoE``
     """
-    backbone: nn.Module = model
-    if hasattr(model, "model") and hasattr(model.model, "language_model"):
-        backbone = model.model.language_model
-    elif hasattr(model, "language_model") and hasattr(model.language_model, "layers"):
-        backbone = model.language_model
-    elif hasattr(model, "model") and hasattr(model.model, "layers"):
-        backbone = model.model
+    root_model: nn.Module = model
+    if hasattr(model, "base_model") and isinstance(getattr(model, "base_model"), nn.Module):
+        root_model = getattr(model, "base_model")
+    backbone: nn.Module = root_model
+    if hasattr(root_model, "model") and hasattr(root_model.model, "language_model"):
+        backbone = root_model.model.language_model
+    elif hasattr(root_model, "language_model") and hasattr(root_model.language_model, "layers"):
+        backbone = root_model.language_model
+    elif hasattr(root_model, "model") and hasattr(root_model.model, "layers"):
+        backbone = root_model.model
 
     layers = getattr(backbone, "layers", None)
     if layers is None:
         raise RuntimeError(f"Could not resolve transformer layers on model {type(model).__name__}.")
 
-    embed_tokens = getattr(backbone, "embed_tokens", getattr(model, "embed_tokens", None))
-    norm = getattr(backbone, "norm", getattr(model, "norm", None))
+    embed_tokens = getattr(backbone, "embed_tokens", getattr(root_model, "embed_tokens", None))
+    norm = getattr(backbone, "norm", getattr(root_model, "norm", None))
     rotary_emb = getattr(backbone, "rotary_emb", None)
-    lm_head = getattr(model, "lm_head", getattr(backbone, "lm_head", None))
-    mtp_proj = getattr(model, "mtp_proj", getattr(backbone, "mtp_proj", None))
-    mtp_head = getattr(model, "mtp_head", getattr(backbone, "mtp_head", None))
-    config = getattr(backbone, "config", getattr(model, "config", None))
+    lm_head = getattr(model, "lm_head", getattr(root_model, "lm_head", getattr(backbone, "lm_head", None)))
+    mtp_proj = getattr(model, "mtp_proj", getattr(root_model, "mtp_proj", getattr(backbone, "mtp_proj", None)))
+    mtp_head = getattr(model, "mtp_head", getattr(root_model, "mtp_head", getattr(backbone, "mtp_head", None)))
+    config = getattr(backbone, "config", getattr(root_model, "config", getattr(model, "config", None)))
     if config is not None and hasattr(config, "text_config"):
         config = config.text_config
 

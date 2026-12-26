@@ -315,8 +315,14 @@ def apply_calibrated_thresholds(
         if l_idx in acc_monitor.tau_calc:
             cv = float(val)
             acc_monitor.tau_calc[l_idx] = cv if cv >= 1.0 else max(cv, min_floor)
+    if "depth_proportional_quorum" in payload and hasattr(acc_monitor, "depth_proportional_quorum"):
+        acc_monitor.depth_proportional_quorum = bool(payload["depth_proportional_quorum"])
     if "min_trigger_layers" in payload and hasattr(acc_monitor, "min_trigger_layers"):
         acc_monitor.min_trigger_layers = max(1, int(payload["min_trigger_layers"]))
+    elif getattr(acc_monitor, "depth_proportional_quorum", False) and hasattr(
+        acc_monitor, "sync_depth_proportional_quorum"
+    ):
+        acc_monitor.sync_depth_proportional_quorum()
     if "mid_band_weight" in payload and hasattr(acc_monitor, "mid_band_weight"):
         acc_monitor.mid_band_weight = max(0.25, float(payload["mid_band_weight"]))
     if "min_tau_floor" in payload and hasattr(acc_monitor, "min_tau_floor"):
@@ -927,7 +933,23 @@ def build_sentinel_ghost_thresholds(
             "calc_muted": c_muted,
         }
 
-    eff_min_trigger = (2 if int(cal_report.num_layers) >= 8 else 1) if sentinel_filter else 1
+    from armstrong.subcortical.acc_ghost_monitor import compute_depth_proportional_quorum
+
+    n_active_fact = len(active_fact_layers)
+    n_active_calc = len(active_calc_layers)
+    n_active_sentinels = max(n_active_fact, n_active_calc)
+    if sentinel_filter:
+        quorum_fact = compute_depth_proportional_quorum(max(1, n_active_fact)) if n_active_fact > 0 else 1
+        quorum_calc = compute_depth_proportional_quorum(max(1, n_active_calc)) if n_active_calc > 0 else 1
+        eff_min_trigger = (
+            compute_depth_proportional_quorum(max(1, n_active_sentinels))
+            if int(cal_report.num_layers) >= 2
+            else 1
+        )
+    else:
+        quorum_fact = 1
+        quorum_calc = 1
+        eff_min_trigger = 1
     return {
         "seed": int(cal_report.seed),
         "model_id": str(cal_report.model_id),
@@ -935,11 +957,15 @@ def build_sentinel_ghost_thresholds(
         "target_tpr": round(float(cal_report.target_tpr), 6),
         "max_fpr": round(float(cal_report.max_fpr), 6),
         "sentinel_filter_applied": bool(sentinel_filter),
+        "depth_proportional_quorum": bool(sentinel_filter),
+        "n_active_sentinels": int(n_active_sentinels),
         "min_youden_j": round(float(min_youden_j), 6),
         "max_fpr_at_85_tpr": round(float(max_fpr_at_85_tpr), 6),
         "mute_tau": round(float(mute_tau), 6),
         "min_tau_floor": round(floor_v, 6),
         "min_trigger_layers": int(eff_min_trigger),
+        "min_trigger_layers_fact": int(quorum_fact),
+        "min_trigger_layers_calc": int(quorum_calc),
         "mid_band_weight": 1.35 if sentinel_filter else 1.0,
         "persistence_window": 3 if sentinel_filter else 1,
         "min_persistent_tokens": 1,

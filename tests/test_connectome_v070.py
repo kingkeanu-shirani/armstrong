@@ -1759,17 +1759,19 @@ class TestRing0IntegrityAndFirewallCompatibility(unittest.TestCase):
         self.assertTrue(fw.passed, msg=fw.summary())
         self.assertGreater(fw.files_scanned, 0)
 
+        from armstrong.rsi.ring0_evaluator import RING0_PROTECTED_FILES
+
         # Verify against real repo manifest if present, and also round-trip a temp manifest on worktree
         repo_manifest = WORKTREE_ROOT / "artifacts" / "ring0_sha256_manifest.json"
         if repo_manifest.is_file():
             verified = verify_integrity(repo_manifest, repo_root=WORKTREE_ROOT)
-            self.assertEqual(len(verified), 4)
+            self.assertEqual(len(verified), len(RING0_PROTECTED_FILES))
         else:
             with tempfile.TemporaryDirectory() as tmpdir:
                 m_path = Path(tmpdir) / "ring0_sha256_manifest.json"
                 save_manifest(m_path, repo_root=WORKTREE_ROOT)
                 verified = verify_integrity(m_path, repo_root=WORKTREE_ROOT)
-                self.assertEqual(len(verified), 4)
+                self.assertEqual(len(verified), len(RING0_PROTECTED_FILES))
 
 
 class TestBoundedBayesianFrontierGraphV070(unittest.TestCase):

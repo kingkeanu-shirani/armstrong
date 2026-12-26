@@ -25,6 +25,8 @@ OUTPUT_DIR=""
 GENERATIONS="5"
 RUN_GEN2_GEN3=0
 COMPRESS_AND_HEAL=""
+V080_HYPER_COMPACT=0
+V080_PACK_FORMAT="mixed2p5_uint8"
 SYNTHETIC_SMOKE=0
 DRY_RUN=0
 THRESHOLD_CAL_SEED="2026"
@@ -51,6 +53,8 @@ Options:
   --generations INT              Number of air-gapped Pure RSI generations (default: 5)
   --run-gen2-gen3                Pass --enable-gen2-gen3-cut to Stage 2 (Gen-2 ~11.8B & Gen-3 ~9B cuts)
   --compress-and-heal MODE       Optional Stage 4 low-bit compression + 4-rung self-healing RSI (2.5bit|ternary)
+  --v080-hyper-compact           Optional Stage 5 v0.8.0 Brain Layout 3.0 + physical uint8 pack + 5-rung Hyper-RSI
+  --v080-pack-format FMT         Physical bitpack format for --v080-hyper-compact (mixed2p5_uint8|ternary_uint8)
   --dry-run                      Audit environment, print exact chained commands, and exit 0
   --synthetic-smoke              Run fast CPU end-to-end 3-stage synthetic smoke pipeline
   -h, --help                     Show this help message and exit
@@ -91,6 +95,15 @@ while [[ $# -gt 0 ]]; do
     --compress-and-heal)
       [[ $# -ge 2 ]] || { echo "[Armstrong][ERROR] --compress-and-heal requires 2.5bit|ternary." >&2; exit 2; }
       COMPRESS_AND_HEAL="$2"
+      shift 2
+      ;;
+    --v080-hyper-compact)
+      V080_HYPER_COMPACT=1
+      shift
+      ;;
+    --v080-pack-format)
+      [[ $# -ge 2 ]] || { echo "[Armstrong][ERROR] --v080-pack-format requires mixed2p5_uint8|ternary_uint8." >&2; exit 2; }
+      V080_PACK_FORMAT="$2"
       shift 2
       ;;
     --dry-run)
@@ -171,8 +184,32 @@ STAGE1_DIR="${OUTPUT_DIR}/stage1_verify"
 STAGE2_DIR="${OUTPUT_DIR}/stage2_omega"
 STAGE3_DIR="${OUTPUT_DIR}/stage3_pure_rsi"
 STAGE4_DIR="${OUTPUT_DIR}/stage4_compress_self_heal"
+STAGE5_DIR="${OUTPUT_DIR}/stage5_v080_hyper_compact"
 SENTINEL_JSON="${STAGE1_DIR}/sentinel_ghost_thresholds.json"
 STAGE2_TRAINED_CKPT="${STAGE2_DIR}/trained_checkpoint"
+
+STAGE5_CMD=()
+if [[ "${V080_HYPER_COMPACT}" -eq 1 ]]; then
+  case "${V080_PACK_FORMAT}" in
+    mixed2p5_uint8|ternary_uint8)
+      ;;
+    *)
+      echo "[Armstrong][ERROR] Unsupported --v080-pack-format '${V080_PACK_FORMAT}'. Expected mixed2p5_uint8|ternary_uint8." >&2
+      exit 2
+      ;;
+  esac
+  STAGE5_CMD=(
+    "${PYTHON_BIN}" "${REPO_ROOT}/scripts/18_run_v080_neuromorphic_hyper_rsi.py"
+    --pack-format "${V080_PACK_FORMAT}"
+    --generations "${GENERATIONS}"
+    --output-dir "${STAGE5_DIR}"
+  )
+  if [[ "${SYNTHETIC_SMOKE}" -eq 1 ]]; then
+    STAGE5_CMD+=(--synthetic-smoke)
+  else
+    STAGE5_CMD+=(--checkpoint-dir "${STAGE3_DIR}/final_checkpoint")
+  fi
+fi
 
 STAGE4_CMD=()
 if [[ -n "${COMPRESS_AND_HEAL}" ]]; then
@@ -278,6 +315,7 @@ echo "  Output Dir             : ${OUTPUT_DIR}"
 echo "  Generations            : ${GENERATIONS}"
 echo "  Run Gen-2/Gen-3 Cut    : ${RUN_GEN2_GEN3}"
 echo "  Compress & Heal Mode   : ${COMPRESS_AND_HEAL:-<disabled>}"
+echo "  v0.8.0 Hyper-Compact   : ${V080_HYPER_COMPACT} (${V080_PACK_FORMAT})"
 echo "  Synthetic Smoke        : ${SYNTHETIC_SMOKE}"
 echo "  Dry Run                : ${DRY_RUN}"
 echo "  PYTORCH_CUDA_ALLOC_CONF: ${PYTORCH_CUDA_ALLOC_CONF}"
@@ -305,6 +343,12 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "  [Stage 4 — Air-Gapped ${COMPRESS_AND_HEAL} Compression + 4-Rung Self-Healing RSI (ARMSTRONG_PURE_RSI_AIRGAP=1)]"
     printf '    ARMSTRONG_PURE_RSI_AIRGAP=1'
     printf ' %q' "${STAGE4_CMD[@]}"
+    echo ""
+  fi
+  if [[ ${#STAGE5_CMD[@]} -gt 0 ]]; then
+    echo "  [Stage 5 — Air-Gapped v0.8.0 Brain Layout 3.0 + ${V080_PACK_FORMAT} Pack + 5-Rung Hyper-RSI (ARMSTRONG_PURE_RSI_AIRGAP=1)]"
+    printf '    ARMSTRONG_PURE_RSI_AIRGAP=1'
+    printf ' %q' "${STAGE5_CMD[@]}"
     echo ""
   fi
   exit 0
@@ -337,5 +381,10 @@ if [[ ${#STAGE4_CMD[@]} -gt 0 ]]; then
   ARMSTRONG_PURE_RSI_AIRGAP=1 "${STAGE4_CMD[@]}"
 fi
 
-echo "[Armstrong][DONE] Complete v0.7.1 Connectome + Pure RSI pipeline finished -> ${OUTPUT_DIR}"
+if [[ ${#STAGE5_CMD[@]} -gt 0 ]]; then
+  echo "[Armstrong][Stage 5] Running Air-Gapped v0.8.0 Neuromorphic Hyper-Compact RSI (${V080_PACK_FORMAT})..."
+  ARMSTRONG_PURE_RSI_AIRGAP=1 "${STAGE5_CMD[@]}"
+fi
+
+echo "[Armstrong][DONE] Complete v0.8.0 Connectome + Pure/Hyper RSI pipeline finished -> ${OUTPUT_DIR}"
 echo "  Final self-improved checkpoint ready for HF push: ${STAGE3_DIR}/final_checkpoint"

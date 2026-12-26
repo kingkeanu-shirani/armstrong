@@ -94,6 +94,7 @@ class RsiRung(str, Enum):
     RUNG2_LOBE_WEIGHTS = "RUNG2_LOBE_WEIGHTS"
     RUNG3_CODE_SKILLS = "RUNG3_CODE_SKILLS"
     RUNG4_MOUE_STRUCTURE = "RUNG4_MOUE_STRUCTURE"
+    RUNG5_META_POLICY = "RUNG5_META_POLICY"
 
     @property
     def rung_index(self) -> int:
@@ -105,6 +106,7 @@ _RUNG_INDEX: Dict[RsiRung, int] = {
     RsiRung.RUNG2_LOBE_WEIGHTS: 2,
     RsiRung.RUNG3_CODE_SKILLS: 3,
     RsiRung.RUNG4_MOUE_STRUCTURE: 4,
+    RsiRung.RUNG5_META_POLICY: 5,
 }
 
 LOBE_TO_TRACKS: Dict[FunctionalLobe, Tuple[str, ...]] = {
@@ -499,6 +501,9 @@ class EndogenousRsiRunner:
             Callable[[EndogenousEditProposal, Dict[str, Any], "EndogenousRsiRunner"], Dict[str, Any]]
         ] = None,
         compression_ledger: Optional[Any] = None,
+        hyper_archive: Optional[Any] = None,
+        hippocampal_buffer: Optional[Any] = None,
+        basal_ganglia_gate: Optional[Any] = None,
     ) -> None:
         self.substrate = substrate
         self.orchestrator = orchestrator
@@ -576,7 +581,17 @@ class EndogenousRsiRunner:
         self._incumbent_scalar_score: float = 0.50
         self._ghost_pre_handles: List[torch.utils.hooks.RemovableHandle] = []
         self.compression_ledger: Optional[Any] = compression_ledger
+        self.hippocampal_buffer: Optional[Any] = hippocampal_buffer
+        self.basal_ganglia_gate: Optional[Any] = basal_ganglia_gate
+        if hyper_archive is not None:
+            self.hyper_archive = hyper_archive
+        else:
+            from armstrong.rsi.hyper_archive import HyperArchive
+
+            self.hyper_archive = HyperArchive(seed=int(self.cfg.seed))
+        self.hyper_archive.register_rungs([r.value for r in self.cfg.enable_rungs])
         self._last_promoted_lobe: Optional[str] = None
+        self._recent_promotions: int = 0
         self.promoted_capabilities: Dict[str, Any] = {}
 
         # Persistent rolling incumbent paired vector across all 4 plastic lobes
@@ -1089,6 +1104,9 @@ class EndogenousRsiRunner:
             snap["stem_wake_events"] = int(self.stem_cell_pool.wake_events)
             if self.compression_ledger is not None and hasattr(self.compression_ledger, "snapshot"):
                 snap["compression_ledger_snap"] = self.compression_ledger.snapshot()
+        elif rung == RsiRung.RUNG5_META_POLICY:
+            snap["hyper_archive_snap"] = self.hyper_archive.snapshot()
+            snap["weights"] = self._snapshot_model_weights(target_layers=())
         return snap
 
     def _restore_full_snapshot(self, snap: Dict[str, Any]) -> bool:
@@ -1181,6 +1199,11 @@ class EndogenousRsiRunner:
                 self.compression_ledger.restore(snap["compression_ledger_snap"])
             if self.topology.to_dict() != snap["topology_dict"]:
                 exact = False
+
+        elif rung == RsiRung.RUNG5_META_POLICY:
+            if "hyper_archive_snap" in snap:
+                self.hyper_archive.restore(snap["hyper_archive_snap"])
+            exact = self._restore_model_weights(snap["weights"])
 
         self.trn_controller.set_mode(snap["trn_mode"])
         self.trn_controller.set_active_lobe_override(snap["trn_override"])
@@ -1374,6 +1397,21 @@ class EndogenousRsiRunner:
             }
             desc = f"Rung3 code/skill edit (evolve={var_name}, skill={skill_name if apply_skill else 'none'})"
             return desc, payload, 0.03 if (apply_evolve and apply_skill) else 0.015
+
+        if rung == RsiRung.RUNG5_META_POLICY:
+            from armstrong.rsi.hyper_archive import META_PROPOSER_VARIANTS
+
+            v_name, v_body = META_PROPOSER_VARIANTS[(generation + variant_idx) % len(META_PROPOSER_VARIANTS)]
+            payload = {
+                "block_id": "meta_proposer_policy",
+                "variant_name": v_name,
+                "new_block_body": v_body,
+                "generation": int(generation),
+                "total_generations": int(self.cfg.num_generations),
+                "base_l0_budget": int(l0_budget),
+            }
+            desc = f"Rung5 HyperArchive meta-proposer policy edit ({v_name})"
+            return desc, payload, 0.0
 
         # Rung 4: RUNG4_MOUE_STRUCTURE
         bands = self._cortical_depth_bands()
@@ -2146,6 +2184,50 @@ class EndogenousRsiRunner:
             "valid": active_after == active_before,
         }
 
+    def _apply_rung5_meta_policy(self, proposal: EndogenousEditProposal) -> Dict[str, Any]:
+        """Evolves bounded Ring-1 # EVOLVE-BLOCK: meta_proposer_policy strictly outside Ring-0."""
+        from armstrong.rsi.hyper_archive import compute_ast_diversity
+
+        p = proposal.payload
+        old_src = self.hyper_archive.meta_policy_source
+        block_id = str(p.get("block_id", "meta_proposer_policy"))
+        new_body = str(p.get("new_block_body", ""))
+        mut_res = self.evolve_parser.apply_mutation(old_src, block_id, new_body)
+        if not mut_res.accepted:
+            return {
+                "rung": RsiRung.RUNG5_META_POLICY.value,
+                "valid": False,
+                "reason": f"meta_policy_mutation_invalid:{mut_res.reason}",
+                "effective_diff_zero": True,
+            }
+        # Enforce outside-block immutability verbatim
+        if mut_res.mutated_source == old_src:
+            return {
+                "rung": RsiRung.RUNG5_META_POLICY.value,
+                "valid": False,
+                "reason": "meta_policy_noop_identical",
+                "effective_diff_zero": True,
+            }
+        self.hyper_archive.meta_policy_source = mut_res.mutated_source
+        policy_out = self.hyper_archive.evaluate_meta_policy(
+            generation=int(p.get("generation", proposal.generation)),
+            total_generations=max(2, int(p.get("total_generations", self.cfg.num_generations))),
+            base_l0_budget=int(p.get("base_l0_budget", proposal.l0_budget)),
+            l0_min=self.cfg.l0_budget_min,
+            l0_max=self.cfg.l0_budget_max,
+            recent_promotions=self._recent_promotions,
+            rung_names=[r.value for r in self.cfg.enable_rungs],
+        )
+        ast_div = compute_ast_diversity(old_src, mut_res.mutated_source)
+        return {
+            "rung": RsiRung.RUNG5_META_POLICY.value,
+            "valid": True,
+            "variant_name": str(p.get("variant_name", "custom")),
+            "ast_diversity": ast_div,
+            "policy_output": policy_out,
+            "effective_diff_zero": False,
+        }
+
     def _apply_proposal(
         self,
         proposal: EndogenousEditProposal,
@@ -2160,6 +2242,8 @@ class EndogenousRsiRunner:
             return self._apply_rung3_code_skills(proposal)
         if proposal.rung == RsiRung.RUNG4_MOUE_STRUCTURE:
             return self._apply_rung4_moue_structure(proposal, ref_d_reason_logits, ref_d_reason_mtp)
+        if proposal.rung == RsiRung.RUNG5_META_POLICY:
+            return self._apply_rung5_meta_policy(proposal)
         raise ValueError(f"Unsupported RSI rung: {proposal.rung!r}")
 
     # ------------------------------------------------------------------
@@ -2224,6 +2308,14 @@ class EndogenousRsiRunner:
                 if not donors:
                     return True, "rung4_no_spare_donor"
             return False, ""
+        if proposal.rung == RsiRung.RUNG5_META_POLICY:
+            new_body = str(p.get("new_block_body", ""))
+            if not new_body.strip():
+                return True, "rung5_empty_body"
+            for blk in self.evolve_parser.parse_source(self.hyper_archive.meta_policy_source):
+                if blk.block_id == str(p.get("block_id", "meta_proposer_policy")) and blk.body.strip() == new_body.strip():
+                    return True, "rung5_identical_meta_policy"
+            return False, ""
         return False, ""
 
     @torch.no_grad()
@@ -2277,6 +2369,8 @@ class EndogenousRsiRunner:
                 base += 0.05
         elif proposal.rung == RsiRung.RUNG4_MOUE_STRUCTURE:
             base += 0.08 if proposal.payload.get("mode") in ("svd_mitosis", "isobyte_precision_swap") else 0.05
+        elif proposal.rung == RsiRung.RUNG5_META_POLICY:
+            base += 0.09
         if split == RsiEvalSplit.SELECT:
             base += 0.02 * (1.0 / max(ent, 0.25))
         return round(min(max(base, 0.0), 1.0), 6)
@@ -2325,6 +2419,13 @@ class EndogenousRsiRunner:
                 and iso["shared_backbone_weight_delta"] == 0.0
                 and iso["mtp_weight_delta"] == 0.0
                 and int(apply_info.get("byte_delta", 0)) <= 0
+            )
+        elif proposal.rung == RsiRung.RUNG5_META_POLICY:
+            improved_target = (
+                bool(apply_info.get("valid", False))
+                and iso["shared_backbone_weight_delta"] == 0.0
+                and iso["mtp_weight_delta"] == 0.0
+                and iso["off_lobe_weight_delta"] == 0.0
             )
 
         # Flip up to 5 remaining `0` items strictly inside `proposal.target_lobe`
@@ -2667,6 +2768,10 @@ class EndogenousRsiRunner:
                     self.promoted_capabilities["formal_spec_compiler"] = True
                 elif finalist.rung == RsiRung.RUNG4_MOUE_STRUCTURE:
                     self.promoted_capabilities["arc_depth3_4"] = True
+                elif finalist.rung == RsiRung.RUNG5_META_POLICY:
+                    self.promoted_capabilities["meta_proposer_evolved"] = True
+                    self.promoted_capabilities["meta_policy_variant"] = str(apply_info.get("variant_name", ""))
+                self._recent_promotions += 1
                 self.error_book.record_diagnostic(
                     generation=generation,
                     split=RsiEvalSplit.SELECT,
@@ -2678,6 +2783,46 @@ class EndogenousRsiRunner:
                     outcome="GAIN",
                     tabu_ttl=0,
                 )
+
+            # Record stepping-stone entry in Pareto HyperArchive & update online rung bandit
+            from armstrong.rsi.hyper_archive import HyperArchiveEntry
+
+            parent_entry = self.hyper_archive.select_parent()
+            cur_bytes = (
+                float(self.compression_ledger.total_compressed_bytes())
+                if (self.compression_ledger is not None and hasattr(self.compression_ledger, "total_compressed_bytes"))
+                else float(_total_active_experts(self.orchestrator.laminar_mask))
+            )
+            cur_score = (
+                float(decision.mcnemar.candidate_rate)
+                if promoted
+                else float(self._incumbent_scalar_score)
+            )
+            cur_ece = float(audit_tel.get("acc_epistemic_hunger", 0.05))
+            ast_div = float(apply_info.get("ast_diversity", 0.35 if finalist.rung == RsiRung.RUNG3_CODE_SKILLS else 0.10))
+            visited_lobes = set(self.hyper_archive._visited_lobes) | {finalist.target_lobe.value}
+            lobe_cov = len(visited_lobes) / float(max(1, len(PLASTIC_LOBES)))
+            self.hyper_archive.record_rung_feedback(
+                finalist.rung.value,
+                float(decision.mcnemar.delta_rate) if promoted else -0.01,
+            )
+            self.hyper_archive.add(
+                HyperArchiveEntry(
+                    variant_id=finalist.proposal_id,
+                    parent_id=(parent_entry.variant_id if parent_entry is not None else None),
+                    generation=int(generation),
+                    rung=finalist.rung.value,
+                    target_lobe=finalist.target_lobe.value,
+                    score=cur_score,
+                    byte_footprint=cur_bytes,
+                    calibration_ece=cur_ece,
+                    ast_diversity=ast_div,
+                    lobe_coverage=lobe_cov,
+                    promoted=promoted,
+                    meta_policy_snapshot=dict(self.hyper_archive.last_policy_output),
+                    description=finalist.description[:120],
+                )
+            )
 
             # Log strictly scalar-only audit record to Ledger B (ACCEPT)
             self.error_book.record_blind_audit(

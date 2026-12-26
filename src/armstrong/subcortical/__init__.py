@@ -5,8 +5,27 @@ import sys
 from typing import TYPE_CHECKING, Any, Dict, Tuple
 
 if TYPE_CHECKING:
-    from .acc_ghost_monitor import AccGhostMonitor, AlarmKind, NociceptiveAlarm
+    from .acc_ghost_monitor import (
+        AccGhostMonitor,
+        AlarmKind,
+        NociceptiveAlarm,
+        compute_depth_proportional_quorum,
+    )
+    from .basal_ganglia_gate import (
+        BasalGangliaDecision,
+        BasalGangliaGate,
+        BasalGangliaGateConfig,
+        BasalGangliaPathway,
+        evaluate_basal_ganglia_policy,
+    )
     from .basal_router import ActionMode, BasalGangliaRouter, RoutingAction
+    from .hippocampal_consolidation import (
+        Ca3RecallHit,
+        EpisodicTrace,
+        HippocampalEpisodicBuffer,
+        SharpWaveRippleConsolidator,
+        SwrConsolidationReport,
+    )
     from .mtp_free_energy import ComputeRegime, FreeEnergyReading, MtpFreeEnergyMonitor
     from .roc_calibration import (
         CALIBRATION_SEED,
@@ -27,6 +46,17 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "AccGhostMonitor": (".acc_ghost_monitor", "AccGhostMonitor"),
     "NociceptiveAlarm": (".acc_ghost_monitor", "NociceptiveAlarm"),
     "AlarmKind": (".acc_ghost_monitor", "AlarmKind"),
+    "compute_depth_proportional_quorum": (".acc_ghost_monitor", "compute_depth_proportional_quorum"),
+    "BasalGangliaPathway": (".basal_ganglia_gate", "BasalGangliaPathway"),
+    "BasalGangliaGateConfig": (".basal_ganglia_gate", "BasalGangliaGateConfig"),
+    "BasalGangliaDecision": (".basal_ganglia_gate", "BasalGangliaDecision"),
+    "BasalGangliaGate": (".basal_ganglia_gate", "BasalGangliaGate"),
+    "evaluate_basal_ganglia_policy": (".basal_ganglia_gate", "evaluate_basal_ganglia_policy"),
+    "EpisodicTrace": (".hippocampal_consolidation", "EpisodicTrace"),
+    "Ca3RecallHit": (".hippocampal_consolidation", "Ca3RecallHit"),
+    "HippocampalEpisodicBuffer": (".hippocampal_consolidation", "HippocampalEpisodicBuffer"),
+    "SwrConsolidationReport": (".hippocampal_consolidation", "SwrConsolidationReport"),
+    "SharpWaveRippleConsolidator": (".hippocampal_consolidation", "SharpWaveRippleConsolidator"),
     "MtpFreeEnergyMonitor": (".mtp_free_energy", "MtpFreeEnergyMonitor"),
     "FreeEnergyReading": (".mtp_free_energy", "FreeEnergyReading"),
     "ComputeRegime": (".mtp_free_energy", "ComputeRegime"),
@@ -49,7 +79,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
 
 # Modules that transitively reference armstrong.cortex.chap_surgery: ensure cortex
 # initializes first to avoid the cortex.cale_mask_runtime <-> acc_ghost_monitor cycle.
-_NEEDS_CORTEX_FIRST = frozenset({".acc_ghost_monitor", ".basal_router"})
+_NEEDS_CORTEX_FIRST = frozenset({".acc_ghost_monitor", ".basal_router", ".basal_ganglia_gate", ".hippocampal_consolidation"})
 
 __all__ = list(_LAZY_EXPORTS.keys())
 

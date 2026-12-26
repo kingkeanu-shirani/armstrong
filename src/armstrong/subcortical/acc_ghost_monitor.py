@@ -36,6 +36,19 @@ def _default_mid_band_range(num_layers: int) -> Tuple[int, int]:
     return (lo, hi)
 
 
+def compute_depth_proportional_quorum(n_active_sentinels: int) -> int:
+    """Scales ACC Ghost quorum proportionally with active sentinel depth.
+
+    Returns ``1`` for single-sentinel layers, ``2`` for miniature 12L stacks,
+    and ``max(2, round(0.15 * n_active_sentinels))`` for deeper stacks (e.g. 40L -> 6),
+    preventing family-wise false-alarm storms on long decodes.
+    """
+    n = max(1, int(n_active_sentinels))
+    if n <= 1:
+        return 1
+    return max(2, int(round(0.15 * float(n))))
+
+
 def evaluate_ghost_consensus_arbiter(
     step_fact_mass: Dict[int, float],
     step_calc_mass: Dict[int, float],
@@ -43,7 +56,7 @@ def evaluate_ghost_consensus_arbiter(
     tau_calc: Dict[int, float],
     layer_ids: List[int],
     *,
-    min_trigger_layers: int = 2,
+    min_trigger_layers: Optional[int] = 2,
     mid_band_range: Tuple[int, int] = (8, 28),
     mid_band_weight: float = 1.35,
     min_tau_floor: float = 0.08,
@@ -53,6 +66,8 @@ def evaluate_ghost_consensus_arbiter(
 ) -> Tuple[AlarmKind, float, float, List[int], bool, bool]:
     """
     Consensus arbiter over per-layer Ghost-Receptor probability masses.
+    When ``min_trigger_layers`` is ``None`` or ``<= 0``, computes the depth-proportional
+    quorum ``max(2, round(0.15 * n_active_sentinels))`` automatically.
     Returns ``(kind, peak_fact, peak_calc, trigger_layers, fact_quorum_hit, calc_quorum_hit)``.
     """
     # EVOLVE-BLOCK-START: ghost_consensus_arbiter
@@ -63,7 +78,12 @@ def evaluate_ghost_consensus_arbiter(
     peak_fact = 0.0
     peak_calc = 0.0
     observed_layers = 0
+    active_fact_sentinels = 0
+    active_calc_sentinels = 0
     lo_mid, hi_mid = int(mid_band_range[0]), int(mid_band_range[1])
+
+    auto_quorum_mode = (min_trigger_layers is None) or (int(min_trigger_layers) <= 0)
+    raw_min_trigger = 0 if auto_quorum_mode else int(min_trigger_layers)
 
     for l_idx in layer_ids:
         has_f = l_idx in step_fact_mass
@@ -80,7 +100,12 @@ def evaluate_ghost_consensus_arbiter(
         tf_eff = tf_raw if tf_raw >= 1.0 else max(tf_raw, float(min_tau_floor))
         tc_eff = tc_raw if tc_raw >= 1.0 else max(tc_raw, float(min_tau_floor))
 
-        outer_w = 1.0 if int(min_trigger_layers) <= 1 else 0.75
+        if tf_eff < 1.0:
+            active_fact_sentinels += 1
+        if tc_eff < 1.0:
+            active_calc_sentinels += 1
+
+        outer_w = 1.0 if (not auto_quorum_mode and raw_min_trigger <= 1) else 0.75
         w_layer = float(mid_band_weight) if (lo_mid <= l_idx <= hi_mid) else outer_w
         if tf_eff < 1.0 and f_m >= tf_eff:
             fact_triggers.append(l_idx)
@@ -90,12 +115,22 @@ def evaluate_ghost_consensus_arbiter(
             calc_weighted_votes += w_layer
 
     if observed_layers <= 1:
-        eff_quorum = 1.0
+        eff_quorum_f = 1.0
+        eff_quorum_c = 1.0
+    elif auto_quorum_mode:
+        eff_quorum_f = float(
+            max(1, min(compute_depth_proportional_quorum(max(1, active_fact_sentinels)), observed_layers))
+        )
+        eff_quorum_c = float(
+            max(1, min(compute_depth_proportional_quorum(max(1, active_calc_sentinels)), observed_layers))
+        )
     else:
-        eff_quorum = float(max(1, min(int(min_trigger_layers), observed_layers)))
+        q_fixed = float(max(1, min(raw_min_trigger, observed_layers)))
+        eff_quorum_f = q_fixed
+        eff_quorum_c = q_fixed
 
-    fact_quorum_hit = (len(fact_triggers) >= max(1, int(eff_quorum))) and (fact_weighted_votes >= eff_quorum)
-    calc_quorum_hit = (len(calc_triggers) >= max(1, int(eff_quorum))) and (calc_weighted_votes >= eff_quorum)
+    fact_quorum_hit = (len(fact_triggers) >= max(1, int(eff_quorum_f))) and (fact_weighted_votes >= eff_quorum_f)
+    calc_quorum_hit = (len(calc_triggers) >= max(1, int(eff_quorum_c))) and (calc_weighted_votes >= eff_quorum_c)
 
     # Rolling token-window persistence: require >= min_persistent_tokens hits across window
     # (while allowing immediate trigger on single-step/prefill or high-confidence strong quorum).
@@ -104,7 +139,8 @@ def evaluate_ghost_consensus_arbiter(
     c_hist = list(calc_history) if calc_history is not None else []
     f_count = sum(1 for h in f_hist if h) + (1 if fact_quorum_hit else 0)
     c_count = sum(1 for h in c_hist if h) + (1 if calc_quorum_hit else 0)
-    strong_quorum_floor = eff_quorum + (1.5 if observed_layers >= 4 else 0.0)
+    strong_quorum_f = eff_quorum_f + (1.5 if observed_layers >= 4 else 0.0)
+    strong_quorum_c = eff_quorum_c + (1.5 if observed_layers >= 4 else 0.0)
 
     fact_fire = bool(
         fact_quorum_hit
@@ -112,7 +148,7 @@ def evaluate_ghost_consensus_arbiter(
             req_persist <= 1
             or observed_layers <= 1
             or f_count >= req_persist
-            or (len(f_hist) == 0 and fact_weighted_votes >= strong_quorum_floor)
+            or (len(f_hist) == 0 and fact_weighted_votes >= strong_quorum_f)
         )
     )
     calc_fire = bool(
@@ -121,7 +157,7 @@ def evaluate_ghost_consensus_arbiter(
             req_persist <= 1
             or observed_layers <= 1
             or c_count >= req_persist
-            or (len(c_hist) == 0 and calc_weighted_votes >= strong_quorum_floor)
+            or (len(c_hist) == 0 and calc_weighted_votes >= strong_quorum_c)
         )
     )
 
@@ -156,17 +192,22 @@ class AccGhostMonitor:
         tau_fact: float = 0.22,
         tau_calc: float = 0.18,
         *,
-        min_trigger_layers: int = 1,
+        min_trigger_layers: Optional[int] = 1,
         mid_band_range: Optional[Tuple[int, int]] = None,
         mid_band_weight: float = 1.0,
         persistence_window: int = 1,
         min_persistent_tokens: int = 1,
         min_tau_floor: float = 0.05,
+        depth_proportional_quorum: bool = False,
     ) -> None:
         self.mask = laminar_mask
         self.tau_fact: Dict[int, float] = {l: tau_fact for l in laminar_mask.layers}
         self.tau_calc: Dict[int, float] = {l: tau_calc for l in laminar_mask.layers}
-        self.min_trigger_layers: int = max(1, int(min_trigger_layers))
+        self.depth_proportional_quorum: bool = bool(depth_proportional_quorum) or (min_trigger_layers is None)
+        if self.depth_proportional_quorum:
+            self.min_trigger_layers: int = self.compute_active_quorum()
+        else:
+            self.min_trigger_layers = max(1, int(min_trigger_layers))
         self.mid_band_range: Tuple[int, int] = (
             tuple(mid_band_range)
             if mid_band_range is not None
@@ -181,6 +222,22 @@ class AccGhostMonitor:
         self._step_calc_mass: Dict[int, float] = {}
         self._fact_quorum_history: Deque[bool] = deque(maxlen=max(1, self.persistence_window - 1))
         self._calc_quorum_history: Deque[bool] = deque(maxlen=max(1, self.persistence_window - 1))
+
+    def active_sentinel_count(self) -> int:
+        """Returns the max count of active (unmuted, ``tau < 1.0``) sentinels across fact/calc."""
+        n_fact = sum(1 for v in self.tau_fact.values() if float(v) < 1.0)
+        n_calc = sum(1 for v in self.tau_calc.values() if float(v) < 1.0)
+        return max(n_fact, n_calc)
+
+    def compute_active_quorum(self) -> int:
+        """Computes ``max(2, round(0.15 * n_active_sentinels))`` (or ``1`` if <= 1 sentinel)."""
+        n_active = self.active_sentinel_count()
+        return compute_depth_proportional_quorum(n_active if n_active > 0 else len(self.mask.layers))
+
+    def sync_depth_proportional_quorum(self) -> int:
+        """Refreshes ``self.min_trigger_layers`` from currently active unmuted sentinels."""
+        self.min_trigger_layers = self.compute_active_quorum()
+        return self.min_trigger_layers
 
     @classmethod
     def v070_legacy_or_baseline(
@@ -255,13 +312,16 @@ class AccGhostMonitor:
 
     def evaluate_alarm(self, *, record_history: bool = True) -> NociceptiveAlarm:
         layer_ids = sorted(self.mask.layers.keys())
+        eff_min_trigger = (
+            None if self.depth_proportional_quorum else self.min_trigger_layers
+        )
         kind, peak_fact, peak_calc, triggers, f_hit, c_hit = evaluate_ghost_consensus_arbiter(
             self._step_fact_mass,
             self._step_calc_mass,
             self.tau_fact,
             self.tau_calc,
             layer_ids,
-            min_trigger_layers=self.min_trigger_layers,
+            min_trigger_layers=eff_min_trigger,
             mid_band_range=self.mid_band_range,
             mid_band_weight=self.mid_band_weight,
             min_tau_floor=self.min_tau_floor,

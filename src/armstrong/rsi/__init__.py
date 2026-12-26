@@ -117,6 +117,28 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "MetaGenomeAggregateEval": ("armstrong.rsi.meta_ignition", "MetaGenomeAggregateEval"),
     "check_meta_promotion_gate": ("armstrong.rsi.meta_ignition", "check_meta_promotion_gate"),
     "MetaRsiIgnitionEngine": ("armstrong.rsi.meta_ignition", "MetaRsiIgnitionEngine"),
+    # hyper_archive (v0.8.0 Rung-5 Pareto stepping-stone archive & meta-proposer)
+    "DEFAULT_META_PROPOSER_SOURCE": ("armstrong.rsi.hyper_archive", "DEFAULT_META_PROPOSER_SOURCE"),
+    "META_PROPOSER_VARIANTS": ("armstrong.rsi.hyper_archive", "META_PROPOSER_VARIANTS"),
+    "HyperArchiveEntry": ("armstrong.rsi.hyper_archive", "HyperArchiveEntry"),
+    "HyperArchive": ("armstrong.rsi.hyper_archive", "HyperArchive"),
+    "compute_ast_diversity": ("armstrong.rsi.hyper_archive", "compute_ast_diversity"),
+    # public_agi_benchmarks (v0.8.0 Ring-0 public AGI suite)
+    "SENTINEL_CAL_SEED": ("armstrong.rsi.public_agi_benchmarks", "SENTINEL_CAL_SEED"),
+    "PUBLIC_ACCEPT_SEED": ("armstrong.rsi.public_agi_benchmarks", "PUBLIC_ACCEPT_SEED"),
+    "PUBLIC_ALL_TRACKS": ("armstrong.rsi.public_agi_benchmarks", "PUBLIC_ALL_TRACKS"),
+    "PUBLIC_SIX_SEEDS": ("armstrong.rsi.public_agi_benchmarks", "PUBLIC_SIX_SEEDS"),
+    "PublicTask": ("armstrong.rsi.public_agi_benchmarks", "PublicTask"),
+    "PublicResponse": ("armstrong.rsi.public_agi_benchmarks", "PublicResponse"),
+    "PublicTrackMetrics": ("armstrong.rsi.public_agi_benchmarks", "PublicTrackMetrics"),
+    "PublicAgiReport": ("armstrong.rsi.public_agi_benchmarks", "PublicAgiReport"),
+    "PublicOverlapReport": ("armstrong.rsi.public_agi_benchmarks", "PublicOverlapReport"),
+    "PublicAgiSolver": ("armstrong.rsi.public_agi_benchmarks", "PublicAgiSolver"),
+    "compute_abstention_f1": ("armstrong.rsi.public_agi_benchmarks", "compute_abstention_f1"),
+    "generate_public_agi_tasks": ("armstrong.rsi.public_agi_benchmarks", "generate_public_agi_tasks"),
+    "evaluate_public_agi_suite": ("armstrong.rsi.public_agi_benchmarks", "evaluate_public_agi_suite"),
+    "evaluate_public_paired_blind": ("armstrong.rsi.public_agi_benchmarks", "evaluate_public_paired_blind"),
+    "verify_public_six_seed_zero_overlap": ("armstrong.rsi.public_agi_benchmarks", "verify_public_six_seed_zero_overlap"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())

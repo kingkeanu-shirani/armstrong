@@ -57,6 +57,10 @@ class CheckpointSurgicalPacker:
         ] = None,
         connectome_3d: Optional[Any] = None,
         matryoshka_runtime: Optional[Any] = None,
+        pack_format: Optional[str] = None,
+        pack_group_size: int = 128,
+        pack_use_hadamard: bool = True,
+        pack_hadamard_seed: int = 1969,
     ) -> None:
         self.mask = mask
         self.surgery_generation: int = (
@@ -67,6 +71,12 @@ class CheckpointSurgicalPacker:
         self._svd_specs_override = svd_compressed_experts
         self.connectome_3d = connectome_3d
         self.matryoshka_runtime = matryoshka_runtime
+        self.pack_format: Optional[str] = pack_format
+        self.pack_group_size: int = int(pack_group_size)
+        self.pack_use_hadamard: bool = bool(pack_use_hadamard)
+        self.pack_hadamard_seed: int = int(pack_hadamard_seed)
+        self._last_bitpack_meta: Optional[Dict[str, Any]] = None
+        self._last_bitpack_stats: Optional[Dict[str, Any]] = None
 
     def _serialize_svd_metadata(self) -> Dict[str, List[Dict[str, Any]]]:
         raw_source = (
@@ -231,8 +241,102 @@ class CheckpointSurgicalPacker:
                 if hasattr(self.matryoshka_runtime, "export_metadata")
                 else dict(self.matryoshka_runtime)
             )
+        if self._last_bitpack_meta is not None:
+            surgery_meta["bitpack"] = self._last_bitpack_meta
         cfg["armstrong_surgery"] = surgery_meta
         return cfg
+
+    def pack_in_memory_substrate(
+        self,
+        substrate: Any,
+        out_dir: str | Path,
+        *,
+        raw_config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Exports a live ``CorticalSubstrate`` directly to a physically packed directory
+        (optionally bit-packed as ``ternary_uint8`` or ``mixed2p5_uint8`` via
+        ``BitPackedSafetensorsCodec``), writing ``model.safetensors``,
+        ``ghost_receptors.safetensors``, ``config.json``, ``armstrong_laminar_mask.json``,
+        and ``armstrong_pack_report.json``.
+        """
+        from safetensors.torch import save_file
+
+        dst = Path(out_dir)
+        dst.mkdir(parents=True, exist_ok=True)
+        sd_raw = {k: v.detach().cpu().contiguous() for k, v in substrate.model.state_dict().items()}
+        packed_sd, ghost_bank, stats = self.pack_state_dict(sd_raw)
+        # Preserve any already-attached ghost router weights (e.g. from loaded pruned ckpt)
+        if not ghost_bank and getattr(substrate, "ghost_router_weights", None):
+            for l_idx, g_w in sorted(substrate.ghost_router_weights.items()):
+                ghost_bank[f"layer_{int(l_idx)}.full_router_weight"] = g_w.detach().cpu().contiguous()
+
+        bytes_unquant_total = sum(int(t.numel()) * int(t.element_size()) for t in packed_sd.values())
+        bytes_unquant_routed = sum(
+            int(t.numel()) * int(t.element_size())
+            for k, t in packed_sd.items()
+            if (".mlp.experts." in k) and (".shared_expert" not in k)
+        )
+        bitpack_stats: Optional[Dict[str, Any]] = None
+        if self.pack_format is not None:
+            from armstrong.cortex.compression_resilience import BitPackedSafetensorsCodec
+
+            codec = BitPackedSafetensorsCodec(
+                pack_format=self.pack_format,
+                group_size=self.pack_group_size,
+                use_hadamard=self.pack_use_hadamard,
+                hadamard_seed=self.pack_hadamard_seed,
+            )
+            packed_sd, bitpack_meta, bitpack_stats = codec.pack_expert_state_dict(packed_sd, self.mask)
+            self._last_bitpack_meta = bitpack_meta
+            self._last_bitpack_stats = bitpack_stats
+
+        model_file = dst / "model.safetensors"
+        save_file(dict(sorted(packed_sd.items())), str(model_file))
+        physical_model_bytes = int(model_file.stat().st_size)
+        ghost_bytes = 0
+        if ghost_bank:
+            g_file = dst / "ghost_receptors.safetensors"
+            save_file(dict(sorted(ghost_bank.items())), str(g_file))
+            ghost_bytes = int(g_file.stat().st_size)
+
+        if raw_config is None:
+            cfg_obj = getattr(substrate.model, "config", None)
+            if cfg_obj is not None and hasattr(cfg_obj, "to_dict"):
+                raw_config = cfg_obj.to_dict()
+            else:
+                raw_config = {
+                    "model_type": substrate.cfg.model_type,
+                    "architectures": [substrate.cfg.architecture],
+                    "num_hidden_layers": substrate.cfg.num_hidden_layers,
+                    "hidden_size": substrate.cfg.hidden_size,
+                    "num_experts": substrate.cfg.num_experts,
+                    "num_experts_per_tok": substrate.cfg.num_experts_per_tok,
+                    "moe_intermediate_size": substrate.cfg.moe_intermediate_size,
+                    "shared_expert_intermediate_size": substrate.cfg.shared_expert_intermediate_size,
+                    "full_attention_interval": substrate.cfg.full_attention_interval,
+                    "mtp_num_hidden_layers": substrate.cfg.mtp_num_hidden_layers,
+                    "max_position_embeddings": substrate.cfg.max_position_embeddings,
+                    "vocab_size": substrate.cfg.vocab_size,
+                }
+        patched_cfg = self.patch_hf_config(raw_config)
+        (dst / "config.json").write_text(json.dumps(patched_cfg, indent=2), encoding="utf-8")
+        self.mask.save_json(dst / "armstrong_laminar_mask.json")
+
+        total_bytes_after = sum(int(t.numel()) * int(t.element_size()) for t in packed_sd.values())
+        report = {
+            **stats,
+            "pack_format": self.pack_format or "unpacked_dense",
+            "bytes_before_bitpack": int(bytes_unquant_total),
+            "routed_bytes_before_bitpack": int(bytes_unquant_routed),
+            "total_bytes_after": int(total_bytes_after),
+            "physical_model_safetensors_bytes": physical_model_bytes,
+            "physical_ghost_safetensors_bytes": ghost_bytes,
+            "physical_total_safetensors_bytes": physical_model_bytes + ghost_bytes,
+            "bitpack_stats": bitpack_stats,
+        }
+        (dst / "armstrong_pack_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        return report
 
     def pack_directory(
         self,

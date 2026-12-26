@@ -1873,11 +1873,11 @@ def fuzz_venn_abers_and_ring0_firewall(n_trials: int, seed: int) -> Tuple[Dict[s
                 elif m == 6:
                     # Ring-0 SHA-256 verify_integrity on all 4 protected files + repo manifest if present
                     verified = verify_integrity(tmp_manifest, repo_root=REPO_ROOT, protected_files=RING0_PROTECTED_FILES)
-                    assert verified == saved_digests and len(verified) == 4
+                    assert verified == saved_digests and len(verified) == len(RING0_PROTECTED_FILES)
                     repo_manifest = REPO_ROOT / "artifacts" / "ring0_sha256_manifest.json"
                     if repo_manifest.is_file():
                         v2 = verify_integrity(repo_manifest, repo_root=REPO_ROOT, protected_files=RING0_PROTECTED_FILES)
-                        assert len(v2) == 4
+                        assert len(v2) == len(RING0_PROTECTED_FILES)
 
                 else:
                     # Ring-0 manifest tamper detection raises Ring0IntegrityViolation
