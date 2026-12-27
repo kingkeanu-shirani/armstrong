@@ -84,6 +84,21 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "PrefrontalWorldModel": (".prefrontal_world_model", "PrefrontalWorldModel"),
     "RolloutScore": (".prefrontal_world_model", "RolloutScore"),
     "TransitionStats": (".prefrontal_world_model", "TransitionStats"),
+    "FusedKernelBenchmarkReport": (".fused_bitpack_kernels", "FusedKernelBenchmarkReport"),
+    "FusedSubMoeKernelRuntime": (".fused_bitpack_kernels", "FusedSubMoeKernelRuntime"),
+    "SharedExpertCatsMaskedFold": (".fused_bitpack_kernels", "SharedExpertCatsMaskedFold"),
+    "benchmark_fused_submoe_vs_naive": (".fused_bitpack_kernels", "benchmark_fused_submoe_vs_naive"),
+    "build_synthetic_packed_submoe_runtime": (".fused_bitpack_kernels", "build_synthetic_packed_submoe_runtime"),
+    "detect_fused_kernel_backend": (".fused_bitpack_kernels", "detect_fused_kernel_backend"),
+    "unpack_active_expert_slice_lut": (".fused_bitpack_kernels", "unpack_active_expert_slice_lut"),
+    "unpack_tensor_lut": (".fused_bitpack_kernels", "unpack_tensor_lut"),
+    "CarrierKVPage": (".state_and_kv_quant", "CarrierKVPage"),
+    "GdnLrbBdrStateQuantizer": (".state_and_kv_quant", "GdnLrbBdrStateQuantizer"),
+    "LrbBdrPackedState": (".state_and_kv_quant", "LrbBdrPackedState"),
+    "NextnMtpDraftKVCache": (".state_and_kv_quant", "NextnMtpDraftKVCache"),
+    "PreRopeCarrierKVPager": (".state_and_kv_quant", "PreRopeCarrierKVPager"),
+    "WindowedGdnReplayBuffer": (".state_and_kv_quant", "WindowedGdnReplayBuffer"),
+    "evaluate_gdn_lrb_bdr_multi_step_drift": (".state_and_kv_quant", "evaluate_gdn_lrb_bdr_multi_step_drift"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())

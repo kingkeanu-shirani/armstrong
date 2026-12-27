@@ -123,6 +123,8 @@ class CognitiveTurnTrace:
     routing_action: RoutingAction
     tool_observations: List[str]
     titans_updated: bool
+    amygdala_salience: float = 0.0
+    astrocyte_break_loop: bool = False
 
 
 class ArmstrongBrainOrchestrator:
@@ -358,6 +360,55 @@ class ArmstrongBrainOrchestrator:
                 )
             )
 
+        # Optional v1.0.2 Brain Layout 4.0 subsystems (strictly opt-in via cfg.brain4)
+        self.dentate_gyrus: Optional[Any] = None
+        self.episodic_buffer: Optional[Any] = None
+        self.amygdala: Optional[Any] = None
+        self.astrocyte: Optional[Any] = None
+        self.basal_ganglia_gate: Optional[Any] = None
+
+        b4_cfg = getattr(cfg, "brain4", None)
+        if b4_cfg is not None and bool(getattr(b4_cfg, "enable_brain_layout_4", False)):
+            from armstrong.subcortical.amygdala_salience import (
+                AmygdalaSalienceConfig,
+                AmygdalaSalienceMonitor,
+            )
+            from armstrong.subcortical.astrocyte_switchboard import (
+                AstrocyteConfig,
+                AstrocyteContextualSwitchboard,
+            )
+            from armstrong.subcortical.basal_ganglia_gate import BasalGangliaGate
+            from armstrong.subcortical.dentate_gyrus import (
+                DentateGyrusConfig,
+                DentateGyrusSeparator,
+            )
+            from armstrong.subcortical.hippocampal_consolidation import (
+                HippocampalEpisodicBuffer,
+            )
+
+            self.dentate_gyrus = DentateGyrusSeparator(
+                DentateGyrusConfig(
+                    expansion_factor=int(b4_cfg.dg_expansion_factor),
+                    sparsity_k=int(b4_cfg.dg_sparsity_k),
+                    seed=int(cfg.seed),
+                )
+            )
+            self.episodic_buffer = HippocampalEpisodicBuffer(
+                dentate_gyrus=self.dentate_gyrus,
+            )
+            self.amygdala = AmygdalaSalienceMonitor(
+                AmygdalaSalienceConfig(
+                    escalation_threshold=float(b4_cfg.amygdala_escalation_threshold),
+                )
+            )
+            self.astrocyte = AstrocyteContextualSwitchboard(
+                AstrocyteConfig(
+                    futility_break_threshold=float(b4_cfg.astrocyte_futility_threshold),
+                    min_persist_steps=int(b4_cfg.astrocyte_min_persist_steps),
+                )
+            )
+            self.basal_ganglia_gate = BasalGangliaGate(router=self.basal)
+
         # Wire non-destructive Cale mask + ACC Ghost Receptor (and optional TRN/Matryoshka) hooks
         if self.trn_controller is not None and self.matryoshka_runtime is not None:
             trn_fn = self.trn_controller.make_router_interceptor()
@@ -545,10 +596,50 @@ class ArmstrongBrainOrchestrator:
                     surprise_score=surprise,
                 )
 
+        amy_salience = 0.0
+        if self.amygdala is not None:
+            amy_res = self.amygdala.assess(
+                action_text=f"{query_text} {calc_expression or ''}".strip(),
+                epistemic_hunger=alarm.epistemic_hunger,
+                mtp_surprise=fe.variational_surprise,
+            )
+            amy_salience = float(amy_res.salience_score)
+            if self.basal_ganglia_gate is not None and amy_res.force_d2_escalation:
+                bg_dec = self.basal_ganglia_gate.arbitrate(
+                    alarm, fe, available_cerebellar_tools=compiled_tools, trn_controller=self.trn_controller
+                )
+                bg_dec = self.amygdala.escalate_basal_decision(
+                    bg_dec, amy_res, trn_controller=self.trn_controller
+                )
+                if self.recurrent_engine is not None:
+                    self.amygdala.dispatch_isolated_d2_unroll(
+                        amy_res,
+                        self.recurrent_engine,
+                        input_ids,
+                        past_key_values=None,
+                        use_cache=False,
+                        max_unrolls_override=bg_dec.recurrent_max_unrolls,
+                    )
+
+        astro_broke = False
+        if self.astrocyte is not None:
+            step_key = f"{query_text[:32]}::{action.mode.value}::{len(self.verified_trace)}"
+            astro_out = self.astrocyte.step(
+                state_key=step_key,
+                prediction_error=min(2.0, fe.variational_surprise),
+                basal_signal=0.6 if len(observations) > 0 else 0.4,
+                apical_signal=min(1.0, fe.kl_divergence),
+                progressed=bool(observations) and titans_wrote,
+                epistemic_hunger=alarm.epistemic_hunger,
+            )
+            astro_broke = bool(astro_out.break_loop)
+
         return CognitiveTurnTrace(
             alarm=alarm,
             free_energy=fe,
             routing_action=action,
             tool_observations=observations,
             titans_updated=titans_wrote,
+            amygdala_salience=amy_salience,
+            astrocyte_break_loop=astro_broke,
         )

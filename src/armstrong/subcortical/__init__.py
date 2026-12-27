@@ -11,12 +11,24 @@ if TYPE_CHECKING:
         NociceptiveAlarm,
         compute_depth_proportional_quorum,
     )
+    from .amygdala_salience import (
+        AmygdalaAssessment,
+        AmygdalaSalienceConfig,
+        AmygdalaSalienceMonitor,
+    )
     from .astrocyte_switchboard import (
         AstrocyteConfig,
         AstrocyteContextualSwitchboard,
         AstrocyteStepOutput,
         CalciumTaggedTrace,
         DendriticBranchState,
+    )
+    from .dentate_gyrus import (
+        DentateGyrusConfig,
+        DentateGyrusSeparator,
+        DentateSparseCode,
+        sparse_code_similarity,
+        sparse_support_overlap,
     )
     from .basal_ganglia_gate import (
         BasalGangliaDecision,
@@ -59,6 +71,14 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "AstrocyteStepOutput": (".astrocyte_switchboard", "AstrocyteStepOutput"),
     "CalciumTaggedTrace": (".astrocyte_switchboard", "CalciumTaggedTrace"),
     "DendriticBranchState": (".astrocyte_switchboard", "DendriticBranchState"),
+    "AmygdalaSalienceConfig": (".amygdala_salience", "AmygdalaSalienceConfig"),
+    "AmygdalaAssessment": (".amygdala_salience", "AmygdalaAssessment"),
+    "AmygdalaSalienceMonitor": (".amygdala_salience", "AmygdalaSalienceMonitor"),
+    "DentateGyrusConfig": (".dentate_gyrus", "DentateGyrusConfig"),
+    "DentateSparseCode": (".dentate_gyrus", "DentateSparseCode"),
+    "DentateGyrusSeparator": (".dentate_gyrus", "DentateGyrusSeparator"),
+    "sparse_code_similarity": (".dentate_gyrus", "sparse_code_similarity"),
+    "sparse_support_overlap": (".dentate_gyrus", "sparse_support_overlap"),
     "BasalGangliaPathway": (".basal_ganglia_gate", "BasalGangliaPathway"),
     "BasalGangliaGateConfig": (".basal_ganglia_gate", "BasalGangliaGateConfig"),
     "BasalGangliaDecision": (".basal_ganglia_gate", "BasalGangliaDecision"),
@@ -91,7 +111,13 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
 
 # Modules that transitively reference armstrong.cortex.chap_surgery: ensure cortex
 # initializes first to avoid the cortex.cale_mask_runtime <-> acc_ghost_monitor cycle.
-_NEEDS_CORTEX_FIRST = frozenset({".acc_ghost_monitor", ".basal_router", ".basal_ganglia_gate", ".hippocampal_consolidation"})
+_NEEDS_CORTEX_FIRST = frozenset({
+    ".acc_ghost_monitor",
+    ".amygdala_salience",
+    ".basal_router",
+    ".basal_ganglia_gate",
+    ".hippocampal_consolidation",
+})
 
 __all__ = list(_LAZY_EXPORTS.keys())
 

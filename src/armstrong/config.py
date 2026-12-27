@@ -185,6 +185,18 @@ class EndogenousRsiConfig:
 
 
 @dataclass
+class BrainLayout4Config:
+    """Opt-in v1.0.2 Brain Layout 4.0 subcortical closure (Dentate Gyrus, Amygdala, Astrocyte)."""
+
+    enable_brain_layout_4: bool = False
+    dg_expansion_factor: int = 6
+    dg_sparsity_k: int = 16
+    amygdala_escalation_threshold: float = 0.55
+    astrocyte_futility_threshold: float = 0.56
+    astrocyte_min_persist_steps: int = 2
+
+
+@dataclass
 class ArmstrongConfig:
     seed: int = 1969
     substrate: SubstrateConfig = field(default_factory=SubstrateConfig)
@@ -195,6 +207,7 @@ class ArmstrongConfig:
     omega: OmegaConfig = field(default_factory=OmegaConfig)
     connectome: ConnectomeConfig = field(default_factory=ConnectomeConfig)
     endogenous_rsi: EndogenousRsiConfig = field(default_factory=EndogenousRsiConfig)
+    brain4: BrainLayout4Config = field(default_factory=BrainLayout4Config)
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "ArmstrongConfig":
@@ -213,6 +226,7 @@ class ArmstrongConfig:
         omega_raw = raw.get("omega", {}) or {}
         conn_raw = raw.get("connectome", {}) or {}
         ersi_raw = raw.get("endogenous_rsi", {}) or {}
+        brain4_raw = raw.get("brain4", {}) or {}
 
         substrate = SubstrateConfig(
             **{k: v for k, v in sub_raw.items() if k in SubstrateConfig.__dataclass_fields__}
@@ -301,6 +315,14 @@ class ArmstrongConfig:
             max_mtp_kl_spike=float(ersi_raw.get("max_mtp_kl_spike", 0.05)),
             generations_per_epoch=int(ersi_raw.get("generations_per_epoch", 5)),
         )
+        brain4 = BrainLayout4Config(
+            enable_brain_layout_4=bool(brain4_raw.get("enable_brain_layout_4", False)),
+            dg_expansion_factor=int(brain4_raw.get("dg_expansion_factor", 6)),
+            dg_sparsity_k=int(brain4_raw.get("dg_sparsity_k", 16)),
+            amygdala_escalation_threshold=float(brain4_raw.get("amygdala_escalation_threshold", 0.55)),
+            astrocyte_futility_threshold=float(brain4_raw.get("astrocyte_futility_threshold", 0.56)),
+            astrocyte_min_persist_steps=int(brain4_raw.get("astrocyte_min_persist_steps", 2)),
+        )
         return cls(
             seed=int(raw.get("project", {}).get("seed", 1969)),
             substrate=substrate,
@@ -311,4 +333,5 @@ class ArmstrongConfig:
             omega=omega,
             connectome=connectome,
             endogenous_rsi=endogenous_rsi,
+            brain4=brain4,
         )

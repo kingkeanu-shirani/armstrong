@@ -205,6 +205,9 @@ class LiveDecodeResult:
     endogenous_triggers: int = 0
     case_mean_active_k: float = 0.0
     recurrent_mean_steps: float = 1.0
+    astrocyte_loop_breaks: int = 0
+    amygdala_escalations: int = 0
+    kv_isolated_d2_calls: int = 0
 
 
 class ArmstrongLiveDecoder:
@@ -263,6 +266,11 @@ class ArmstrongLiveDecoder:
         inplace_ttt: Optional[Any] = None,
         trn_controller: Optional[Any] = None,
         matryoshka_runtime: Optional[Any] = None,
+        dentate_gyrus: Optional[Any] = None,
+        episodic_buffer: Optional[Any] = None,
+        amygdala: Optional[Any] = None,
+        astrocyte: Optional[Any] = None,
+        basal_ganglia_gate: Optional[Any] = None,
     ) -> None:
         if interrupt_cooldown_steps < 0:
             raise ValueError("interrupt_cooldown_steps must be non-negative.")
@@ -298,6 +306,11 @@ class ArmstrongLiveDecoder:
         self.inplace_ttt = inplace_ttt
         self.trn_controller = trn_controller
         self.matryoshka_runtime = matryoshka_runtime
+        self.dentate_gyrus = dentate_gyrus
+        self.episodic_buffer = episodic_buffer
+        self.amygdala = amygdala
+        self.astrocyte = astrocyte
+        self.basal_ganglia_gate = basal_ganglia_gate
         self._recurrent_steps_log: List[int] = []
         self.tree_verifier: InformationGainTreeVerifier = (
             tree_verifier
@@ -359,6 +372,11 @@ class ArmstrongLiveDecoder:
         inplace_ttt: Optional[Any] = None,
         trn_controller: Optional[Any] = None,
         matryoshka_runtime: Optional[Any] = None,
+        dentate_gyrus: Optional[Any] = None,
+        episodic_buffer: Optional[Any] = None,
+        amygdala: Optional[Any] = None,
+        astrocyte: Optional[Any] = None,
+        basal_ganglia_gate: Optional[Any] = None,
     ) -> "ArmstrongLiveDecoder":
         """Constructs a live decoder directly from an initialized `ArmstrongBrainOrchestrator`."""
         resolved_auto_compile = (
@@ -427,6 +445,11 @@ class ArmstrongLiveDecoder:
             inplace_ttt=resolved_ttt,
             trn_controller=resolved_trn,
             matryoshka_runtime=resolved_mat,
+            dentate_gyrus=dentate_gyrus if dentate_gyrus is not None else getattr(orchestrator, "dentate_gyrus", None),
+            episodic_buffer=episodic_buffer if episodic_buffer is not None else getattr(orchestrator, "episodic_buffer", None),
+            amygdala=amygdala if amygdala is not None else getattr(orchestrator, "amygdala", None),
+            astrocyte=astrocyte if astrocyte is not None else getattr(orchestrator, "astrocyte", None),
+            basal_ganglia_gate=basal_ganglia_gate if basal_ganglia_gate is not None else getattr(orchestrator, "basal_ganglia_gate", None),
         )
 
     def set_thalamic_mode(self, mode: Union[str, Any]) -> Any:
@@ -1153,7 +1176,12 @@ class ArmstrongLiveDecoder:
         verified_steps: List[Dict[str, Any]] = []
         last_compiled_trace_len = 0
         endogenous_triggers = 0
+        astrocyte_loop_breaks = 0
+        amygdala_escalations = 0
+        kv_isolated_d2_calls = 0
         self._recurrent_steps_log = []
+        if self.astrocyte is not None and hasattr(self.astrocyte, "reset_episode"):
+            self.astrocyte.reset_episode(keep_hebbian=True)
         if self.case_router is not None and hasattr(self.case_router, "reset_telemetry"):
             self.case_router.reset_telemetry()
 
@@ -1281,6 +1309,34 @@ class ArmstrongLiveDecoder:
                     fe=fe,
                     available_cerebellar_tools=compiled_tools,
                 )
+
+                # Brain Layout 4.0: Amygdala irreversibility/trap escalation with KV read/write isolation
+                if self.amygdala is not None:
+                    ctx_tail_text = self._decode_context_text(ctx[0].tolist()[-64:])
+                    amy_res = self.amygdala.assess(
+                        action_text=ctx_tail_text,
+                        epistemic_hunger=alarm.epistemic_hunger,
+                        mtp_surprise=fe.variational_surprise,
+                    )
+                    if amy_res.force_d2_escalation:
+                        amygdala_escalations += 1
+                        if self.basal_ganglia_gate is not None:
+                            bg_dec = self.basal_ganglia_gate.arbitrate(
+                                alarm, fe, available_cerebellar_tools=compiled_tools, trn_controller=self.trn_controller
+                            )
+                            _ = self.amygdala.escalate_basal_decision(
+                                bg_dec, amy_res, trn_controller=self.trn_controller
+                            )
+                        if self.recurrent_engine is not None:
+                            _rec_out, _ok = self.amygdala.dispatch_isolated_d2_unroll(
+                                amy_res,
+                                self.recurrent_engine,
+                                ctx[:, -1:] if cache_active else ctx,
+                                past_key_values=past_key_values if cache_active else None,
+                                use_cache=cache_active,
+                            )
+                            kv_isolated_d2_calls += 1
+                            self._recurrent_steps_log.append(int(getattr(_rec_out, "unrolls_executed", amy_res.recommended_unrolls)))
 
                 should_interrupt = (
                     alarm.kind in (AlarmKind.EXECUTE_CALC, AlarmKind.RETRIEVE_FACT, AlarmKind.DUAL_GROUNDING)
@@ -1487,6 +1543,21 @@ class ArmstrongLiveDecoder:
                 generated_ids.append(next_token_id)
                 emitted_greedy_tokens += 1
 
+                # Brain Layout 4.0: Astrocyte cyclic futility loop-break
+                if self.astrocyte is not None:
+                    win_key = ":".join(str(t) for t in generated_ids[-3:]) if generated_ids else "empty"
+                    astro_out = self.astrocyte.step(
+                        state_key=win_key,
+                        prediction_error=min(2.0, fe.variational_surprise),
+                        basal_signal=0.45,
+                        apical_signal=min(1.0, fe.kl_divergence),
+                        progressed=bool(len(set(generated_ids[-4:])) >= min(4, len(generated_ids))),
+                        epistemic_hunger=alarm.epistemic_hunger,
+                    )
+                    if astro_out.break_loop:
+                        astrocyte_loop_breaks += 1
+                        break
+
                 if grammar_parser is not None and GrammarEventKind is not None:
                     streamed_ids.append(next_token_id)
                     chunk, prev_stream_text = self._decode_stream_token_delta(
@@ -1645,4 +1716,7 @@ class ArmstrongLiveDecoder:
             endogenous_triggers=endogenous_triggers,
             case_mean_active_k=case_mean_active_k,
             recurrent_mean_steps=recurrent_mean_steps,
+            astrocyte_loop_breaks=astrocyte_loop_breaks,
+            amygdala_escalations=amygdala_escalations,
+            kv_isolated_d2_calls=kv_isolated_d2_calls,
         )

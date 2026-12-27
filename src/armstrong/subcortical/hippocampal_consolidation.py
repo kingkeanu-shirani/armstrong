@@ -79,6 +79,7 @@ class EpisodicTrace:
     golden_io_cases: Optional[List[Tuple[Dict[str, Any], Any]]] = None
     allowed_composed_skills: Optional[List[str]] = None
     numeric_fuzz_arg_ranges: Optional[Dict[str, Tuple[float, float]]] = None
+    dg_code: Optional[Any] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -95,9 +96,16 @@ class HippocampalEpisodicBuffer:
     with zero parameter bloat in the cortical weights.
     """
 
-    def __init__(self, *, max_episodes: int = 512, cue_dim: int = 64) -> None:
+    def __init__(
+        self,
+        *,
+        max_episodes: int = 512,
+        cue_dim: int = 64,
+        dentate_gyrus: Optional[Any] = None,
+    ) -> None:
         self.max_episodes = max(1, int(max_episodes))
         self.cue_dim = max(8, int(cue_dim))
+        self.dentate_gyrus = dentate_gyrus
         self._episodes: List[EpisodicTrace] = []
         self._write_count: int = 0
         self._recall_count: int = 0
@@ -161,11 +169,17 @@ class HippocampalEpisodicBuffer:
         """Stores a Wake-phase episode with bounded capacity eviction."""
         self._write_count += 1
         sig = self._compute_signature(domain, program_abstraction)
+        norm_cue = self._normalize_cue(cue_text, cue_vector)
+        dg_code = (
+            self.dentate_gyrus.encode(norm_cue, cue_text=str(cue_text), register=True)
+            if self.dentate_gyrus is not None
+            else None
+        )
         trace = EpisodicTrace(
             trace_id=f"ep_{self._write_count:05d}_{sig[:6]}",
             domain=str(domain),
             cue_text=str(cue_text),
-            cue_vector=self._normalize_cue(cue_text, cue_vector),
+            cue_vector=norm_cue,
             program_abstraction=str(program_abstraction),
             verified=bool(verified),
             counterexample=counterexample,
@@ -178,6 +192,7 @@ class HippocampalEpisodicBuffer:
             golden_io_cases=copy.deepcopy(golden_io_cases) if golden_io_cases is not None else None,
             allowed_composed_skills=list(allowed_composed_skills) if allowed_composed_skills is not None else None,
             numeric_fuzz_arg_ranges=dict(numeric_fuzz_arg_ranges) if numeric_fuzz_arg_ranges is not None else None,
+            dg_code=dg_code,
             metadata=dict(metadata or {}),
         )
         if len(self._episodes) >= self.max_episodes:
@@ -205,11 +220,26 @@ class HippocampalEpisodicBuffer:
         self._recall_count += 1
         q_vec = self._normalize_cue(cue_text, cue_vector)
         q_toks = set(_TOKEN_RE.findall(str(cue_text or "").lower()))
+        q_dg = (
+            self.dentate_gyrus.encode(q_vec, cue_text=str(cue_text), register=False)
+            if self.dentate_gyrus is not None
+            else None
+        )
         hits: List[Ca3RecallHit] = []
         for ep in self._episodes:
             if verified_only and not ep.verified:
                 continue
             if domain is not None and ep.domain != domain:
+                continue
+            if q_dg is not None and ep.dg_code is not None:
+                from armstrong.subcortical.dentate_gyrus import sparse_code_similarity
+
+                dg_sim = sparse_code_similarity(q_dg, ep.dg_code)
+                cos = float(torch.dot(q_vec, ep.cue_vector).item())
+                # Pattern-separated retrieval weights sparse DG overlap heavily so near-neighbors cannot collide
+                sim = 0.75 * dg_sim + 0.25 * max(0.0, cos)
+                if sim >= float(min_similarity):
+                    hits.append(Ca3RecallHit(trace=ep, similarity=round(sim, 6)))
                 continue
             cos = float(torch.dot(q_vec, ep.cue_vector).item())
             ep_toks = set(_TOKEN_RE.findall(ep.cue_text.lower()))
