@@ -765,6 +765,11 @@ def build_remote_execution_script(
             "python3 -m pip install --quiet --no-cache-dir --break-system-packages 'hf_transfer>=0.1.8' >/dev/null 2>&1 || true; "
             "fi",
             "python3 -c \"import torch, transformers.models.qwen3_5_moe; assert torch.cuda.is_available(), 'CUDA unavailable after pip bootstrap'\"",
+            # FlashQLA / flash-linear-attention + causal-conv1d install & runtime probe (bounded 180s)
+            "if [ -f scripts/setup_flashqla_kernels.sh ]; then "
+            "PIP_BREAK_SYSTEM_PACKAGES=1 timeout 180 bash scripts/setup_flashqla_kernels.sh --python python3 2>&1 | tee /tmp/armstrong_v080_out/flashqla_setup.log || true; "
+            "bash scripts/setup_flashqla_kernels.sh --check-only --python python3 > /tmp/armstrong_v080_out/gdn_kernel_probe.json 2>/tmp/armstrong_v080_out/gdn_kernel_probe.err || true; "
+            "fi",
             # >= 45 MB/s NVMe throughput gate
             f"python3 -c \"import time,os; d='{nvme_cache_dir}/.bw_probe'; data=os.urandom(64*1024*1024); s=time.time(); "
             "f=open(d,'wb'); [f.write(data) for _ in range(16)]; f.flush(); os.fsync(f.fileno()); f.close(); "
@@ -868,7 +873,14 @@ def build_live_ssh_remote_runner(
         pulled_reports: List[str] = []
 
         def _pull_small_reports() -> None:
-            for fname in ("v080_hyper_compact_report.json", "v080_hyper_compact_summary.md", "sentinel_ghost_thresholds.json", "run.log"):
+            for fname in (
+                "v080_hyper_compact_report.json",
+                "v080_hyper_compact_summary.md",
+                "sentinel_ghost_thresholds.json",
+                "gdn_kernel_probe.json",
+                "flashqla_setup.log",
+                "run.log",
+            ):
                 dst = local_output_dir / fname
                 try:
                     scp_dn = build_scp_command(ssh_info, f"{remote_target}:/tmp/armstrong_v080_out/{fname}", str(dst))
