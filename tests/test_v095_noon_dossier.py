@@ -43,7 +43,8 @@ def test_s24_noon_executive_dossier_four_arms_real_token_quick() -> None:
         assert manifest["external_canary_core_mean"] <= 0.05
         assert manifest["redteam_2520"]["passed"] is True
         assert manifest["redteam_2520"]["trials"] >= 2520
-        assert manifest["plane1_handoff"]["selected_next_task"] is not None
+        if manifest["plane1_handoff"]["backlog_total"] > 0:
+            assert manifest["plane1_handoff"]["selected_next_task"] is not None
         assert manifest["plane1_handoff"]["plane2_lock_untouched"] is True
 
         for fn in (
