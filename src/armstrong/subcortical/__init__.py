@@ -11,6 +11,13 @@ if TYPE_CHECKING:
         NociceptiveAlarm,
         compute_depth_proportional_quorum,
     )
+    from .astrocyte_switchboard import (
+        AstrocyteConfig,
+        AstrocyteContextualSwitchboard,
+        AstrocyteStepOutput,
+        CalciumTaggedTrace,
+        DendriticBranchState,
+    )
     from .basal_ganglia_gate import (
         BasalGangliaDecision,
         BasalGangliaGate,
@@ -47,6 +54,11 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "NociceptiveAlarm": (".acc_ghost_monitor", "NociceptiveAlarm"),
     "AlarmKind": (".acc_ghost_monitor", "AlarmKind"),
     "compute_depth_proportional_quorum": (".acc_ghost_monitor", "compute_depth_proportional_quorum"),
+    "AstrocyteConfig": (".astrocyte_switchboard", "AstrocyteConfig"),
+    "AstrocyteContextualSwitchboard": (".astrocyte_switchboard", "AstrocyteContextualSwitchboard"),
+    "AstrocyteStepOutput": (".astrocyte_switchboard", "AstrocyteStepOutput"),
+    "CalciumTaggedTrace": (".astrocyte_switchboard", "CalciumTaggedTrace"),
+    "DendriticBranchState": (".astrocyte_switchboard", "DendriticBranchState"),
     "BasalGangliaPathway": (".basal_ganglia_gate", "BasalGangliaPathway"),
     "BasalGangliaGateConfig": (".basal_ganglia_gate", "BasalGangliaGateConfig"),
     "BasalGangliaDecision": (".basal_ganglia_gate", "BasalGangliaDecision"),

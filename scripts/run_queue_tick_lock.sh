@@ -12,7 +12,8 @@ set -euo pipefail
 #   >0 - Wrapped command exited non-zero (or invalid arguments).
 
 LOCK_FILE="${ARMSTRONG_QUEUE_LOCK:-/tmp/armstrong_task_queue.lock}"
-PROC_PATTERN="${ARMSTRONG_QUEUE_PROC_PATTERN:-18_run_v080|17_run_compression|16_launch_cloud|15_run_real|12_run_omega|pytest|runpodctl}"
+PROC_PATTERN="${ARMSTRONG_QUEUE_PROC_PATTERN:-25_run_scientific|18_run_v080|17_run_compression|16_launch_cloud|15_run_real|12_run_omega|pytest|runpodctl}"
+RUNPODCTL_BIN="${ARMSTRONG_RUNPODCTL_BIN:-runpodctl}"
 TASK_ID="${ARMSTRONG_QUEUE_TASK_ID:-pending-check}"
 CHECK_ONLY=0
 LOCK_HELD=0
@@ -59,31 +60,100 @@ cleanup() {
   fi
 }
 
+find_active_procs() {
+  if [[ "${ARMSTRONG_SKIP_PROC_CHECK:-0}" == "1" ]]; then
+    return 0
+  fi
+  ps -eo pid=,args= | ARMSTRONG_MATCH_PAT="$PROC_PATTERN" awk -v self="$$" -v parent="$PPID" '
+    BEGIN { pat = ENVIRON["ARMSTRONG_MATCH_PAT"] }
+    $1 != self && $1 != parent && $0 !~ /run_queue_tick_lock\.sh/ && $0 ~ pat {
+      print $0
+    }
+  ' || true
+}
+
+extract_lock_pid() {
+  if [[ ! -f "$LOCK_FILE" ]]; then
+    return 0
+  fi
+  sed -n 's/^pid=\([0-9][0-9]*\).*/\1/p' "$LOCK_FILE" | head -n 1 || true
+}
+
+runpod_pods_are_zero() {
+  if [[ "${ARMSTRONG_SKIP_RUNPOD_CHECK:-0}" == "1" ]]; then
+    return 0
+  fi
+  if ! command -v "$RUNPODCTL_BIN" >/dev/null 2>&1; then
+    return 0
+  fi
+  local out
+  if ! out="$("$RUNPODCTL_BIN" pod list --all -o json 2>/dev/null)"; then
+    return 1
+  fi
+  local trimmed
+  trimmed="$(printf '%s' "$out" | tr -d '[:space:]')"
+  [[ "$trimmed" == "[]" ]]
+}
+
+reclaim_stale_lock_if_safe() {
+  local recorded_pid
+  recorded_pid="$(extract_lock_pid)"
+  if [[ -n "$recorded_pid" ]] && kill -0 "$recorded_pid" 2>/dev/null; then
+    return 1
+  fi
+  local active_procs
+  active_procs="$(find_active_procs)"
+  if [[ -n "$active_procs" ]]; then
+    return 1
+  fi
+  if ! runpod_pods_are_zero; then
+    return 1
+  fi
+  echo "RECLAIMED_STALE_LOCK: ${LOCK_FILE} (dead_pid=${recorded_pid:-none}, active_procs=0, runpod_pods=0)"
+  rm -f "$LOCK_FILE"
+  return 0
+}
+
+# Check for a stale lockfile whose recorded PID is dead even before acquiring flock.
 # Open in append mode so we do NOT truncate an active holder's metadata before flock.
+if [[ -f "$LOCK_FILE" ]]; then
+  pre_pid="$(extract_lock_pid)"
+  if [[ -n "$pre_pid" ]] && ! kill -0 "$pre_pid" 2>/dev/null; then
+    if reclaim_stale_lock_if_safe; then
+      :
+    else
+      holder="$(tr '\n' ' ' <"$LOCK_FILE" 2>/dev/null || true)"
+      echo "NOOP: lockfile has dead pid=${pre_pid} but active job/pod guard blocked reclaim (${LOCK_FILE}${holder:+; ${holder}})"
+      exit 0
+    fi
+  fi
+fi
+
 exec 9>>"$LOCK_FILE"
 if ! flock -n 9; then
-  holder="$(tr '\n' ' ' <"$LOCK_FILE" 2>/dev/null || true)"
-  echo "NOOP: worker already running (lock held: ${LOCK_FILE}${holder:+; ${holder}})"
-  exit 0
+  if reclaim_stale_lock_if_safe; then
+    exec 9>&-
+    exec 9>>"$LOCK_FILE"
+    if ! flock -n 9; then
+      holder="$(tr '\n' ' ' <"$LOCK_FILE" 2>/dev/null || true)"
+      echo "NOOP: worker already running after stale-lock reclaim race (lock held: ${LOCK_FILE}${holder:+; ${holder}})"
+      exit 0
+    fi
+  else
+    holder="$(tr '\n' ' ' <"$LOCK_FILE" 2>/dev/null || true)"
+    echo "NOOP: worker already running (lock held: ${LOCK_FILE}${holder:+; ${holder}})"
+    exit 0
+  fi
 fi
 
 LOCK_HELD=1
 trap cleanup EXIT INT TERM
 
-if [[ "${ARMSTRONG_SKIP_PROC_CHECK:-0}" != "1" ]]; then
-  active_procs="$(
-    ps -eo pid=,args= | ARMSTRONG_MATCH_PAT="$PROC_PATTERN" awk -v self="$$" -v parent="$PPID" '
-      BEGIN { pat = ENVIRON["ARMSTRONG_MATCH_PAT"] }
-      $1 != self && $1 != parent && $0 !~ /run_queue_tick_lock\.sh/ && $0 ~ pat {
-        print $0
-      }
-    ' || true
-  )"
-  if [[ -n "$active_procs" ]]; then
-    echo "NOOP: active Armstrong pipeline process detected; skipping tick."
-    echo "$active_procs"
-    exit 0
-  fi
+active_procs="$(find_active_procs)"
+if [[ -n "$active_procs" ]]; then
+  echo "NOOP: active Armstrong pipeline process detected; skipping tick."
+  echo "$active_procs"
+  exit 0
 fi
 
 # We hold the exclusive lock on fd 9 and no conflicting pipeline process is running.
