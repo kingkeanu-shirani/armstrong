@@ -1,0 +1,140 @@
+{
+  "schema": "armstrong_phase6a_mask_lock_v1",
+  "evidence_class": "real_weights_cpu",
+  "selection_split": "h_select",
+  "locked_before_phase6a": true,
+  "winning_method": "clean_laminar_85_38_75_6092",
+  "winning_mask_path": "artifacts/provenance/clean_laminar_85_38_75_6092_mask.json",
+  "winning_mask_sha256": "c828774a31300a4b4782be705de00284b7698c25ef19df876a68a4439d84eb57",
+  "winning_mask_provenance": {
+    "schema": "armstrong_mask_provenance_v1",
+    "evidence_class": "real_weights_cpu",
+    "git_commit": "5ba26429c821584869c7084395cba265f1dd6090",
+    "method": "clean_laminar_85_38_75_6092",
+    "averaging_mode": "active_token_conditional",
+    "lambdas": {
+      "lambda_trivia": 0.0,
+      "lambda_arith": 0.0
+    },
+    "mask_path": "/home/keanu/projects/armstrong/artifacts/provenance/clean_laminar_85_38_75_6092_mask.json",
+    "mask_sha256": "c828774a31300a4b4782be705de00284b7698c25ef19df876a68a4439d84eb57",
+    "probe_path": "/home/keanu/projects/armstrong/data/clean_v110/chap_1969.jsonl",
+    "probe_sha256": "a98c77ac7e7e9facf7dbc7d49de9152f7ea88c11dcb702d4f45826122d943d01",
+    "base_checkpoint_dir": "/home/keanu/armstrong_recovery/models/Qwen3.6-35B-A3B",
+    "bootstrap_jaccard": {
+      "num_seeds": 3,
+      "seeds": [
+        1969,
+        1970,
+        1971
+      ],
+      "pairwise_jaccards": [
+        0.979529,
+        0.978564,
+        0.985658
+      ],
+      "mean_pairwise_jaccard": 0.981251,
+      "min_pairwise_jaccard": 0.978564
+    }
+  },
+  "random_control_seeds": [
+    4101,
+    4102,
+    4103
+  ],
+  "primary_vault_v2a_random_seed": 4101,
+  "random_control_mask_paths": {
+    "4101": "artifacts/provenance/random_6092_seed4101_mask.json",
+    "4102": "artifacts/provenance/random_6092_seed4102_mask.json",
+    "4103": "artifacts/provenance/random_6092_seed4103_mask.json"
+  },
+  "fp32_masking_parity_passed": true,
+  "phase6a_arm_ii_use_physical_brodmann": false,
+  "live_decoder_20item_ablation_ids": [
+    "arc2_train:68b16354",
+    "arc2_train:9f236235",
+    "arc2_train:4290ef0e",
+    "arc2_train:df9fd884",
+    "arc2_train:a699fb00",
+    "mbpp_train:916",
+    "mbpp_train:722",
+    "mbpp_train:608",
+    "mbpp_train:910",
+    "mbpp_train:654",
+    "nq_open_train:1778",
+    "nq_open_train:1467",
+    "triviaqa_train:tc_3149",
+    "nq_open_train:52",
+    "triviaqa_train:tc_1102",
+    "gsm8k_train:5480",
+    "math_train:5815",
+    "gsm8k_train:1777",
+    "gsm8k_train:3350",
+    "gsm8k_train:6058"
+  ],
+  "h_select_summary": {
+    "parent_35p95b": {
+      "mean_nll": 2.983862,
+      "perplexity": 19.763991,
+      "mean_kl_vs_parent": null,
+      "num_sequences": 256,
+      "num_tokens": 16128
+    },
+    "legacy_brodmann_6092": {
+      "mean_nll": 3.793195,
+      "perplexity": 44.398046,
+      "mean_kl_vs_parent": null,
+      "num_sequences": 256,
+      "num_tokens": 16128
+    },
+    "legacy_uniform128_5120": {
+      "mean_nll": 4.222631,
+      "perplexity": 68.212735,
+      "mean_kl_vs_parent": null,
+      "num_sequences": 256,
+      "num_tokens": 16128
+    },
+    "clean_reap_global_6092": {
+      "mean_nll": 3.479394,
+      "perplexity": 32.440046,
+      "mean_kl_vs_parent": null,
+      "num_sequences": 256,
+      "num_tokens": 16128
+    },
+    "clean_laminar_85_38_75_6092": {
+      "mean_nll": 3.136956,
+      "perplexity": 23.033637,
+      "mean_kl_vs_parent": null,
+      "num_sequences": 256,
+      "num_tokens": 16128
+    },
+    "clean_contrastive_chap_6092": {
+      "mean_nll": 3.951129,
+      "perplexity": 51.99404,
+      "mean_kl_vs_parent": null,
+      "num_sequences": 256,
+      "num_tokens": 16128
+    },
+    "random_6092_s4101": {
+      "mean_nll": 3.718459,
+      "perplexity": 41.200871,
+      "mean_kl_vs_parent": null,
+      "num_sequences": 256,
+      "num_tokens": 16128
+    },
+    "random_6092_s4102": {
+      "mean_nll": 3.628555,
+      "perplexity": 37.658358,
+      "mean_kl_vs_parent": null,
+      "num_sequences": 256,
+      "num_tokens": 16128
+    },
+    "random_6092_s4103": {
+      "mean_nll": 3.753387,
+      "perplexity": 42.66535,
+      "mean_kl_vs_parent": null,
+      "num_sequences": 256,
+      "num_tokens": 16128
+    }
+  }
+}

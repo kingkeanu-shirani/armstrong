@@ -508,13 +508,75 @@ def run_quantized_trajectory_rosd_stabilization(
     }
 
 
+def count_nonzero_grad_trainable_params(model: nn.Module) -> Dict[str, int]:
+    """Count ONLY parameters with requires_grad=True AND non-zero gradients (Issue 5.4).
+
+    Excludes frozen or unexercised parameters (e.g. unused MTP weights) from reported trainable counts.
+    """
+    declared_trainable = 0
+    nonzero_grad_params = 0
+    zero_grad_excluded = 0
+    for _name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        n = int(p.numel())
+        declared_trainable += n
+        if p.grad is not None and bool(p.grad.detach().abs().sum().item() > 0.0):
+            nonzero_grad_params += n
+        else:
+            zero_grad_excluded += n
+    return {
+        "declared_trainable_params": declared_trainable,
+        "nonzero_grad_trainable_params": nonzero_grad_params,
+        "zero_grad_excluded_params": zero_grad_excluded,
+    }
+
+
+def build_template_disjoint_tool_call_eval(n: int = 50, seed: int = 2027) -> List[Dict[str, Any]]:
+    """Build n >= 50 template-disjoint tool-call evaluation items with unseen numeric arguments (Issue 5.4)."""
+    import random
+
+    rng = random.Random(int(seed))
+    templates = [
+        ("tpl_poly_eval", lambda a, b, c: (f"Evaluate the cubic polynomial f(x) = {a}*x^2 + {b}*x - {c} at x = {a % 9 + 2}.", str(a * (a % 9 + 2) ** 2 + b * (a % 9 + 2) - c))),
+        ("tpl_mod_pow", lambda a, b, c: (f"Find the remainder when {a}^{b % 4 + 2} is divided by {c}.", str(pow(a, b % 4 + 2, c)))),
+        ("tpl_gcd_lcm", lambda a, b, c: (f"Compute gcd({a * 6}, {b * 6}) + {c}.", str(math.gcd(a * 6, b * 6) + c))),
+        ("tpl_rect_perim", lambda a, b, c: (f"A warehouse floor measures {a}m by {b}m and adds a {c}m annex wall; compute 2*({a}+{b})+{c}.", str(2 * (a + b) + c))),
+        ("tpl_linear_sys", lambda a, b, c: (f"Solve for x: {a % 11 + 2}*x + {b} = {(a % 11 + 2) * c + b}.", str(c))),
+        ("tpl_arith_series", lambda a, b, c: (f"Sum the first {c % 25 + 5} terms starting at {a} with step {b % 13 + 1}.", str(((c % 25 + 5) * (2 * a + ((c % 25 + 5) - 1) * (b % 13 + 1))) // 2))),
+        ("tpl_weighted_avg", lambda a, b, c: (f"Compute exact integer weighted total: 3*{a} + 5*{b} - 2*{c}.", str(3 * a + 5 * b - 2 * c))),
+        ("tpl_divmod_sum", lambda a, b, c: (f"Let q, r = divmod({a * 17 + b}, {c % 89 + 11}); return q + r.", str(sum(divmod(a * 17 + b, c % 89 + 11))))),
+        ("tpl_diff_squares", lambda a, b, c: (f"Evaluate ({a} + {b})^2 - ({a} - {b})^2 + {c}.", str(4 * a * b + c))),
+        ("tpl_percent_int", lambda a, b, c: (f"Compute ({a} * 100) // {b % 40 + 5} + {c}.", str((a * 100) // (b % 40 + 5) + c))),
+        ("tpl_tri_num", lambda a, b, c: (f"Compute the {a % 90 + 10}-th triangular number plus {b} minus {c}.", str(((a % 90 + 10) * (a % 90 + 11)) // 2 + b - c))),
+        ("tpl_compound_step", lambda a, b, c: (f"Start with {a}, multiply by {b % 19 + 3}, subtract {c}.", str(a * (b % 19 + 3) - c))),
+    ]
+    out: List[Dict[str, Any]] = []
+    for i in range(max(50, int(n))):
+        tpl_id, fn = templates[i % len(templates)]
+        a = rng.randint(131, 9_973)
+        b = rng.randint(107, 4_999)
+        c = rng.randint(53, 2_999)
+        prompt, target = fn(a, b, c)
+        out.append({
+            "item_id": f"tool_eval_{i:04d}",
+            "template_id": tpl_id,
+            "prompt": f"{prompt}\nFINAL_ANSWER:",
+            "target": target,
+            "domain": "math",
+        })
+    return out
+
+
 __all__ = [
     "DELIMITER_BYTE_IDS",
     "DELIMITER_CHARS",
+    "build_template_disjoint_tool_call_eval",
     "capture_teacher_logits_on_corpus",
     "collect_layer_calibration_activations",
     "compute_eora_eigenspace",
     "compute_eora_lowrank_factors",
     "compute_eora_output_error",
+    "count_nonzero_grad_trainable_params",
     "run_quantized_trajectory_rosd_stabilization",
 ]

@@ -2227,15 +2227,138 @@ def build_40l_physical_shard_manifest(cfg: Optional[Sub8BBudgetConfig] = None) -
     ]
     total_manifest_params = sum(int(s["params"]) for s in shards)
     return {
-        "schema": "armstrong_40l_sub8b_shard_manifest_v1",
+        "schema": "armstrong_40l_sub8b_shard_manifest_v2_projection",
+        "evidence_class": "projection",
+        "is_analytical_projection_only": True,
         "shards": shards,
         "total_manifest_params": total_manifest_params,
         "total_manifest_params_b": round(total_manifest_params / 1e9, 4),
-        "matches_budget_exact": total_manifest_params == int(b["total_physical_params"]),
         "under_7p6b": total_manifest_params <= c.hard_param_ceiling,
         "under_8p0b": total_manifest_params < 8_000_000_000,
         "projected_option_a_gib": b["projected_option_a_gib"],
         "fits_2p3_gib_guard": b["fits_2p3_gib_guard"],
+    }
+
+
+_DELTA_KEY_MARKERS = ("delta_a", "delta_b", "lora_a", "lora_b", "eora_", ".adapter_")
+
+
+def verify_exported_checkpoint_physical_budget(
+    ckpt_dir: Path | str,
+    *,
+    max_logical_params: int = 8_000_000_000,
+    max_disk_bytes_decimal: int = 5_500_000_000,
+    max_delta_params: int = 650_000_000,
+    max_delta_bytes_decimal: int = 1_300_000_000,
+) -> Dict[str, Any]:
+    """Audit an exported checkpoint strictly from on-disk .safetensors headers and file sizes (Issues 5.1, 5.2, 5.7, 6.5).
+
+    Prices unpacked BF16 low-rank deltas honestly at 16 bits/param, enforces that all delta
+    tensors reside exclusively in dedicated ``model-deltas-*.safetensors`` shard(s) separate
+    from frozen ``model-base-*.safetensors`` shards, and verifies total logical params
+    ``< 8.0B`` and total physical bytes ``<= 5.50 GB`` decimal.
+    """
+    from pathlib import Path
+    import json
+    import struct
+
+    root = Path(ckpt_dir)
+    if not root.is_dir():
+        raise FileNotFoundError(f"Checkpoint directory not found: {root}")
+    shard_paths = sorted(root.glob("*.safetensors"))
+    if not shard_paths:
+        raise FileNotFoundError(f"No .safetensors files found in {root}")
+
+    total_disk_bytes = 0
+    total_logical_params = 0
+    delta_logical_params = 0
+    delta_disk_bytes = 0
+    base_disk_bytes = 0
+    ghost_disk_bytes = 0
+    deltas_in_base_violations: List[str] = []
+    non_bf16_delta_violations: List[str] = []
+    shard_summaries: List[Dict[str, Any]] = []
+
+    for sp in shard_paths:
+        fsize = int(sp.stat().st_size)
+        total_disk_bytes += fsize
+        is_delta_shard = sp.name.startswith("model-deltas-")
+        is_ghost_shard = sp.name == "ghost_receptors.safetensors"
+        if is_delta_shard:
+            delta_disk_bytes += fsize
+        elif is_ghost_shard:
+            ghost_disk_bytes += fsize
+        else:
+            base_disk_bytes += fsize
+
+        with sp.open("rb") as fh:
+            hdr_len = struct.unpack("<Q", fh.read(8))[0]
+            hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+
+        shard_logical = 0
+        for k, meta in hdr.items():
+            if k == "__metadata__":
+                continue
+            shape = meta.get("shape", [])
+            dtype_s = str(meta.get("dtype", ""))
+            numel = 1
+            for d in shape:
+                numel *= int(d)
+            # Packed INT4 uint8 nibbles represent 2 logical parameters per stored byte
+            k_low = k.lower()
+            if dtype_s == "U8" and ("qweight" in k_low or "int4" in k_low):
+                logical_n = numel * 2
+            else:
+                logical_n = numel
+            shard_logical += logical_n
+            total_logical_params += logical_n
+
+            is_delta_key = any(m in k_low for m in _DELTA_KEY_MARKERS)
+            if is_delta_key or is_delta_shard:
+                delta_logical_params += logical_n
+                if not is_delta_shard:
+                    deltas_in_base_violations.append(f"{sp.name}:{k}")
+                if is_delta_key and dtype_s not in ("BF16", "F16", "F32"):
+                    non_bf16_delta_violations.append(f"{sp.name}:{k}:{dtype_s}")
+
+        shard_summaries.append({
+            "shard": sp.name,
+            "disk_bytes": fsize,
+            "logical_params": shard_logical,
+            "is_delta_shard": is_delta_shard,
+        })
+
+    under_8b = total_logical_params < int(max_logical_params)
+    under_5p5gb = total_disk_bytes <= int(max_disk_bytes_decimal)
+    deltas_separate = len(deltas_in_base_violations) == 0
+    deltas_under_budget = (
+        delta_logical_params <= int(max_delta_params)
+        and delta_disk_bytes <= int(max_delta_bytes_decimal)
+    )
+    passed = bool(under_8b and under_5p5gb and deltas_separate and deltas_under_budget and not non_bf16_delta_violations)
+    return {
+        "header_derived": True,
+        "evidence_class": "real_weights_cpu" if total_logical_params >= 100_000_000 else "random_mini",
+        "checkpoint_dir": str(root),
+        "shard_count": len(shard_paths),
+        "total_logical_params": int(total_logical_params),
+        "total_logical_params_b": round(total_logical_params / 1e9, 6),
+        "total_disk_bytes_decimal": int(total_disk_bytes),
+        "total_disk_gb_decimal": round(total_disk_bytes / 1e9, 6),
+        "total_disk_gib": round(total_disk_bytes / float(1024 ** 3), 6),
+        "base_disk_bytes_decimal": int(base_disk_bytes),
+        "ghost_disk_bytes_decimal": int(ghost_disk_bytes),
+        "delta_logical_params": int(delta_logical_params),
+        "delta_disk_bytes_decimal": int(delta_disk_bytes),
+        "bf16_delta_bits_per_param": 16.0,
+        "under_8p0b_logical": under_8b,
+        "under_5p50_gb_decimal": under_5p5gb,
+        "deltas_separate_from_base": deltas_separate,
+        "deltas_under_budget": deltas_under_budget,
+        "deltas_in_base_violations": deltas_in_base_violations,
+        "non_bf16_delta_violations": non_bf16_delta_violations,
+        "shards": shard_summaries,
+        "passed": passed,
     }
 
 

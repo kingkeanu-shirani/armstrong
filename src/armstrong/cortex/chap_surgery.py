@@ -17,6 +17,7 @@ from armstrong.config import ChapSurgeryConfig, SubstrateConfig
 from armstrong.cortex.substrate import CorticalSubstrate
 
 _STANDARD_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+LEGACY_TOY_ROUTER_ABLATION_DEPRECATED = True
 
 
 def _get_grouped_mm_fn() -> Optional[Callable[..., torch.Tensor]]:
@@ -1598,18 +1599,39 @@ class ChapSaliencyProfiler:
                     if isinstance(val, torch.Tensor) and val.is_inference():
                         substrate.latest_router_logits[l_idx] = val.clone()
 
+    def compute_saliency_tables(
+        self,
+        *,
+        averaging_mode: str = "active_token_conditional",
+    ) -> Dict[str, torch.Tensor]:
+        """Return per-split [L, E] saliency tables with explicit averaging semantics (Issue 3.2).
+
+        - ``active_token_conditional``: ``E[g * ||f|| | routed] = sal / (hit_counts + eps)``
+        - ``total_token_expectation``: ``E[g * ||f||] = sal / max(total_tokens, 1)``
+        """
+        if averaging_mode == "active_token_conditional":
+            eps = max(float(self.chap_cfg.active_count_smoothing), 1e-8)
+            return {
+                "reason": self.sal_reason / (self.hit_counts["reason"] + eps),
+                "trivia": self.sal_trivia / (self.hit_counts["trivia"] + eps),
+                "arith": self.sal_arith / (self.hit_counts["arith"] + eps),
+            }
+        if averaging_mode == "total_token_expectation":
+            return {
+                "reason": self.sal_reason / max(self.counts["reason"], 1.0),
+                "trivia": self.sal_trivia / max(self.counts["trivia"], 1.0),
+                "arith": self.sal_arith / max(self.counts["arith"], 1.0),
+            }
+        raise ValueError(
+            f"Unsupported averaging_mode={averaging_mode!r}; expected 'active_token_conditional' or 'total_token_expectation'."
+        )
+
     def build_brodmann_mask(self) -> BrodmannLaminarMask:
         if self._gpu_reservoir_dirty:
             self._finalize_gpu_reservoir_to_cpu()
-        if self.chap_cfg.average_over_active_tokens:
-            eps = max(float(self.chap_cfg.active_count_smoothing), 1e-8)
-            r_mean = self.sal_reason / (self.hit_counts["reason"] + eps)
-            t_mean = self.sal_trivia / (self.hit_counts["trivia"] + eps)
-            a_mean = self.sal_arith / (self.hit_counts["arith"] + eps)
-        else:
-            r_mean = self.sal_reason / max(self.counts["reason"], 1)
-            t_mean = self.sal_trivia / max(self.counts["trivia"], 1)
-            a_mean = self.sal_arith / max(self.counts["arith"], 1)
+        mode = "active_token_conditional" if self.chap_cfg.average_over_active_tokens else "total_token_expectation"
+        tables = self.compute_saliency_tables(averaging_mode=mode)
+        r_mean, t_mean, a_mean = tables["reason"], tables["trivia"], tables["arith"]
 
         chap = (
             r_mean
@@ -2455,3 +2477,253 @@ class IterativeChapSvdSurgeon:
             prev_mask = mask
 
         return reports
+
+
+def build_reap_global_singleton_mask(
+    reap_scores: torch.Tensor,
+    target_total_experts: int,
+    *,
+    model_id: str = "Qwen/Qwen3.6-35B-A3B",
+    trivia_scores: Optional[torch.Tensor] = None,
+    arith_scores: Optional[torch.Tensor] = None,
+    min_per_layer: int = 1,
+) -> BrodmannLaminarMask:
+    """Unnormalized REAP + global/singleton-preserving ranking mask (Issues 3.2, 3.4).
+
+    Guarantees at least ``min_per_layer`` (default 1) active expert per layer, then
+    selects highest-scoring ``(layer, expert)`` pairs globally until ``target_total_experts``
+    is reached. Classifies excised positive-saliency reasoning experts as ``GHOST_REASON_LOSS``.
+    """
+    scores = reap_scores.detach().float().cpu()
+    if scores.ndim != 2:
+        raise ValueError(f"reap_scores must be [L, E], got {tuple(scores.shape)}")
+    num_layers, num_experts = int(scores.shape[0]), int(scores.shape[1])
+    min_keep = max(1, min(int(min_per_layer), num_experts))
+    total_cap = num_layers * num_experts
+    target = max(num_layers * min_keep, min(int(target_total_experts), total_cap))
+
+    active_by_layer: Dict[int, set[int]] = {l: set() for l in range(num_layers)}
+    # 1. Singleton-preserving guarantee per layer
+    for l in range(num_layers):
+        top_l = torch.topk(scores[l], k=min_keep).indices.tolist()
+        active_by_layer[l].update(int(e) for e in top_l)
+
+    # 2. Global ranking for remaining budget
+    remaining = target - sum(len(s) for s in active_by_layer.values())
+    if remaining > 0:
+        candidates: List[Tuple[float, int, int]] = []
+        for l in range(num_layers):
+            for e in range(num_experts):
+                if e not in active_by_layer[l]:
+                    candidates.append((float(scores[l, e].item()), l, e))
+        candidates.sort(key=lambda x: (-x[0], x[1], x[2]))
+        for _val, l, e in candidates[:remaining]:
+            active_by_layer[l].add(e)
+
+    t_mat = trivia_scores.detach().float().cpu() if trivia_scores is not None else torch.zeros_like(scores)
+    a_mat = arith_scores.detach().float().cpu() if arith_scores is not None else torch.zeros_like(scores)
+
+    mask = BrodmannLaminarMask(model_id=model_id, num_layers=num_layers, num_experts_per_layer=num_experts)
+    for l in range(num_layers):
+        act = sorted(active_by_layer[l])
+        super_n = max(1, min(len(act), max(1, int(round(0.05 * num_experts)))))
+        super_ids = sorted(torch.topk(scores[l], k=super_n).indices.tolist())
+        g_fact: List[int] = []
+        g_calc: List[int] = []
+        g_rloss: List[int] = []
+        g_idle: List[int] = []
+        idle_cut = float((t_mat[l].median() + a_mat[l].median()).item()) * 0.25
+        for e in range(num_experts):
+            if e in active_by_layer[l]:
+                continue
+            rv = float(scores[l, e].item())
+            tv = float(t_mat[l, e].item())
+            av = float(a_mat[l, e].item())
+            if max(rv, tv, av) <= max(idle_cut, 1e-12):
+                g_idle.append(e)
+            elif rv > max(tv, av):
+                g_rloss.append(e)
+            elif av >= tv:
+                g_calc.append(e)
+            else:
+                g_fact.append(e)
+        mask.layers[l] = LayerMaskSpec(
+            layer_idx=l,
+            active_experts=act,
+            super_experts=super_ids,
+            ghost_fact_experts=g_fact,
+            ghost_calc_experts=g_calc,
+            ghost_dormant_experts=g_idle,
+            chap_scores=[float(x) for x in scores[l].tolist()],
+            ghost_reason_loss_experts=g_rloss,
+        )
+    return mask
+
+
+def build_laminar_85_38_75_mask(
+    scores: torch.Tensor,
+    target_total_experts: int,
+    *,
+    model_id: str = "Qwen/Qwen3.6-35B-A3B",
+    trivia_scores: Optional[torch.Tensor] = None,
+    arith_scores: Optional[torch.Tensor] = None,
+) -> BrodmannLaminarMask:
+    """Brodmann 85/38/75 laminar schedule scaled to exact ``target_total_experts`` (Issue 3.4 ablation)."""
+    sc = scores.detach().float().cpu()
+    num_layers, num_experts = int(sc.shape[0]), int(sc.shape[1])
+    raw_weights = []
+    for l in range(num_layers):
+        frac = l / float(max(num_layers, 1))
+        if frac < 0.30:
+            raw_weights.append(0.85)
+        elif frac < 0.80:
+            raw_weights.append(0.38)
+        else:
+            raw_weights.append(0.75)
+    w_sum = sum(raw_weights)
+    counts = [max(1, min(num_experts, int(round(target_total_experts * w / w_sum)))) for w in raw_weights]
+    # Adjust deterministically to exact target_total_experts
+    diff = int(target_total_experts) - sum(counts)
+    order = sorted(range(num_layers), key=lambda l: (-raw_weights[l], l))
+    idx = 0
+    while diff != 0 and idx < num_layers * num_experts:
+        l = order[idx % num_layers]
+        if diff > 0 and counts[l] < num_experts:
+            counts[l] += 1
+            diff -= 1
+        elif diff < 0 and counts[l] > 1:
+            counts[l] -= 1
+            diff += 1
+        idx += 1
+
+    t_mat = trivia_scores.detach().float().cpu() if trivia_scores is not None else torch.zeros_like(sc)
+    a_mat = arith_scores.detach().float().cpu() if arith_scores is not None else torch.zeros_like(sc)
+    mask = BrodmannLaminarMask(model_id=model_id, num_layers=num_layers, num_experts_per_layer=num_experts)
+    for l in range(num_layers):
+        k_keep = counts[l]
+        act = sorted(int(e) for e in torch.topk(sc[l], k=k_keep).indices.tolist())
+        act_set = set(act)
+        g_fact, g_calc, g_rloss, g_idle = [], [], [], []
+        idle_cut = float((t_mat[l].median() + a_mat[l].median()).item()) * 0.25
+        for e in range(num_experts):
+            if e in act_set:
+                continue
+            rv, tv, av = float(sc[l, e].item()), float(t_mat[l, e].item()), float(a_mat[l, e].item())
+            if max(rv, tv, av) <= max(idle_cut, 1e-12):
+                g_idle.append(e)
+            elif rv > max(tv, av):
+                g_rloss.append(e)
+            elif av >= tv:
+                g_calc.append(e)
+            else:
+                g_fact.append(e)
+        mask.layers[l] = LayerMaskSpec(
+            layer_idx=l,
+            active_experts=act,
+            super_experts=act[: max(1, min(len(act), int(round(0.05 * num_experts))))],
+            ghost_fact_experts=g_fact,
+            ghost_calc_experts=g_calc,
+            ghost_dormant_experts=g_idle,
+            chap_scores=[float(x) for x in sc[l].tolist()],
+            ghost_reason_loss_experts=g_rloss,
+        )
+    return mask
+
+
+def build_matched_random_mask(
+    layer_keep_counts: Dict[int, int],
+    num_experts_per_layer: int,
+    *,
+    seed: int,
+    model_id: str = "Qwen/Qwen3.6-35B-A3B",
+) -> BrodmannLaminarMask:
+    """Layer-count-matched random expert mask control (Rule S2 & Issue 3.5)."""
+    import random as _py_random
+
+    rng = _py_random.Random(int(seed))
+    num_layers = len(layer_keep_counts)
+    mask = BrodmannLaminarMask(model_id=model_id, num_layers=num_layers, num_experts_per_layer=num_experts_per_layer)
+    for l_idx in sorted(layer_keep_counts.keys()):
+        k_keep = max(1, min(int(layer_keep_counts[l_idx]), int(num_experts_per_layer)))
+        pool = list(range(int(num_experts_per_layer)))
+        rng.shuffle(pool)
+        act = sorted(pool[:k_keep])
+        excised = sorted(pool[k_keep:])
+        mask.layers[l_idx] = LayerMaskSpec(
+            layer_idx=l_idx,
+            active_experts=act,
+            super_experts=[],
+            ghost_fact_experts=[],
+            ghost_calc_experts=[],
+            ghost_dormant_experts=excised,
+            chap_scores=[0.0] * int(num_experts_per_layer),
+        )
+    return mask
+
+
+def compute_bootstrap_mask_jaccard(
+    per_item_scores: torch.Tensor,
+    target_total_experts: int,
+    *,
+    seeds: Sequence[int] = (1969, 1970, 1971),
+) -> Dict[str, Any]:
+    """Compute >=3-seed bootstrap Jaccard stability across resampled saliency profiles (Issue 3.6)."""
+    arr = per_item_scores.detach().float().cpu()
+    if arr.ndim != 3:
+        raise ValueError(f"per_item_scores must be [N, L, E], got {tuple(arr.shape)}")
+    if len(seeds) < 3:
+        raise ValueError("Require at least 3 bootstrap seeds for Jaccard stability.")
+    n_items = int(arr.shape[0])
+    expert_sets: List[set[Tuple[int, int]]] = []
+    for sd in seeds:
+        g = torch.Generator(device="cpu").manual_seed(int(sd))
+        idx = torch.randint(0, n_items, (n_items,), generator=g)
+        mean_sc = arr.index_select(0, idx).mean(dim=0)
+        m = build_reap_global_singleton_mask(mean_sc, target_total_experts=target_total_experts)
+        eset = {(l, e) for l, spec in m.layers.items() for e in spec.active_experts}
+        expert_sets.append(eset)
+
+    pair_j: List[float] = []
+    for i in range(len(expert_sets)):
+        for j in range(i + 1, len(expert_sets)):
+            inter = len(expert_sets[i] & expert_sets[j])
+            union = max(1, len(expert_sets[i] | expert_sets[j]))
+            pair_j.append(inter / float(union))
+    return {
+        "num_seeds": len(seeds),
+        "seeds": [int(s) for s in seeds],
+        "pairwise_jaccards": [round(x, 6) for x in pair_j],
+        "mean_pairwise_jaccard": round(sum(pair_j) / float(max(1, len(pair_j))), 6),
+        "min_pairwise_jaccard": round(min(pair_j) if pair_j else 0.0, 6),
+    }
+
+
+def build_mask_provenance_manifest(
+    *,
+    mask_path: Path | str,
+    git_commit: str,
+    base_checkpoint_dir: Path | str,
+    probe_path: Path | str,
+    method: str,
+    averaging_mode: str,
+    lambdas: Dict[str, float],
+    bootstrap_jaccard: Dict[str, Any],
+    evidence_class: str = "real_weights_cpu",
+) -> Dict[str, Any]:
+    """Build full verifiable mask provenance manifest (Issue 3.6)."""
+    mp = Path(mask_path)
+    pp = Path(probe_path)
+    return {
+        "schema": "armstrong_mask_provenance_v1",
+        "evidence_class": evidence_class,
+        "git_commit": str(git_commit),
+        "method": str(method),
+        "averaging_mode": str(averaging_mode),
+        "lambdas": dict(lambdas),
+        "mask_path": str(mp),
+        "mask_sha256": hashlib.sha256(mp.read_bytes()).hexdigest() if mp.is_file() else "",
+        "probe_path": str(pp),
+        "probe_sha256": hashlib.sha256(pp.read_bytes()).hexdigest() if pp.is_file() else "",
+        "base_checkpoint_dir": str(base_checkpoint_dir),
+        "bootstrap_jaccard": bootstrap_jaccard,
+    }

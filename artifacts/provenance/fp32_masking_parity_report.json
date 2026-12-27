@@ -1,0 +1,12 @@
+{
+  "evidence_class": "real_weights_cpu",
+  "dtype": "float32",
+  "num_sequences": 16,
+  "seq_len": 64,
+  "physical_brodmann_mean_nll": 3.729674,
+  "runtime_masked_parent_mean_nll": 3.729674,
+  "mean_per_token_nll_diff": 0.0,
+  "top1_agreement": 1.0,
+  "parity_passed": true,
+  "peak_rss_gib": 2.3378
+}

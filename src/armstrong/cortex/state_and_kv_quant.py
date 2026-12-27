@@ -632,7 +632,12 @@ def evaluate_gdn_leapquant_vs_lrb_bdr_64step(
     lq8_ratio = float(fp32_total) / float(max(1, lq8_bytes))
     rel_drop_pct = 100.0 * (1.0 - m_full / max(m_lrb, 1e-12))
 
+    fp32_fb_bytes = int(fp32_total) if float(error_feedback_gain) > 0.0 else 0
+    lq_total_with_fb = int(lq_bytes) + fp32_fb_bytes
+    lq_ratio_honest = float(fp32_total) / float(max(1, lq_total_with_fb))
+
     return {
+        "evidence_class": "solver_or_simulation",
         "num_gdn_layers": int(num_layers),
         "steps": int(steps),
         "window_size": int(window_size),
@@ -641,10 +646,14 @@ def evaluate_gdn_leapquant_vs_lrb_bdr_64step(
         "state_dim": int(state_dim),
         "fp32_total_bytes": int(fp32_total),
         "lrb_bdr_packed_bytes": int(lrb_bytes),
+        "leapquant_bytes": int(lq_bytes),
         "leapquant_packed_bytes": int(lq_bytes),
+        "leapquant_fp32_error_feedback_bytes": int(fp32_fb_bytes),
+        "leapquant_total_bytes_including_fp32_fb": int(lq_total_with_fb),
         "leapquant_8bit_packed_bytes": int(lq8_bytes),
         "lrb_bdr_ratio_vs_fp32": round(lrb_ratio, 4),
         "leapquant_ratio_vs_fp32": round(lq_ratio, 4),
+        "leapquant_honest_ratio_including_fp32_fb": round(lq_ratio_honest, 4),
         "leapquant_8bit_ratio_vs_fp32": round(lq8_ratio, 4),
         "lrb_bdr_mean_rel_l2": round(m_lrb, 6),
         "leapquant_no_comp_mean_rel_l2": round(m_nocomp, 6),
@@ -1285,7 +1294,21 @@ def evaluate_deltas_vs_recency_needle_recall(
     k_stream = carrier + bg_dir * 0.35 + torch.randn((num_heads, seq_len, head_dim), generator=g_ev) * 0.08
     v_stream = bg_dir * 0.25 + torch.randn((num_heads, seq_len, head_dim), generator=g_ev) * 0.06
 
-    needle_set = sorted({int(p) for p in needle_pages if sink_pages <= int(p) < num_pages - recent_pages})
+    # Issue 5.8: Uniform early / middle / recent needle placement (1/3 each across [sink_pages, num_pages))
+    # instead of excluding recent pages to trap recency at 0.0.
+    avail = list(range(int(sink_pages), int(num_pages)))
+    if avail:
+        n_early = avail[len(avail) // 6]
+        n_mid = avail[len(avail) // 2]
+        n_recent = avail[max(0, len(avail) - max(1, int(recent_pages) // 2) - 1)]
+        uniform_needles = sorted({n_early, n_mid, n_recent})
+    else:
+        uniform_needles = []
+    explicit_valid = sorted({int(p) for p in needle_pages if sink_pages <= int(p) < num_pages})
+    # Include recent zone if caller passed only early/mid defaults so needle distribution spans all thirds
+    has_recent = any(p >= num_pages - recent_pages for p in explicit_valid)
+    needle_set = sorted(set(explicit_valid) | set(uniform_needles)) if not has_recent else explicit_valid
+    needle_depth_dist = "uniform_early_mid_recent"
     needle_keys: Dict[int, torch.Tensor] = {}
     for p_idx in needle_set:
         s, e = p_idx * page_size, (p_idx + 1) * page_size
@@ -1396,6 +1419,8 @@ def evaluate_deltas_vs_recency_needle_recall(
     end_to_end_overhead_pct = 100.0 * total_scoring_ms / total_pipeline_ms
 
     return {
+        "evidence_class": "solver_or_simulation",
+        "needle_depth_distribution": needle_depth_dist,
         "num_pages": int(num_pages),
         "hot_pages_budget": int(rep_ds["hot_pages"]),
         "same_hot_dram_bytes": bool(rep_rec["hot_dram_bytes"] == rep_ds["hot_dram_bytes"]),
@@ -1418,6 +1443,9 @@ def evaluate_deltas_vs_recency_needle_recall(
     }
 
 
+benchmark_leapquant_vs_lrb_64step = evaluate_gdn_leapquant_vs_lrb_bdr_64step
+benchmark_deltas_vs_recency_carrier_kv = evaluate_deltas_vs_recency_needle_recall
+
 __all__ = [
     "CarrierKVPage",
     "GdnLeapQuantStateQuantizer",
@@ -1427,6 +1455,8 @@ __all__ = [
     "NextnMtpDraftKVCache",
     "PreRopeCarrierKVPager",
     "WindowedGdnReplayBuffer",
+    "benchmark_deltas_vs_recency_carrier_kv",
+    "benchmark_leapquant_vs_lrb_64step",
     "compute_deltas_chunk_scores",
     "evaluate_deltas_vs_recency_needle_recall",
     "evaluate_gdn_leapquant_vs_lrb_bdr_64step",

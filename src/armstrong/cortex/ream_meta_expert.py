@@ -319,16 +319,36 @@ def slice_non_centroid_gate_rows(
     else:
         xf = hidden_states.detach().float().reshape(-1, int(w_orig.shape[1]))
 
+    orig_logits = xf @ w_orig.T
+    p_orig_full = F.softmax(orig_logits, dim=-1)
+    # Cluster-summed probability mass from the unmerged 256-expert router (true pre-merge target, Issue 5.8)
+    p_unmerged_cluster = torch.zeros((xf.shape[0], len(clusters)), dtype=torch.float32, device=w_orig.device)
+    for c_i, members in enumerate(clusters):
+        m_t = torch.tensor([int(e) for e in members], dtype=torch.long, device=w_orig.device)
+        p_unmerged_cluster[:, c_i] = p_orig_full.index_select(1, m_t).sum(dim=1)
+    p_unmerged_cluster = p_unmerged_cluster.clamp_min(1e-12)
+
     ref_logits = xf @ w_sliced.T
     mean_logits = xf @ w_mean.T
     sum_logits = xf @ w_sum.T
     p_ref = F.softmax(ref_logits, dim=-1).clamp_min(1e-12)
+    kl_sliced_vs_unmerged = float(
+        (p_unmerged_cluster * (p_unmerged_cluster.log() - F.log_softmax(ref_logits, dim=-1))).sum(dim=-1).mean().item()
+    )
+    kl_mean_vs_unmerged = float(
+        (p_unmerged_cluster * (p_unmerged_cluster.log() - F.log_softmax(mean_logits, dim=-1))).sum(dim=-1).mean().item()
+    )
+    kl_sum_vs_unmerged = float(
+        (p_unmerged_cluster * (p_unmerged_cluster.log() - F.log_softmax(sum_logits, dim=-1))).sum(dim=-1).mean().item()
+    )
     kl_mean = float((p_ref * (p_ref.log() - F.log_softmax(mean_logits, dim=-1))).sum(dim=-1).mean().item())
     kl_sum = float((p_ref * (p_ref.log() - F.log_softmax(sum_logits, dim=-1))).sum(dim=-1).mean().item())
     return w_sliced, {
         "num_clusters": float(len(clusters)),
         "centroid_gate_max_abs_drift": float((w_sliced - w_orig.index_select(0, c_idx_t)).abs().max().item()),
-        "kl_sliced_vs_centroid": 0.0,
+        "kl_sliced_vs_unmerged_cluster_sum": round(max(0.0, kl_sliced_vs_unmerged), 8),
+        "kl_mean_gate_vs_unmerged_cluster_sum": round(max(0.0, kl_mean_vs_unmerged), 8),
+        "kl_logit_sum_vs_unmerged_cluster_sum": round(max(0.0, kl_sum_vs_unmerged), 8),
         "kl_mean_gate_vs_centroid": round(kl_mean, 8),
         "kl_logit_sum_vs_centroid": round(kl_sum, 8),
         "l2_mean_gate_distortion": round(float((ref_logits - mean_logits).norm(dim=-1).mean().item()), 6),
