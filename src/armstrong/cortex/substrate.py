@@ -198,6 +198,362 @@ def _materialize_meta_buffers(model: nn.Module) -> None:
                     )
 
 
+def _get_process_rss_mb() -> float:
+    """Best-effort peak RSS (MB) from Linux /proc/self/status (VmHWM) or resource.getrusage."""
+    try:
+        status_path = Path("/proc/self/status")
+        if status_path.is_file():
+            for line in status_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmHWM:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return round(float(parts[1]) / 1024.0, 3)
+    except Exception:
+        pass
+    try:
+        import resource
+
+        return round(float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / 1024.0, 3)
+    except Exception:
+        return 0.0
+
+
+def _resolve_stream_target_device(
+    device_map: Union[str, torch.device, Dict[str, Any], None],
+) -> Tuple[str, bool]:
+    """
+    Returns `(stream_device_str, needs_post_dispatch)`.
+    When `device_map` is `"auto"` (single GPU or CPU), `"cpu"`, `None`, or a `torch.device`,
+    tensors stream straight onto the target device with zero full-model host staging.
+    """
+    if device_map is None or device_map == "cpu":
+        return "cpu", False
+    if isinstance(device_map, torch.device):
+        return str(device_map), False
+    if isinstance(device_map, str):
+        if device_map == "auto":
+            if torch.cuda.is_available():
+                if torch.cuda.device_count() > 1:
+                    return "cpu", True
+                return "cuda:0", False
+            return "cpu", False
+        return device_map, False
+    # Dict device_map: stream onto CPU without inflating into a duplicate dict, then dispatch
+    return "cpu", True
+
+
+def _has_module_path(root: nn.Module, dotted: str) -> bool:
+    cur: Any = root
+    for seg in dotted.split("."):
+        if not hasattr(cur, seg):
+            return False
+        cur = getattr(cur, seg)
+    return isinstance(cur, nn.Module)
+
+
+def _bitpack_entry_required_keys(target_path: str, info: Dict[str, Any]) -> Tuple[List[str], Optional[str]]:
+    kind = str(info["kind"])
+    if kind == "linear":
+        return [f"{target_path}.qweight_packed", f"{target_path}.weight_scales"], f"{target_path}.bias"
+    if kind == "embedding":
+        return [f"{target_path}.qweight_packed", f"{target_path}.weight_scales"], None
+    if kind == "experts_3d":
+        req: List[str] = []
+        for b_name in (info.get("buckets", {}) or {}).keys():
+            req.extend([
+                f"{target_path}.{b_name}_gu_packed",
+                f"{target_path}.{b_name}_gu_scales",
+                f"{target_path}.{b_name}_dn_packed",
+                f"{target_path}.{b_name}_dn_scales",
+            ])
+        return req, None
+    return [], None
+
+
+def _is_mtp_key(key: str) -> bool:
+    return key.startswith("mtp.") or ".mtp." in key
+
+
+def _cast_floating_if_needed(key: str, tensor: torch.Tensor, dtype: Optional[torch.dtype]) -> torch.Tensor:
+    if (
+        dtype is not None
+        and tensor.dtype in _STANDARD_FLOAT_DTYPES
+        and tensor.dtype != dtype
+        and not key.endswith("_scales")
+    ):
+        return tensor.to(dtype=dtype)
+    return tensor
+
+
+def _assign_tensor_to_model(
+    model: nn.Module,
+    key: str,
+    tensor: torch.Tensor,
+    target_device: torch.device,
+    dtype: Optional[torch.dtype],
+    has_meta_params: bool,
+) -> bool:
+    """
+    Assigns a single parameter or buffer directly onto `model` on `target_device`
+    with strict shape checking and zero full-state_dict retention.
+    Returns True if assigned, False if `key` does not exist as a param/buffer on `model`.
+    """
+    parts = key.split(".")
+    parent: Any = model
+    for seg in parts[:-1]:
+        if not hasattr(parent, seg):
+            return False
+        parent = getattr(parent, seg)
+    leaf = parts[-1]
+    params = getattr(parent, "_parameters", None)
+    buffers = getattr(parent, "_buffers", None)
+
+    if isinstance(params, dict) and leaf in params and params[leaf] is not None:
+        expected = params[leaf]
+        if tuple(tensor.shape) != tuple(expected.shape):
+            raise RuntimeError(
+                f"Strict shape mismatch loading pruned checkpoint: {key}: "
+                f"expected {tuple(expected.shape)}, got {tuple(tensor.shape)}"
+            )
+        t_ready = _cast_floating_if_needed(key, tensor, dtype).to(device=target_device)
+        if has_meta_params or expected.is_meta:
+            params[leaf] = nn.Parameter(t_ready, requires_grad=expected.requires_grad)
+        else:
+            params[leaf] = nn.Parameter(t_ready.detach(), requires_grad=expected.requires_grad)
+        return True
+
+    if isinstance(buffers, dict) and leaf in buffers and buffers[leaf] is not None:
+        expected_b = buffers[leaf]
+        if tuple(tensor.shape) != tuple(expected_b.shape):
+            raise RuntimeError(
+                f"Strict shape mismatch loading pruned checkpoint: {key}: "
+                f"expected {tuple(expected_b.shape)}, got {tuple(tensor.shape)}"
+            )
+        b_ready = _cast_floating_if_needed(key, tensor, dtype).to(device=target_device)
+        buffers[leaf] = b_ready
+        return True
+
+    return False
+
+
+def _stream_shards_into_model(
+    model: nn.Module,
+    shard_paths: List[Path],
+    key_to_shard: Dict[str, str],
+    bitpack_enabled: bool,
+    bitpack_meta: Optional[Dict[str, Any]],
+    stream_device: str,
+    dtype: Optional[torch.dtype],
+    has_meta_params: bool,
+) -> Tuple[int, Dict[str, torch.Tensor], set[str], Dict[str, Any]]:
+    """
+    Streams `.safetensors` shards one file at a time via `safetensors.safe_open`,
+    instantiating `BitPacked*` modules directly on `stream_device` as soon as each
+    entry's tensors arrive and assigning dense tensors directly into `model`.
+    Returns `(bitpack_installed, preserved_mtp_state_dict, loaded_keys, streaming_stats)`.
+    """
+    from safetensors import safe_open
+
+    target_dev = torch.device(stream_device)
+    if target_dev.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(target_dev)
+
+    bp_entries: Dict[str, Dict[str, Any]] = (
+        dict((bitpack_meta or {}).get("entries", {}) or {}) if bitpack_enabled else {}
+    )
+    codec_cls = None
+    if bitpack_enabled and bp_entries:
+        from armstrong.cortex.compression_resilience import BitPackedSafetensorsCodec as _BPCodec
+
+        codec_cls = _BPCodec
+
+    # Pre-index which keys belong to live bitpacked modules vs uninstantiated mtp.* entries
+    key_to_bp_target: Dict[str, str] = {}
+    bp_needed_keys: Dict[str, set[str]] = {}
+    bp_entry_info: Dict[str, Dict[str, Any]] = {}
+    all_checkpoint_keys = set(key_to_shard.keys())
+    if not all_checkpoint_keys:
+        for sp in shard_paths:
+            with safe_open(str(sp), framework="pt", device="cpu") as fh:
+                for k in fh.keys():
+                    all_checkpoint_keys.add(k)
+
+    for target_path, info in sorted(bp_entries.items()):
+        if not _has_module_path(model, target_path):
+            continue
+        req_keys, opt_bias = _bitpack_entry_required_keys(target_path, info)
+        needed = set(req_keys)
+        if opt_bias is not None and opt_bias in all_checkpoint_keys:
+            needed.add(opt_bias)
+        if not needed:
+            continue
+        bp_entry_info[target_path] = info
+        bp_needed_keys[target_path] = needed
+        for rk in needed:
+            key_to_bp_target[rk] = target_path
+
+    # Record expected parameter/buffer keys so we can detect missing keys accurately
+    expected_keys: set[str] = {
+        name for name, p in model.named_parameters() if p is not None
+    } | {
+        name for name, b in model.named_buffers() if b is not None
+    }
+
+    pending_bp: Dict[str, Dict[str, torch.Tensor]] = {}
+    preserved_mtp_state_dict: Dict[str, torch.Tensor] = {}
+    loaded_keys: set[str] = set()
+    unexpected_other: List[str] = []
+    bitpack_installed = 0
+    tensors_streamed = 0
+    bytes_streamed = 0
+    max_pending_keys = 0
+
+    for sp in shard_paths:
+        if not sp.exists():
+            raise FileNotFoundError(f"Referenced safetensors shard missing: {sp}")
+        with safe_open(str(sp), framework="pt", device="cpu") as fh:
+            for key in fh.keys():
+                t = fh.get_tensor(key)
+                tensors_streamed += 1
+                bytes_streamed += int(t.numel()) * int(t.element_size())
+
+                bp_target = key_to_bp_target.get(key)
+                if bp_target is not None:
+                    # Place packed buffers directly on target_dev (uint8 packed / fp16 scales untouched)
+                    if key.endswith(".bias"):
+                        t_moved = _cast_floating_if_needed(key, t, dtype).to(device=target_dev)
+                    else:
+                        t_moved = t.to(device=target_dev) if target_dev.type != "cpu" else t
+                    bucket = pending_bp.setdefault(bp_target, {})
+                    bucket[key] = t_moved
+                    cur_pending = sum(len(d) for d in pending_bp.values())
+                    if cur_pending > max_pending_keys:
+                        max_pending_keys = cur_pending
+
+                    if bp_needed_keys[bp_target].issubset(bucket.keys()):
+                        assert codec_cls is not None
+                        entry_dict = pending_bp.pop(bp_target)
+                        installed_n, leftover = codec_cls.install_bitpacked_modules(
+                            model,
+                            {"entries": {bp_target: bp_entry_info[bp_target]}},
+                            entry_dict,
+                        )
+                        if installed_n > 0:
+                            bitpack_installed += installed_n
+                            loaded_keys.update(entry_dict.keys())
+                            # Update BitPackedEmbedding output_dtype if requested
+                            cur_mod: Any = model
+                            for seg in bp_target.split("."):
+                                cur_mod = getattr(cur_mod, seg, None)
+                                if cur_mod is None:
+                                    break
+                            if cur_mod is not None:
+                                if dtype is not None and type(cur_mod).__name__ == "BitPackedEmbedding":
+                                    cur_mod.output_dtype = dtype
+                                if target_dev.type != "cpu":
+                                    cur_mod.to(target_dev)
+                        if leftover:
+                            for lk, lv in leftover.items():
+                                if _is_mtp_key(lk):
+                                    preserved_mtp_state_dict[lk] = lv.detach().cpu().contiguous()
+                                else:
+                                    unexpected_other.append(lk)
+                    continue
+
+                assigned = _assign_tensor_to_model(
+                    model, key, t, target_dev, dtype, has_meta_params
+                )
+                if assigned:
+                    loaded_keys.add(key)
+                elif _is_mtp_key(key):
+                    preserved_mtp_state_dict[key] = t.detach().cpu().contiguous()
+                else:
+                    unexpected_other.append(key)
+
+    # Flush any incomplete pending bitpack entries (e.g. if a shard lacked an optional key)
+    if pending_bp:
+        for bp_target, entry_dict in list(pending_bp.items()):
+            for lk, lv in entry_dict.items():
+                if _is_mtp_key(lk):
+                    preserved_mtp_state_dict[lk] = lv.detach().cpu().contiguous()
+                else:
+                    unexpected_other.append(lk)
+        pending_bp.clear()
+
+    if unexpected_other:
+        raise RuntimeError(
+            f"Unexpected key(s) in pruned checkpoint state_dict: {unexpected_other[:10]}"
+        )
+
+    # Compute missing keys against original model parameter/buffer keys minus installed bitpack targets
+    missing_keys: List[str] = []
+    if bitpack_enabled:
+        installed_prefixes = tuple(f"{p}." for p in bp_entry_info.keys() if f"{p}.qweight_packed" in loaded_keys or any(k.startswith(f"{p}.") for k in loaded_keys))
+        for ek in sorted(expected_keys):
+            if ek in loaded_keys:
+                continue
+            if installed_prefixes and ek.startswith(installed_prefixes):
+                continue
+            missing_keys.append(ek)
+    else:
+        missing_keys = [ek for ek in sorted(expected_keys) if ek not in loaded_keys]
+
+    if missing_keys:
+        tied_keys_attr = getattr(model, "_tied_weights_keys", ()) or ()
+        tied_key_set = set(tied_keys_attr.keys() if isinstance(tied_keys_attr, dict) else tied_keys_attr)
+        hf_tie = bool(getattr(getattr(model, "config", None), "tie_word_embeddings", False))
+        if hf_tie:
+            tied_key_set.add("lm_head.weight")
+        # Ignore non-persistent buffers (e.g. rotary_emb.inv_freq) materialized next
+        non_persistent_keys: set[str] = set()
+        for m_name, mod in model.named_modules():
+            for b_name in getattr(mod, "_non_persistent_buffers_set", set()):
+                full_b = f"{m_name}.{b_name}" if m_name else b_name
+                non_persistent_keys.add(full_b)
+        if bitpack_enabled:
+            packed_entries_set = set(bp_entries.keys())
+            non_tied_missing = [
+                k for k in missing_keys
+                if k not in tied_key_set
+                and k not in non_persistent_keys
+                and not k.endswith(("_packed", "_scales", ".qweight_packed", ".weight_scales"))
+                and not (k.endswith(".bias") and k[: -len(".bias")] in packed_entries_set)
+            ]
+        else:
+            non_tied_missing = [
+                k for k in missing_keys
+                if k not in tied_key_set and k not in non_persistent_keys
+            ]
+        if non_tied_missing:
+            raise RuntimeError(
+                f"Missing key(s) in pruned checkpoint state_dict: {non_tied_missing[:10]}"
+            )
+        if hasattr(model, "tie_weights") and (not bitpack_enabled or any(k in tied_key_set for k in missing_keys)):
+            if not bitpack_enabled or not any(
+                type(m).__name__ in ("BitPackedLinear", "BitPackedEmbedding")
+                for m in (getattr(model, "lm_head", None), getattr(model, "get_input_embeddings", lambda: None)())
+                if m is not None
+            ):
+                model.tie_weights()
+
+    peak_vram_mb = (
+        round(float(torch.cuda.max_memory_allocated(target_dev)) / (1024.0 * 1024.0), 3)
+        if target_dev.type == "cuda"
+        else 0.0
+    )
+    stats = {
+        "stream_shards_used": True,
+        "num_shards_streamed": len(shard_paths),
+        "stream_device": str(target_dev),
+        "max_pending_bitpack_keys": int(max_pending_keys),
+        "tensors_streamed": int(tensors_streamed),
+        "bytes_streamed": int(bytes_streamed),
+        "peak_rss_mb": _get_process_rss_mb(),
+        "peak_vram_mb": peak_vram_mb,
+    }
+    return bitpack_installed, preserved_mtp_state_dict, loaded_keys, stats
+
+
 def _dispatch_model_to_device(
     model: nn.Module,
     device_map: Union[str, torch.device, Dict[str, Any], None],
@@ -541,16 +897,22 @@ class CorticalSubstrate:
         device_map: Union[str, torch.device, Dict[str, Any], None] = "auto",
         dtype: Optional[torch.dtype] = torch.bfloat16,
         model_factory: Optional[Callable[[Dict[str, Any]], nn.Module]] = None,
+        *,
+        stream_shards: Optional[bool] = None,
+        factory_on_meta: bool = False,
     ) -> "CorticalSubstrate":
         """
         Loads a physically packed Project Armstrong checkpoint produced by
-        `CheckpointSurgicalPacker.pack_directory(...)`.
+        `CheckpointSurgicalPacker.pack_directory(...)` or `pack_in_memory_substrate(...)`.
 
         Supports both uniform-cut and heterogeneous Brodmann laminar checkpoints
         (`config.json["armstrong_surgery"]["layer_num_experts"]`), dynamically resizing
         each layer's router gate and experts (both 3D fused `Qwen3_5MoeExperts` and
-        `nn.ModuleList` `SyntheticQwen36MoE`), loading single-file or sharded `.safetensors`
-        with strict shape validation, and attaching `laminar_mask` and `ghost_router_weights`.
+        `nn.ModuleList` `SyntheticQwen36MoE`), zero-inflation `torch.device("meta")`
+        skeleton construction + shard-by-shard `safetensors.safe_open` streaming directly
+        into `BitPackedLinear` / `BitPackedEmbedding` / `BitPackedExperts3D` modules on
+        `cuda:0` or mmap `cpu`, strict shape validation, and `laminar_mask` /
+        `ghost_router_weights` attachment.
         """
         from safetensors.torch import load_file
         from armstrong.cortex.chap_surgery import BrodmannLaminarMask
@@ -636,7 +998,7 @@ class CorticalSubstrate:
             vocab_size=int(text_cfg.get("vocab_size", default_sub.vocab_size)),
         )
 
-        # 5. Construct empty/uninitialized architecture
+        # 5. Construct empty/uninitialized architecture (on `meta` whenever safe for zero inflation)
         is_synthetic = (
             str(raw_cfg.get("model_type", "")).lower() == "synthetic_qwen36_moe"
             or str(text_cfg.get("model_type", "")).lower() == "synthetic_qwen36_moe"
@@ -644,7 +1006,12 @@ class CorticalSubstrate:
         )
         built_on_meta = False
         if model_factory is not None:
-            model = model_factory(raw_cfg)
+            if factory_on_meta:
+                with torch.device("meta"):
+                    model = model_factory(raw_cfg)
+                built_on_meta = True
+            else:
+                model = model_factory(raw_cfg)
         elif is_synthetic:
             model = SyntheticQwen36MoE(sub_cfg)
         else:
@@ -680,13 +1047,15 @@ class CorticalSubstrate:
                 if l_idx in layer_num_experts:
                     _resize_moe_block(mlp, gate, int(layer_num_experts[l_idx]))
 
-        # 7. Load packed .safetensors shards (single-file or sharded via index.json / glob)
+        # 7. Discover packed .safetensors shards (single-file or sharded via index.json / glob)
         index_path = ckpt_path / "model.safetensors.index.json"
+        key_to_shard: Dict[str, str] = {}
         if index_path.exists():
             index_data = json.loads(index_path.read_text(encoding="utf-8"))
-            weight_map = index_data.get("weight_map", {})
-            shard_names = sorted(set(weight_map.values()))
-            shard_paths = [ckpt_path / name for name in shard_names if name != ghost_filename]
+            weight_map = index_data.get("weight_map", {}) or {}
+            key_to_shard = {str(k): str(v) for k, v in weight_map.items() if str(v) != ghost_filename}
+            shard_names = sorted(set(key_to_shard.values()))
+            shard_paths = [ckpt_path / name for name in shard_names]
         elif (ckpt_path / "model.safetensors").exists():
             shard_paths = [ckpt_path / "model.safetensors"]
         else:
@@ -698,85 +1067,135 @@ class CorticalSubstrate:
         if not shard_paths:
             raise FileNotFoundError(f"No packed .safetensors weight shards found in {ckpt_path}")
 
-        state_dict: Dict[str, torch.Tensor] = {}
-        for sp in shard_paths:
-            if not sp.exists():
-                raise FileNotFoundError(f"Referenced safetensors shard missing: {sp}")
-            state_dict.update(load_file(str(sp), device="cpu"))
-
-        # Strict shape validation before loading (required especially when `assign=True` on meta tensors)
         bitpack_meta = surgery_meta.get("bitpack") if isinstance(surgery_meta, dict) else None
         bitpack_enabled = bool(isinstance(bitpack_meta, dict) and bitpack_meta.get("enabled", False))
-        bitpack_installed = 0
-        if bitpack_enabled:
-            from armstrong.cortex.compression_resilience import BitPackedSafetensorsCodec
-
-            bitpack_installed, state_dict = BitPackedSafetensorsCodec.install_bitpacked_modules(
-                model, bitpack_meta, state_dict
-            )
-
-        model_sd = model.state_dict()
-        shape_mismatches: List[Tuple[str, Tuple[int, ...], Tuple[int, ...]]] = []
-        for k, expected in model_sd.items():
-            if k in state_dict and tuple(state_dict[k].shape) != tuple(expected.shape):
-                shape_mismatches.append((k, tuple(expected.shape), tuple(state_dict[k].shape)))
-        if shape_mismatches:
-            details = "; ".join(f"{k}: expected {exp}, got {got}" for k, exp, got in shape_mismatches[:8])
-            raise RuntimeError(f"Strict shape mismatch loading pruned checkpoint: {details}")
-
-        has_meta_params = built_on_meta or any(p.is_meta for p in model.parameters())
-        missing_keys, unexpected_keys = model.load_state_dict(
-            state_dict, strict=False, assign=has_meta_params
+        use_stream = (
+            bool(stream_shards)
+            if stream_shards is not None
+            else (bitpack_enabled or len(shard_paths) > 1)
         )
+        has_meta_params = built_on_meta or any(p.is_meta for p in model.parameters())
+        bitpack_installed = 0
         preserved_mtp_state_dict: Dict[str, torch.Tensor] = {}
-        if unexpected_keys:
-            # HF Qwen3_5MoeForConditionalGeneration does not instantiate NextN `mtp.*`
-            # submodules in Python, while packed checkpoints preserve `mtp.*` tensors for
-            # vLLM/SGLang speculative decoding. Retain them intact on CPU for lossless export.
-            unexpected_mtp = [k for k in unexpected_keys if k.startswith("mtp.") or ".mtp." in k]
-            unexpected_other = [k for k in unexpected_keys if k not in set(unexpected_mtp)]
-            if unexpected_other:
-                raise RuntimeError(
-                    f"Unexpected key(s) in pruned checkpoint state_dict: {unexpected_other[:10]}"
-                )
-            preserved_mtp_state_dict = {
-                k: state_dict[k].detach().cpu().contiguous() for k in unexpected_mtp
-            }
-        if missing_keys:
-            # Allow missing tied weights (e.g. lm_head.weight when tie_word_embeddings=True) and re-tie
-            tied_keys_attr = getattr(model, "_tied_weights_keys", ()) or ()
-            tied_key_set = set(tied_keys_attr.keys() if isinstance(tied_keys_attr, dict) else tied_keys_attr)
-            hf_tie = bool(getattr(getattr(model, "config", None), "tie_word_embeddings", False))
-            if hf_tie:
-                tied_key_set.add("lm_head.weight")
+
+        if use_stream:
+            stream_device, needs_post_dispatch = _resolve_stream_target_device(device_map)
+            bitpack_installed, preserved_mtp_state_dict, _loaded_keys, streaming_stats = _stream_shards_into_model(
+                model=model,
+                shard_paths=shard_paths,
+                key_to_shard=key_to_shard,
+                bitpack_enabled=bitpack_enabled,
+                bitpack_meta=bitpack_meta,
+                stream_device=stream_device,
+                dtype=dtype,
+                has_meta_params=has_meta_params,
+            )
+            streaming_stats["built_on_meta"] = bool(built_on_meta)
+            if has_meta_params:
+                _materialize_meta_buffers(model)
+            # Match `_dispatch_model_to_device` dtype/device for non-loaded (e.g. non-persistent) buffers
+            target_dev_post = torch.device(stream_device)
+            for mod in model.modules():
+                for b_name, buf in list(mod._buffers.items()):
+                    if buf is None or b_name.endswith("_scales"):
+                        continue
+                    new_buf = buf
+                    if (
+                        dtype is not None
+                        and new_buf.dtype in _STANDARD_FLOAT_DTYPES
+                        and new_buf.dtype != dtype
+                    ):
+                        new_buf = new_buf.to(dtype=dtype)
+                    if not needs_post_dispatch and new_buf.device != target_dev_post:
+                        new_buf = new_buf.to(device=target_dev_post)
+                    if new_buf is not buf:
+                        mod._buffers[b_name] = new_buf
+            if needs_post_dispatch:
+                _dispatch_model_to_device(model, device_map=device_map, dtype=None)
+        else:
+            state_dict: Dict[str, torch.Tensor] = {}
+            for sp in shard_paths:
+                if not sp.exists():
+                    raise FileNotFoundError(f"Referenced safetensors shard missing: {sp}")
+                state_dict.update(load_file(str(sp), device="cpu"))
+
             if bitpack_enabled:
-                # Buffers already bound inside installed BitPackedLinear / BitPackedEmbedding / BitPackedExperts3D
-                packed_entries_set = set((bitpack_meta.get("entries", {}) or {}).keys())
-                non_tied_missing = [
-                    k for k in missing_keys
-                    if k not in tied_key_set
-                    and not k.endswith(("_packed", "_scales", ".qweight_packed", ".weight_scales"))
-                    and not (k.endswith(".bias") and k[: -len(".bias")] in packed_entries_set)
-                ]
-            else:
-                non_tied_missing = [k for k in missing_keys if k not in tied_key_set]
-            if non_tied_missing:
-                raise RuntimeError(
-                    f"Missing key(s) in pruned checkpoint state_dict: {non_tied_missing[:10]}"
+                from armstrong.cortex.compression_resilience import BitPackedSafetensorsCodec
+
+                bitpack_installed, state_dict = BitPackedSafetensorsCodec.install_bitpacked_modules(
+                    model, bitpack_meta, state_dict
                 )
-            if hasattr(model, "tie_weights") and (not bitpack_enabled or any(k in tied_key_set for k in missing_keys)):
-                if not bitpack_enabled or not any(
-                    type(m).__name__ in ("BitPackedLinear", "BitPackedEmbedding")
-                    for m in (getattr(model, "lm_head", None), getattr(model, "get_input_embeddings", lambda: None)())
-                    if m is not None
-                ):
-                    model.tie_weights()
 
-        if has_meta_params:
-            _materialize_meta_buffers(model)
+            model_sd = model.state_dict()
+            shape_mismatches: List[Tuple[str, Tuple[int, ...], Tuple[int, ...]]] = []
+            for k, expected in model_sd.items():
+                if k in state_dict and tuple(state_dict[k].shape) != tuple(expected.shape):
+                    shape_mismatches.append((k, tuple(expected.shape), tuple(state_dict[k].shape)))
+            if shape_mismatches:
+                details = "; ".join(f"{k}: expected {exp}, got {got}" for k, exp, got in shape_mismatches[:8])
+                raise RuntimeError(f"Strict shape mismatch loading pruned checkpoint: {details}")
 
-        # 8. Cast floating-point weights to dtype & dispatch to device_map
-        _dispatch_model_to_device(model, device_map=device_map, dtype=dtype)
+            missing_keys, unexpected_keys = model.load_state_dict(
+                state_dict, strict=False, assign=has_meta_params
+            )
+            if unexpected_keys:
+                unexpected_mtp = [k for k in unexpected_keys if _is_mtp_key(k)]
+                unexpected_other = [k for k in unexpected_keys if k not in set(unexpected_mtp)]
+                if unexpected_other:
+                    raise RuntimeError(
+                        f"Unexpected key(s) in pruned checkpoint state_dict: {unexpected_other[:10]}"
+                    )
+                preserved_mtp_state_dict = {
+                    k: state_dict[k].detach().cpu().contiguous() for k in unexpected_mtp
+                }
+            if missing_keys:
+                tied_keys_attr = getattr(model, "_tied_weights_keys", ()) or ()
+                tied_key_set = set(tied_keys_attr.keys() if isinstance(tied_keys_attr, dict) else tied_keys_attr)
+                hf_tie = bool(getattr(getattr(model, "config", None), "tie_word_embeddings", False))
+                if hf_tie:
+                    tied_key_set.add("lm_head.weight")
+                if bitpack_enabled:
+                    packed_entries_set = set((bitpack_meta.get("entries", {}) or {}).keys())
+                    non_tied_missing = [
+                        k for k in missing_keys
+                        if k not in tied_key_set
+                        and not k.endswith(("_packed", "_scales", ".qweight_packed", ".weight_scales"))
+                        and not (k.endswith(".bias") and k[: -len(".bias")] in packed_entries_set)
+                    ]
+                else:
+                    non_tied_missing = [k for k in missing_keys if k not in tied_key_set]
+                if non_tied_missing:
+                    raise RuntimeError(
+                        f"Missing key(s) in pruned checkpoint state_dict: {non_tied_missing[:10]}"
+                    )
+                if hasattr(model, "tie_weights") and (not bitpack_enabled or any(k in tied_key_set for k in missing_keys)):
+                    if not bitpack_enabled or not any(
+                        type(m).__name__ in ("BitPackedLinear", "BitPackedEmbedding")
+                        for m in (getattr(model, "lm_head", None), getattr(model, "get_input_embeddings", lambda: None)())
+                        if m is not None
+                    ):
+                        model.tie_weights()
+
+            if has_meta_params:
+                _materialize_meta_buffers(model)
+
+            _dispatch_model_to_device(model, device_map=device_map, dtype=dtype)
+            streaming_stats = {
+                "stream_shards_used": False,
+                "built_on_meta": bool(built_on_meta),
+                "num_shards_streamed": len(shard_paths),
+                "stream_device": "cpu",
+                "max_pending_bitpack_keys": 0,
+                "tensors_streamed": 0,
+                "bytes_streamed": 0,
+                "peak_rss_mb": _get_process_rss_mb(),
+                "peak_vram_mb": (
+                    round(float(torch.cuda.max_memory_allocated()) / (1024.0 * 1024.0), 3)
+                    if torch.cuda.is_available()
+                    else 0.0
+                ),
+            }
+
         if not bitpack_enabled:
             cls._maybe_enable_grouped_mm_experts(model)
         model.eval()
@@ -801,6 +1220,7 @@ class CorticalSubstrate:
         inst.bitpack_installed_modules = bitpack_installed
         inst.bitpack_format = str(bitpack_meta.get("pack_format")) if bitpack_enabled else None
         inst.bitpack_profile = str(bitpack_meta.get("pack_profile", "routed_only_bf16")) if bitpack_enabled else None
+        inst.shard_streaming_stats = streaming_stats
         if bitpack_enabled:
             bp_entries = bitpack_meta.get("entries", {}) or {}
             def _has_installed_mod(dotted: str) -> bool:
