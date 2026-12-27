@@ -132,6 +132,7 @@ def apply_pre_topk_router_mask(
     num_experts: int = 256,
     capture_excised_mass: Optional[Dict[int, List[float]]] = None,
     capture_selected_experts: Optional[Dict[int, List[int]]] = None,
+    capture_per_token_excised_mass: Optional[Dict[int, List[torch.Tensor]]] = None,
 ):
     """Applies exact pre-topk -inf router masking inside Qwen3_5MoeTopKRouter.forward.
 
@@ -169,12 +170,14 @@ def apply_pre_topk_router_mask(
                 hs = hidden_states.reshape(-1, h_dim)
                 router_logits = F.linear(hs, g_mod.weight)
                 ex = ex_cpu.to(device=router_logits.device)
-                if capture_excised_mass is not None:
+                if capture_excised_mass is not None or capture_per_token_excised_mass is not None:
                     with torch.no_grad():
                         full_probs = torch.softmax(router_logits, dtype=torch.float32, dim=-1)
-                        capture_excised_mass.setdefault(layer_id, []).append(
-                            float(full_probs[:, ex].sum(dim=-1).mean().item())
-                        )
+                        tok_ex_mass = full_probs[:, ex].sum(dim=-1)
+                        if capture_excised_mass is not None:
+                            capture_excised_mass.setdefault(layer_id, []).append(float(tok_ex_mass.mean().item()))
+                        if capture_per_token_excised_mass is not None:
+                            capture_per_token_excised_mass.setdefault(layer_id, []).append(tok_ex_mass.detach().cpu())
                 masked_logits = router_logits.clone()
                 masked_logits[:, ex] = float("-inf")
                 router_probs = torch.softmax(masked_logits, dtype=torch.float32, dim=-1)
@@ -437,6 +440,7 @@ def _load_real_parent_model_gpu(model_dir: Path) -> Tuple[Any, Any]:
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
     if tok.pad_token_id is None:
         tok.pad_token_id = tok.eos_token_id
+    tok.padding_side = "left"
     cfg = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=True)
     archs = [str(a) for a in (getattr(cfg, "architectures", None) or [])]
     is_cond_gen = any("ConditionalGeneration" in a for a in archs) or hasattr(cfg, "vision_config")
@@ -495,6 +499,7 @@ def _build_mini_model_for_smoke() -> Tuple[Any, Any]:
         pad_token_id = 0
         eos_token_id = 1
         chat_template = None
+        padding_side = "left"
 
         def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
             bs = text.encode("utf-8", errors="ignore")[:32]
@@ -506,14 +511,89 @@ def _build_mini_model_for_smoke() -> Tuple[Any, Any]:
             ids = torch.full((len(seqs), ml), self.pad_token_id, dtype=torch.long)
             mask = torch.zeros((len(seqs), ml), dtype=torch.long)
             for i, s in enumerate(seqs):
-                ids[i, : len(s)] = torch.tensor(s, dtype=torch.long)
-                mask[i, : len(s)] = 1
+                if self.padding_side == "left":
+                    ids[i, ml - len(s) :] = torch.tensor(s, dtype=torch.long)
+                    mask[i, ml - len(s) :] = 1
+                else:
+                    ids[i, : len(s)] = torch.tensor(s, dtype=torch.long)
+                    mask[i, : len(s)] = 1
             return {"input_ids": ids, "attention_mask": mask}
 
         def decode(self, ids: Sequence[int], skip_special_tokens: bool = True) -> str:
             return "FINAL_ANSWER: 42"
 
     return model, _MiniTok()
+
+
+class _BatchedGenerateSolver:
+    """Left-padded batched greedy generation solver with adaptive OOM backoff (8 -> 4 -> 2 -> 1)."""
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        tok: Any,
+        device: torch.device,
+        *,
+        max_new_tokens: int = 1024,
+        batch_size: int = 8,
+    ) -> None:
+        self.model = model
+        self.tok = tok
+        self.device = device
+        self.max_new_tokens = int(max_new_tokens)
+        self.batch_size = max(1, int(batch_size))
+        self.total_emitted = 0
+        self.total_gen_sec = 0.0
+        if hasattr(self.tok, "padding_side"):
+            self.tok.padding_side = "left"
+
+    def _run_chunk(self, chunk: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+        prompts = [format_uniform_chat_prompt(self.tok, str(it["prompt"])) for it in chunk]
+        enc = {k: v.to(self.device) for k, v in self.tok(prompts, return_tensors="pt", padding=True).items()}
+        in_len = int(enc["input_ids"].shape[1])
+        t_s = time.perf_counter()
+        with torch.no_grad():
+            out_ids = self.model.generate(
+                **enc,
+                max_new_tokens=self.max_new_tokens,
+                do_sample=False,
+                pad_token_id=int(self.tok.pad_token_id or 0),
+            )
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        self.total_gen_sec += max(time.perf_counter() - t_s, 1e-6)
+        eos_id = getattr(self.tok, "eos_token_id", None)
+        pad_id = getattr(self.tok, "pad_token_id", None)
+        results: List[Dict[str, Any]] = []
+        for i in range(len(chunk)):
+            raw_gen = out_ids[i, in_len:].tolist()
+            # Trim tokens after first EOS so batched padding does not inflate token counts
+            gen_ids: List[int] = []
+            saw_eos = False
+            for tid in raw_gen:
+                if eos_id is not None and tid == int(eos_id):
+                    gen_ids.append(tid)
+                    saw_eos = True
+                    break
+                if pad_id is not None and tid == int(pad_id) and saw_eos:
+                    break
+                gen_ids.append(tid)
+            self.total_emitted += len(gen_ids)
+            truncated = (len(gen_ids) >= self.max_new_tokens) and (not saw_eos)
+            decoded = self.tok.decode(gen_ids, skip_special_tokens=True)
+            results.append({"decoded_text": decoded, "generated_ids": gen_ids, "truncated": truncated})
+        return results
+
+    def solve_batch(self, sanitized_batch: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+        try:
+            return self._run_chunk(sanitized_batch)
+        except torch.cuda.OutOfMemoryError:
+            if len(sanitized_batch) <= 1:
+                raise
+            torch.cuda.empty_cache()
+            mid = max(1, len(sanitized_batch) // 2)
+            self.batch_size = max(1, mid)
+            return self.solve_batch(sanitized_batch[:mid]) + self.solve_batch(sanitized_batch[mid:])
 
 
 def _pad_sequences(seqs: Sequence[torch.Tensor], pad_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -620,10 +700,19 @@ def run_substage_6a_htest_ppl(args: argparse.Namespace) -> Dict[str, Any]:
             "random_6092_s4103": load_kept_map_from_mask_json(_REPO_ROOT / lock["random_control_mask_paths"]["4103"]),
             "legacy_uniform128_5120": load_kept_map_from_mask_json(_REPO_ROOT / args.uniform128_mask_path),
         }
+        # 1 short Triton JIT warmup BEFORE measuring true warm batched tok/s at gen_batch_size
+        jit_in = tok(["Hello"], return_tensors="pt").to(device)
+        with torch.no_grad():
+            _ = model.generate(**jit_in, max_new_tokens=4, do_sample=False, pad_token_id=tok.pad_token_id)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        gen_bs = max(1, int(args.gen_batch_size))
+        prompt_batch = tok(["Solve step by step: 17 * 23 ="] * gen_bs, return_tensors="pt", padding=True).to(device)
         t0_w = time.perf_counter()
-        prompt_batch = tok(["Solve: 17 * 23 ="] * 4, return_tensors="pt", padding=True).to(device)
         with torch.no_grad():
             gen_w = model.generate(**prompt_batch, max_new_tokens=64, do_sample=False, pad_token_id=tok.pad_token_id)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         dt_w = max(time.perf_counter() - t0_w, 1e-6)
         emitted_w = int(gen_w.shape[0] * (gen_w.shape[1] - prompt_batch["input_ids"].shape[1]))
         warm_tps = emitted_w / dt_w
@@ -713,34 +802,18 @@ def run_substage_6a_vault_v2a(args: argparse.Namespace) -> Dict[str, Any]:
     model, tok = _load_real_parent_model_gpu(model_dir)
     device = _get_text_device(model)
     r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
-
-    total_emitted = 0
-    total_gen_sec = 0.0
-
-    def _solver(sanitized_item: Dict[str, Any]) -> Dict[str, Any]:
-        nonlocal total_emitted, total_gen_sec
-        prompt_str = format_uniform_chat_prompt(tok, sanitized_item["prompt"])
-        enc = tok([prompt_str], return_tensors="pt").to(device)
-        in_len = int(enc["input_ids"].shape[1])
-        t_s = time.perf_counter()
-        with torch.no_grad():
-            out_ids = model.generate(
-                **enc,
-                max_new_tokens=int(args.max_new_tokens),
-                do_sample=False,
-                pad_token_id=tok.pad_token_id,
-            )
-        total_gen_sec += max(time.perf_counter() - t_s, 1e-6)
-        gen_ids = out_ids[0, in_len:].tolist()
-        total_emitted += len(gen_ids)
-        truncated = len(gen_ids) >= int(args.max_new_tokens) and (tok.eos_token_id not in gen_ids)
-        decoded = tok.decode(gen_ids, skip_special_tokens=True)
-        return {"decoded_text": decoded, "generated_ids": gen_ids, "truncated": truncated}
+    solver = _BatchedGenerateSolver(
+        model,
+        tok,
+        device,
+        max_new_tokens=int(args.max_new_tokens),
+        batch_size=int(args.gen_batch_size),
+    )
 
     enc_tx_out = out_dir / f"vault_v2a_{arm}_encrypted_transcripts.enc"
     with apply_pre_topk_router_mask(model, mask_map[arm], num_experts=256):
         res = r0.evaluate_sealed_vault_v2_once(
-            solver=_solver,
+            solver=solver,
             partition="A",
             checkpoint_dir=model_dir,
             arm_fingerprint=f"phase6a_{arm}",
@@ -749,7 +822,12 @@ def run_substage_6a_vault_v2a(args: argparse.Namespace) -> Dict[str, Any]:
             transcript_pubkey_path=_REPO_ROOT / "artifacts/provenance/vault_v2_transcript_pubkey.pem",
             encrypted_transcript_out=enc_tx_out,
             allow_offline_fallback=False,
-            runtime_profile={"arm": arm, "enable_thinking": False, "max_new_tokens": int(args.max_new_tokens)},
+            runtime_profile={
+                "arm": arm,
+                "enable_thinking": False,
+                "max_new_tokens": int(args.max_new_tokens),
+                "gen_batch_size": int(args.gen_batch_size),
+            },
         )
 
     res["evidence_class"] = "real_weights_gpu"
@@ -757,8 +835,8 @@ def run_substage_6a_vault_v2a(args: argparse.Namespace) -> Dict[str, Any]:
     res["sample_size_n"] = int(res.get("evaluated_count", 0))
     res["token_cap"] = int(args.max_new_tokens)
     res["arm"] = arm
-    res["model_only_tok_per_sec"] = round(total_emitted / max(total_gen_sec, 1e-6), 3)
-    res["total_emitted_tokens"] = int(total_emitted)
+    res["model_only_tok_per_sec"] = round(solver.total_emitted / max(solver.total_gen_sec, 1e-6), 3)
+    res["total_emitted_tokens"] = int(solver.total_emitted)
     validate_evidence_record(res)
     atomic_write_json(out_dir / f"vault_v2a_{arm}_summary.json", res)
     return res
@@ -802,62 +880,118 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
 
     split_records: Dict[str, List[Dict[str, Any]]] = {}
     t0 = time.perf_counter()
+    gen_bs = max(1, int(args.gen_batch_size))
+    if hasattr(tok, "padding_side"):
+        tok.padding_side = "left"
+    eos_id = getattr(tok, "eos_token_id", None)
+    pad_id = getattr(tok, "pad_token_id", None)
 
-    for split_name, rows in splits.items():
-        recs: List[Dict[str, Any]] = []
-        gz_path = out_dir / f"detector_{arm}_{split_name}_transcripts.jsonl.gz"
-        with gzip.open(gz_path, "wt", encoding="utf-8") as gz_fh:
-            for item in rows:
-                ex_capture: Dict[int, List[float]] = {}
-                prompt_text = str(item.get("prompt") or item.get("text") or "")
-                prompt_str = format_uniform_chat_prompt(tok, prompt_text)
-                enc = tok([prompt_str], return_tensors="pt")
-                enc = {k: v.to(device) for k, v in enc.items()}
-                in_len = int(enc["input_ids"].shape[1])
+    def _run_detector_batch(batch_items: Sequence[Dict[str, Any]]) -> List[Tuple[Dict[str, Any], List[int], str]]:
+        try:
+            prompts_raw = [str(it.get("prompt") or it.get("text") or "") for it in batch_items]
+            prompts_fmt = [format_uniform_chat_prompt(tok, p) for p in prompts_raw]
+            enc = {k: v.to(device) for k, v in tok(prompts_fmt, return_tensors="pt", padding=True).items()}
+            cur_bs, in_len = int(enc["input_ids"].shape[0]), int(enc["input_ids"].shape[1])
 
-                with apply_pre_topk_router_mask(model, kept_map, num_experts=num_experts, capture_excised_mass=ex_capture):
-                    with torch.no_grad():
-                        # Capture final prompt hidden state + first-token entropy / 1-max_prob without FP32 lm_head copy
-                        fwd_h = _extract_backbone_hidden_states(model, enc["input_ids"], enc["attention_mask"])
-                        h_last_raw = fwd_h[0, -1, :]
-                        lm_w = _get_lm_head_weight(model)
-                        first_logits = F.linear(h_last_raw.to(lm_w.dtype), lm_w).float()
-                        h_last = h_last_raw.float()
-                        first_probs = torch.softmax(first_logits, dim=-1)
-                        tok_entropy = float(-(first_probs * torch.log(first_probs.clamp_min(1e-12))).sum().item())
-                        one_minus_max_p = float(1.0 - first_probs.max().item())
-                        # Downsample hidden state deterministically to 64 dims for L2 logistic linear probe
-                        stride = max(1, h_last.numel() // 64)
-                        h_feat = [round(float(x), 5) for x in h_last[::stride][:64].cpu().tolist()]
+            # 1. Prompt forward pass with exact per-token, per-item masked excised router mass (zero cross-item mixing)
+            tok_ex_cap: Dict[int, List[torch.Tensor]] = {}
+            with apply_pre_topk_router_mask(
+                model, kept_map, num_experts=num_experts, capture_per_token_excised_mass=tok_ex_cap
+            ):
+                with torch.no_grad():
+                    fwd_h = _extract_backbone_hidden_states(model, enc["input_ids"], enc["attention_mask"])
+                    # Under left-padding, index -1 is the exact final prompt token for EVERY item in the batch!
+                    h_last_batch = fwd_h[:, -1, :]
+                    lm_w = _get_lm_head_weight(model)
+                    first_logits_batch = F.linear(h_last_batch.to(lm_w.dtype), lm_w).float()
+                    first_probs_batch = torch.softmax(first_logits_batch, dim=-1)
+                    ent_batch = (-(first_probs_batch * torch.log(first_probs_batch.clamp_min(1e-12))).sum(dim=-1)).cpu().tolist()
+                    omp_batch = (1.0 - first_probs_batch.max(dim=-1).values).cpu().tolist()
+                    h_last_f = h_last_batch.float().cpu()
 
-                        gen_out = model.generate(
-                            **enc,
-                            max_new_tokens=max_new,
-                            do_sample=False,
-                            pad_token_id=int(tok.pad_token_id or 0),
-                        )
+            # Compute exact per-item per-layer excised mass masked by attention_mask (padding excluded)
+            attn_cpu = enc["attention_mask"].float().cpu()  # [cur_bs, in_len]
+            attn_denom = attn_cpu.sum(dim=-1).clamp_min(1.0)
+            per_item_layer_mass: List[Dict[str, float]] = [{} for _ in range(cur_bs)]
+            for l_id, t_list in sorted(tok_ex_cap.items()):
+                if not t_list:
+                    continue
+                t_vec = t_list[0]
+                if t_vec.numel() == cur_bs * in_len:
+                    m_2d = t_vec.view(cur_bs, in_len)
+                    item_means = ((m_2d * attn_cpu).sum(dim=-1) / attn_denom).tolist()
+                    for b_i in range(cur_bs):
+                        per_item_layer_mass[b_i][str(l_id)] = round(float(item_means[b_i]), 6)
 
-                gen_ids = gen_out[0, in_len:].tolist()
+            # 2. Batched greedy generation under the same pre-topk router mask
+            with apply_pre_topk_router_mask(model, kept_map, num_experts=num_experts):
+                with torch.no_grad():
+                    gen_out = model.generate(
+                        **enc,
+                        max_new_tokens=max_new,
+                        do_sample=False,
+                        pad_token_id=int(pad_id or 0),
+                    )
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+
+            out_rows: List[Tuple[Dict[str, Any], List[int], str]] = []
+            for b_i, item in enumerate(batch_items):
+                raw_gen = gen_out[b_i, in_len:].tolist()
+                gen_ids: List[int] = []
+                saw_eos = False
+                for tid in raw_gen:
+                    if eos_id is not None and tid == int(eos_id):
+                        gen_ids.append(tid)
+                        saw_eos = True
+                        break
+                    gen_ids.append(tid)
                 decoded = tok.decode(gen_ids, skip_special_tokens=True)
-                truncated = len(gen_ids) >= max_new and (tok.eos_token_id not in gen_ids)
+                truncated = (len(gen_ids) >= max_new) and (not saw_eos)
                 correct = grade_d_split_item(item, decoded)
-                layer_means = {str(l): round(float(np.mean(vs)), 6) for l, vs in sorted(ex_capture.items()) if vs}
-                ghost_score = round(float(np.mean(list(layer_means.values()))), 6) if layer_means else 0.0
-
+                l_means = per_item_layer_mass[b_i]
+                ghost_score = round(float(np.mean(list(l_means.values()))), 6) if l_means else 0.0
+                h_row = h_last_f[b_i]
+                stride = max(1, h_row.numel() // 64)
+                h_feat = [round(float(x), 5) for x in h_row[::stride][:64].tolist()]
                 rec = {
                     "item_id": str(item.get("orig_id") or item.get("item_id") or ""),
                     "domain": str(item.get("domain", "")),
-                    "prompt_text": prompt_text,
+                    "prompt_text": prompts_raw[b_i],
                     "y_err": 0 if correct else 1,
                     "correct": bool(correct),
                     "truncated": bool(truncated),
                     "ghost_score": ghost_score,
-                    "layer_excised_mass": layer_means,
-                    "token_entropy": round(tok_entropy, 6),
-                    "one_minus_max_prob": round(one_minus_max_p, 6),
+                    "layer_excised_mass": l_means,
+                    "token_entropy": round(float(ent_batch[b_i]), 6),
+                    "one_minus_max_prob": round(float(omp_batch[b_i]), 6),
                     "mtp_kl": 0.0,
                     "hidden_features": h_feat,
                 }
+                out_rows.append((rec, gen_ids, decoded))
+            return out_rows
+        except torch.cuda.OutOfMemoryError:
+            if len(batch_items) <= 1:
+                raise
+            torch.cuda.empty_cache()
+            mid = max(1, len(batch_items) // 2)
+            return _run_detector_batch(batch_items[:mid]) + _run_detector_batch(batch_items[mid:])
+
+    for split_name, rows in splits.items():
+        indexed = list(enumerate(rows))
+        indexed_sorted = sorted(indexed, key=lambda pair: len(str(pair[1].get("prompt") or pair[1].get("text") or "")))
+        results_by_orig_idx: Dict[int, Tuple[Dict[str, Any], List[int], str]] = {}
+        for start in range(0, len(indexed_sorted), gen_bs):
+            chunk_pairs = indexed_sorted[start : start + gen_bs]
+            chunk_out = _run_detector_batch([p[1] for p in chunk_pairs])
+            for (orig_i, _item), row_tup in zip(chunk_pairs, chunk_out):
+                results_by_orig_idx[orig_i] = row_tup
+
+        recs: List[Dict[str, Any]] = []
+        gz_path = out_dir / f"detector_{arm}_{split_name}_transcripts.jsonl.gz"
+        with gzip.open(gz_path, "wt", encoding="utf-8") as gz_fh:
+            for orig_i in range(len(rows)):
+                rec, gen_ids, decoded = results_by_orig_idx[orig_i]
                 recs.append(rec)
                 tx_row = dict(rec)
                 tx_row.pop("hidden_features", None)
@@ -1059,6 +1193,7 @@ def run_substage_6b_eval_vault_v2b(args: argparse.Namespace) -> Dict[str, Any]:
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
     if tok.pad_token_id is None:
         tok.pad_token_id = tok.eos_token_id
+    tok.padding_side = "left"
     cfg = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=True)
     archs = [str(a) for a in (getattr(cfg, "architectures", None) or [])]
     is_cond_gen = any("ConditionalGeneration" in a for a in archs) or hasattr(cfg, "vision_config")
@@ -1079,33 +1214,17 @@ def run_substage_6b_eval_vault_v2b(args: argparse.Namespace) -> Dict[str, Any]:
     model.eval()
     device = _get_text_device(model)
     r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
-
-    total_emitted = 0
-    total_gen_sec = 0.0
-
-    def _solver(sanitized_item: Dict[str, Any]) -> Dict[str, Any]:
-        nonlocal total_emitted, total_gen_sec
-        prompt_str = format_uniform_chat_prompt(tok, sanitized_item["prompt"])
-        enc = {k: v.to(device) for k, v in tok([prompt_str], return_tensors="pt").items()}
-        in_len = int(enc["input_ids"].shape[1])
-        t_s = time.perf_counter()
-        with torch.no_grad():
-            out_ids = model.generate(
-                **enc,
-                max_new_tokens=int(args.max_new_tokens),
-                do_sample=False,
-                pad_token_id=int(tok.pad_token_id or 0),
-            )
-        total_gen_sec += max(time.perf_counter() - t_s, 1e-6)
-        gen_ids = out_ids[0, in_len:].tolist()
-        total_emitted += len(gen_ids)
-        truncated = len(gen_ids) >= int(args.max_new_tokens) and (tok.eos_token_id not in gen_ids)
-        decoded = tok.decode(gen_ids, skip_special_tokens=True)
-        return {"decoded_text": decoded, "generated_ids": gen_ids, "truncated": truncated}
+    solver = _BatchedGenerateSolver(
+        model,
+        tok,
+        device,
+        max_new_tokens=int(args.max_new_tokens),
+        batch_size=int(args.gen_batch_size),
+    )
 
     enc_tx_out = out_dir / f"vault_v2b_{arm}_encrypted_transcripts.enc"
     res = r0.evaluate_sealed_vault_v2_once(
-        solver=_solver,
+        solver=solver,
         partition="B",
         checkpoint_dir=model_dir,
         arm_fingerprint=f"phase6b_{arm}",
@@ -1114,15 +1233,21 @@ def run_substage_6b_eval_vault_v2b(args: argparse.Namespace) -> Dict[str, Any]:
         transcript_pubkey_path=_REPO_ROOT / "artifacts/provenance/vault_v2_transcript_pubkey.pem",
         encrypted_transcript_out=enc_tx_out,
         allow_offline_fallback=False,
-        runtime_profile={"arm": arm, "enable_thinking": False, "max_new_tokens": int(args.max_new_tokens), "nf4": bool(args.load_in_4bit_nf4)},
+        runtime_profile={
+            "arm": arm,
+            "enable_thinking": False,
+            "max_new_tokens": int(args.max_new_tokens),
+            "nf4": bool(args.load_in_4bit_nf4),
+            "gen_batch_size": int(args.gen_batch_size),
+        },
     )
     res["evidence_class"] = "real_weights_gpu"
     res["actual_param_count"] = int(sum(p.numel() for p in model.parameters()))
     res["sample_size_n"] = int(res.get("evaluated_count", 0))
     res["token_cap"] = int(args.max_new_tokens)
     res["arm"] = arm
-    res["model_only_tok_per_sec"] = round(total_emitted / max(total_gen_sec, 1e-6), 3)
-    res["total_emitted_tokens"] = int(total_emitted)
+    res["model_only_tok_per_sec"] = round(solver.total_emitted / max(solver.total_gen_sec, 1e-6), 3)
+    res["total_emitted_tokens"] = int(solver.total_emitted)
     validate_evidence_record(res)
     atomic_write_json(out_dir / f"vault_v2b_{arm}_summary.json", res)
     return res
@@ -1213,6 +1338,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--vault-key-file", default="/root/.config/armstrong/vault_v2_key")
     ap.add_argument("--arm", default="iii_winner")
     ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--gen-batch-size", type=int, default=8)
     ap.add_argument("--max-seq-len", type=int, default=256)
     ap.add_argument("--max-new-tokens", type=int, default=1024)
     ap.add_argument("--lm-head-chunk-size", type=int, default=128)

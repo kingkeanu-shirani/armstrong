@@ -4,9 +4,9 @@
     "src/armstrong/rsi/agi_gauntlet.py": "5ea406706ff8c9495dee62c72cef96946593f644fed2a3cc61e84333df0cd3ed",
     "src/armstrong/rsi/external_benchmark_vault.py": "ca4da143109a9ddfd281e1d06aaa71dd54c64848aa7ee440970190c2ede5da49",
     "src/armstrong/rsi/public_agi_benchmarks.py": "acadfd8f7a2d7401e516506b0258f230ba20d231b4432175708e1a71d8b0ecd5",
-    "src/armstrong/rsi/ring0_evaluator.py": "7a2dd3abac23dd529c297d457a4028b48b714637ba22df66ec491ad502587ec0",
+    "src/armstrong/rsi/ring0_evaluator.py": "5a68c4fd1c1a6a55943288c3182ef1ea5cc4bb8f0f32652a360cc8e9734a4ea3",
     "tests/test_ring0_integrity.py": "da52976144cacb4ee6426a080cd5803eeb9a85e6ee2e725ec5c15f23218f654f"
   },
-  "manifest_sha256": "1238a5584929c15cb84fb0036779f862789a17fbc17275d4d7385b4e82b88c70",
+  "manifest_sha256": "e32b548a45137da74599bde75cb262db07678c1744a8da18a73d9af3f8162e8f",
   "schema": "armstrong_ring0_manifest_v1"
 }

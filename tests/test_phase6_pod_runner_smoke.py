@@ -171,3 +171,67 @@ def test_phase6_runner_text_device_and_vault_kwarg_contract(tmp_path: Path) -> N
         got_total = sum(len(v) for v in km.values())
         assert got_total == expected_total, f"{rel_path}: expected {expected_total} kept experts, got {got_total}"
         assert all(len(v) > 0 for v in km.values())
+
+
+def test_ring0_vault_v2_solve_batch_parity_and_sanitization(tmp_path: Path) -> None:
+    """Verify Ring0Evaluator.evaluate_sealed_vault_v2_once solve_batch matches BS=1 bit-for-bit with zero leakage."""
+    import os
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from armstrong.rsi.ring0_evaluator import Ring0Evaluator
+
+    key = os.urandom(32)
+    key_file = tmp_path / ".key"
+    key_file.write_text(key.hex(), encoding="utf-8")
+    items = [
+        {"item_id": "m1", "domain": "math", "prompt": "Short?", "target": "7"},
+        {"item_id": "m2", "domain": "math", "prompt": "A much longer math question here?", "target": "12"},
+        {"item_id": "f1", "domain": "fact", "prompt": "Capital of France?", "target": "Paris", "aliases": ["Paris"]},
+        {"item_id": "m3", "domain": "math", "prompt": "Medium prompt?", "target": "99"},
+    ]
+    pt = ("\n".join(json.dumps(x) for x in items) + "\n").encode("utf-8")
+    nonce = os.urandom(12)
+    ct = AESGCM(key).encrypt(nonce, pt, b"VAULT_V2-A")
+
+    answers = {"m1": "FINAL_ANSWER: 7", "m2": "FINAL_ANSWER: 13", "f1": "FINAL_ANSWER: Paris", "m3": "FINAL_ANSWER: 99"}
+    seen_batch_keys = []
+
+    class _BatchSolver:
+        batch_size = 2
+
+        def solve_batch(self, batch):
+            for it in batch:
+                seen_batch_keys.append(set(it.keys()))
+                assert "target" not in it and "aliases" not in it and "test_code" not in it
+            return [{"decoded_text": answers[it["item_id"]], "generated_ids": [1, 2], "truncated": False} for it in batch]
+
+    v1 = tmp_path / "v1"
+    v2 = tmp_path / "v2"
+    v1.mkdir()
+    v2.mkdir()
+    (v1 / "vault_v2_a.enc").write_bytes(nonce + ct)
+    (v2 / "vault_v2_a.enc").write_bytes(nonce + ct)
+
+    r0 = Ring0Evaluator(repo_root=REPO_ROOT)
+    r_single = r0.evaluate_sealed_vault_v2_once(
+        solver=lambda it: {"decoded_text": answers[it["item_id"]], "generated_ids": [1, 2], "truncated": False},
+        partition="A",
+        checkpoint_dir=tmp_path,
+        arm_fingerprint="parity_single",
+        vault_dir=v1,
+        key_file=key_file,
+        allow_offline_fallback=False,
+    )
+    r_batch = r0.evaluate_sealed_vault_v2_once(
+        solver=_BatchSolver(),
+        partition="A",
+        checkpoint_dir=tmp_path,
+        arm_fingerprint="parity_batch",
+        vault_dir=v2,
+        key_file=key_file,
+        allow_offline_fallback=False,
+    )
+    assert len(seen_batch_keys) == 4
+    assert r_batch["evaluated_count"] == r_single["evaluated_count"] == 4
+    assert r_batch["accuracy"] == r_single["accuracy"] == 0.75
+    assert r_batch["abstention_rate"] == r_single["abstention_rate"] == 0.0
+    assert r_batch["truncation_rate"] == r_single["truncation_rate"] == 0.0

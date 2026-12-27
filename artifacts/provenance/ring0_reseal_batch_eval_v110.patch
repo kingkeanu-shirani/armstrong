@@ -1,0 +1,57 @@
+diff --git a/src/armstrong/rsi/ring0_evaluator.py b/src/armstrong/rsi/ring0_evaluator.py
+index 841b66d..db60aa1 100644
+--- a/src/armstrong/rsi/ring0_evaluator.py
++++ b/src/armstrong/rsi/ring0_evaluator.py
+@@ -1383,17 +1383,18 @@ class Ring0Evaluator:
+                     + "\n"
+                 )
+ 
+-        for idx_p, it in enumerate(pending, start=1):
++        def _sanitize_item(it: Mapping[str, Any]) -> Dict[str, Any]:
+             # Strictly sanitize prompt payload passed to solver (NEVER leak target/aliases/tests!)
+-            sanitized_item: Dict[str, Any] = {
++            san: Dict[str, Any] = {
+                 "item_id": str(it["item_id"]),
+                 "domain": str(it.get("domain", "")),
+                 "prompt": str(it["prompt"]),
+             }
+             if it.get("entry_point"):
+-                sanitized_item["entry_point"] = str(it["entry_point"])
++                san["entry_point"] = str(it["entry_point"])
++            return san
+ 
+-            raw_out = solver(sanitized_item) if callable(solver) else solver.solve_item(sanitized_item)
++        def _grade_and_record(it: Mapping[str, Any], raw_out: Any) -> None:
+             if isinstance(raw_out, dict):
+                 decoded = str(raw_out.get("decoded_text", ""))
+                 truncated = bool(raw_out.get("truncated", False))
+@@ -1470,8 +1471,28 @@ class Ring0Evaluator:
+                 "decoded_text": decoded,
+             }
+             answered_ids.add(item_id_s)
+-            if idx_p % 10 == 0:
++
++        if hasattr(solver, "solve_batch") and callable(solver.solve_batch):
++            batch_sz = max(1, int(getattr(solver, "batch_size", 8)))
++            pending_sorted = sorted(pending, key=lambda x: (len(str(x.get("prompt", ""))), str(x["item_id"])))
++            for b_start in range(0, len(pending_sorted), batch_sz):
++                batch_items = pending_sorted[b_start : b_start + batch_sz]
++                sanitized_batch = [_sanitize_item(it) for it in batch_items]
++                raw_batch = solver.solve_batch(sanitized_batch)
++                if not isinstance(raw_batch, list) or len(raw_batch) != len(batch_items):
++                    raise ValueError(
++                        f"solve_batch must return a list of length {len(batch_items)}, got {type(raw_batch).__name__}"
++                    )
++                for it, raw_out in zip(batch_items, raw_batch):
++                    _grade_and_record(it, raw_out)
+                 _flush_progress(completed_flag=False)
++        else:
++            for idx_p, it in enumerate(pending, start=1):
++                sanitized_item = _sanitize_item(it)
++                raw_out = solver(sanitized_item) if callable(solver) else solver.solve_item(sanitized_item)
++                _grade_and_record(it, raw_out)
++                if idx_p % 10 == 0:
++                    _flush_progress(completed_flag=False)
+ 
+         ordered_outcomes = [all_outcomes_by_id[str(it["item_id"])] for it in items if str(it["item_id"]) in all_outcomes_by_id]
+         n_correct = sum(1 for r in ordered_outcomes if r["correct"])
