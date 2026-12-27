@@ -154,3 +154,20 @@ def test_phase6_runner_text_device_and_vault_kwarg_contract(tmp_path: Path) -> N
     assert "next(model.parameters()).device" not in src_34
     assert "evaluate_sealed_vault_v2_once(\n            _solver," not in src_34
     assert "evaluate_sealed_vault_v2_once(\n        _solver," not in src_34
+    assert "_get_lm_head_weight(model).float()" not in src_34
+
+    # Verify load_kept_map_from_mask_json parses ALL 6 real provenance mask JSON files cleanly
+    expected_masks = {
+        "artifacts/provenance/clean_laminar_85_38_75_6092_mask.json": 6092,
+        "artifacts/provenance/random_6092_seed4101_mask.json": 6092,
+        "artifacts/provenance/random_6092_seed4102_mask.json": 6092,
+        "artifacts/provenance/random_6092_seed4103_mask.json": 6092,
+        "artifacts/provenance/legacy_brodmann_mask.json": 6092,
+        "artifacts/provenance/legacy_uniform128_mask.json": 5120,
+    }
+    for rel_path, expected_total in expected_masks.items():
+        km = s34.load_kept_map_from_mask_json(REPO_ROOT / rel_path)
+        assert len(km) == 40, f"{rel_path}: expected 40 layers, got {len(km)}"
+        got_total = sum(len(v) for v in km.values())
+        assert got_total == expected_total, f"{rel_path}: expected {expected_total} kept experts, got {got_total}"
+        assert all(len(v) > 0 for v in km.values())

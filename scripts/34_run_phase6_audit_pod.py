@@ -72,10 +72,27 @@ def load_jsonl(path: Path) -> List[Dict[str, Any]]:
 
 def load_kept_map_from_mask_json(mask_path: Path) -> Dict[int, List[int]]:
     data = json.loads(mask_path.read_text(encoding="utf-8"))
+    if "layers" in data and isinstance(data["layers"], dict):
+        out: Dict[int, List[int]] = {}
+        for k, v in data["layers"].items():
+            kept = v.get("active_experts") if "active_experts" in v else v.get("kept_experts")
+            if kept is None:
+                raise ValueError(f"Layer {k} in {mask_path} missing active_experts/kept_experts")
+            out[int(k)] = [int(x) for x in kept]
+        return out
     if "layers" in data and isinstance(data["layers"], list):
-        return {int(row["layer_idx"]): [int(x) for x in row["kept_experts"]] for row in data["layers"]}
+        out_l: Dict[int, List[int]] = {}
+        for row in data["layers"]:
+            kept = row.get("active_experts") if "active_experts" in row else row.get("kept_experts")
+            if kept is None:
+                raise ValueError(f"Layer row in {mask_path} missing active_experts/kept_experts")
+            out_l[int(row["layer_idx"])] = [int(x) for x in kept]
+        return out_l
     if "layer_masks" in data and isinstance(data["layer_masks"], dict):
-        return {int(k): [int(x) for x in v["kept_experts"]] for k, v in data["layer_masks"].items()}
+        return {
+            int(k): [int(x) for x in (v.get("active_experts") if "active_experts" in v else v["kept_experts"])]
+            for k, v in data["layer_masks"].items()
+        }
     if "kept_experts_by_layer" in data:
         return {int(k): [int(x) for x in v] for k, v in data["kept_experts_by_layer"].items()}
     raise ValueError(f"Unrecognized mask JSON schema in {mask_path}")
@@ -800,11 +817,12 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
 
                 with apply_pre_topk_router_mask(model, kept_map, num_experts=num_experts, capture_excised_mass=ex_capture):
                     with torch.no_grad():
-                        # Capture final prompt hidden state + first-token entropy / 1-max_prob
+                        # Capture final prompt hidden state + first-token entropy / 1-max_prob without FP32 lm_head copy
                         fwd_h = _extract_backbone_hidden_states(model, enc["input_ids"], enc["attention_mask"])
-                        h_last = fwd_h[0, -1, :].float()
-                        lm_w = _get_lm_head_weight(model).float()
-                        first_logits = F.linear(h_last, lm_w)
+                        h_last_raw = fwd_h[0, -1, :]
+                        lm_w = _get_lm_head_weight(model)
+                        first_logits = F.linear(h_last_raw.to(lm_w.dtype), lm_w).float()
+                        h_last = h_last_raw.float()
                         first_probs = torch.softmax(first_logits, dim=-1)
                         tok_entropy = float(-(first_probs * torch.log(first_probs.clamp_min(1e-12))).sum().item())
                         one_minus_max_p = float(1.0 - first_probs.max().item())
