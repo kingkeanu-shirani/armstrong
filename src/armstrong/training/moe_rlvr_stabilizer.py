@@ -488,7 +488,7 @@ class MoeRlvrStabilizer:
         if clamp_val > 0.0:
             eff_log_ratio = clamp_val * torch.tanh(eff_log_ratio / clamp_val)
         else:
-            eff_log_ratio = torch.clamp(eff_log_ratio, min=-20.0, max=20.0)
+            eff_log_ratio = 20.0 * torch.tanh(eff_log_ratio / 20.0)
 
         ratio = torch.exp(eff_log_ratio)
         eps_lo = float(self.cfg.clip_eps_low)
@@ -500,16 +500,20 @@ class MoeRlvrStabilizer:
         pg_per_tok = -torch.minimum(surr1, surr2)
         pg_loss = (pg_per_tok * active_f).sum() / denom
 
-        # Unbiased non-negative k3 KL estimator: exp(ref - cur) - (ref - cur) - 1
+        # Unclamped smooth C^1 Schulman k3 KL penalty against reference policy (Audit Issue 4.9):
+        # Never flat-clamps ref_diff at +-15 (which kills restoring gradients on diverged tokens).
+        d_cap = 12.0
         ref_diff = torch.where(active_bool, ref_lp - cur_lp, torch.zeros_like(cur_lp))
-        ref_diff_safe = torch.clamp(ref_diff, min=-15.0, max=15.0)
-        kl_per_tok = torch.exp(ref_diff_safe) - ref_diff_safe - 1.0
+        ref_excess = (ref_diff - d_cap).clamp_min(0.0)
+        ref_exp = torch.minimum(ref_diff, torch.full_like(ref_diff, d_cap))
+        kl_per_tok = (torch.exp(ref_exp) - ref_exp - 1.0) + (100.0 * ref_excess + 0.5 * ref_excess.pow(2))
         kl_loss = (kl_per_tok * active_f).sum() / denom
 
-        # Approximate PPO/GRPO KL divergence against rollout old_log_probs
+        # Approximate PPO/GRPO KL divergence against rollout old_log_probs (smooth unclamped tail)
         old_diff = torch.where(active_bool, old_lp - cur_lp, torch.zeros_like(cur_lp))
-        old_diff_safe = torch.clamp(old_diff, min=-15.0, max=15.0)
-        approx_kl_tok = torch.exp(old_diff_safe) - old_diff_safe - 1.0
+        old_excess = (old_diff - d_cap).clamp_min(0.0)
+        old_exp = torch.minimum(old_diff, torch.full_like(old_diff, d_cap))
+        approx_kl_tok = (torch.exp(old_exp) - old_exp - 1.0) + (100.0 * old_excess + 0.5 * old_excess.pow(2))
         approx_kl = (approx_kl_tok * active_f).sum() / denom
 
         total_loss = pg_loss + float(self.cfg.kl_beta) * kl_loss

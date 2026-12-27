@@ -601,7 +601,9 @@ def test_script15_pure_rsi_synthetic_smoke_and_hf_validation(tmp_path: Path) -> 
     assert rep["airgap_guard"]["total_airgap_blocks"] == 0
     assert rep["campaign"]["max_reason_nullspace_kl"] <= 1e-6
     assert rep["campaign"]["max_off_lobe_weight_delta"] == 0.0
-    assert rep["vault_before_vs_after"]["paired_mcnemar"]["mid_p"] <= 0.05
+    assert rep["accept_paired_mcnemar"]["mid_p"] <= 0.05
+    assert rep["vault_before_vs_after"]["paired_mcnemar"]["paired_outcomes_available"] is False
+    assert rep["vault_before_vs_after"]["after"]["ring0_promoted"] is True
     assert rep["final_checkpoint_validation"]["ready_for_hf_push"] is True
 
     final_ckpt = out_dir / "final_checkpoint"

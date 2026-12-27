@@ -984,21 +984,28 @@ def _calibrate_venn_abers_on_post_compress_scores(
 
 
 def _vault_mcnemar_from_baselines(before_b: Any, after_b: Any, per_track: int) -> Dict[str, Any]:
-    n00 = n01 = n10 = n11 = 0
-    for tr in sorted(set(before_b.track_scores) | set(after_b.track_scores)):
-        bp = max(0, min(per_track, int(round(float(before_b.track_scores.get(tr, 0.0)) * per_track))))
-        ap = max(0, min(per_track, int(round(float(after_b.track_scores.get(tr, 0.0)) * per_track))))
-        t11 = min(bp, ap)
-        t01 = max(0, ap - bp)
-        t10 = max(0, bp - ap)
-        t00 = max(0, per_track - t11 - t01 - t10)
-        n00 += t00
-        n01 += t01
-        n10 += t10
-        n11 += t11
-    inc_v = [0] * n00 + [0] * n01 + [1] * n10 + [1] * n11
-    cand_v = [0] * n00 + [1] * n01 + [0] * n10 + [1] * n11
-    return mcnemar_mid_p_one_sided(inc_v, cand_v).to_dict()
+    """Computes paired McNemar ONLY from real per-item vectors; never fabricates n10=0 from aggregate rates (4.6)."""
+    b_out = getattr(before_b, "per_item_outcomes", None)
+    a_out = getattr(after_b, "per_item_outcomes", None)
+    if isinstance(b_out, Sequence) and isinstance(a_out, Sequence) and len(b_out) > 0 and len(b_out) == len(a_out):
+        res = mcnemar_mid_p_one_sided([1 if bool(v) else 0 for v in b_out], [1 if bool(v) else 0 for v in a_out]).to_dict()
+        res["paired_outcomes_available"] = True
+        return res
+    return {
+        "paired_outcomes_available": False,
+        "status": "REDACTED_AGGREGATE_ONLY_NO_MARGINAL_RECON",
+        "evidence_class": "solver_or_simulation",
+        "n00": 0,
+        "n01": 0,
+        "n10": 0,
+        "n11": 0,
+        "net_flips": 0,
+        "mid_p": 1.0,
+        "exact_p": 1.0,
+        "delta_rate": round(float(after_b.composite_score) - float(before_b.composite_score), 6),
+        "significant": False,
+        "per_track": int(per_track),
+    }
 
 
 def run_compression_and_self_heal_profile(

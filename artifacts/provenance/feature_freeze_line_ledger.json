@@ -1,5 +1,5 @@
 {
-  "generated_utc": "2026-12-27T11:48:23Z",
+  "generated_utc": "2026-12-27T14:03:29Z",
   "before_df11903": {
     "default_prod_modules": 78,
     "default_prod_lines": 65830,
@@ -8,12 +8,12 @@
     "script_count": 32
   },
   "after": {
-    "default_prod_modules": 62,
-    "default_prod_lines": 44995,
+    "default_prod_modules": 63,
+    "default_prod_lines": 47160,
     "experimental_modules": 20,
     "experimental_lines": 21569,
-    "script_count": 30,
-    "delta_default_prod_lines": -20835,
+    "script_count": 41,
+    "delta_default_prod_lines": -18670,
     "quarantined_modules": [
       "armstrong.experimental.azr_self_play",
       "armstrong.experimental.case_dynamic_k",

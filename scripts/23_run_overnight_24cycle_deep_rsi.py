@@ -85,6 +85,7 @@ from armstrong.rsi.hyper_archive import (
     compute_ast_diversity,
 )
 from armstrong.rsi.real_token_canary import ByteTokenCodec
+from armstrong.rsi.agi_gauntlet import compute_ece_and_brier
 from armstrong.rsi.ring0_evaluator import (
     RING0_PROTECTED_FILES,
     audit_ring1_tree,
@@ -626,6 +627,8 @@ def run_v104_deep_rsi_campaign(
             )
 
             cycle_logs: List[Dict[str, Any]] = []
+            cycle_conf_history: List[float] = []
+            cycle_outcome_history: List[int] = []
             skill_dag_nodes: List[Dict[str, Any]] = []
             skill_dag_edges: List[Dict[str, str]] = []
             compiled_names: set[str] = set()
@@ -769,6 +772,9 @@ def run_v104_deep_rsi_campaign(
                 if promoted:
                     promoted_cycles += 1
                 archive.record_rung_feedback(rung_chosen, 1.0 if promoted else 0.0)
+                cycle_conf_history.append(round(float(max(0.05, min(0.95, 1.0 - float(a_out.salience_score)))), 6))
+                cycle_outcome_history.append(1 if promoted else 0)
+                emp_ece, _emp_brier = compute_ece_and_brier(cycle_conf_history, cycle_outcome_history)
                 archive.add(
                     HyperArchiveEntry(
                         variant_id=f"cyc{cyc:02d}_{rung_chosen.lower()}",
@@ -778,7 +784,7 @@ def run_v104_deep_rsi_campaign(
                         target_lobe=lobe_name,
                         score=round(0.10 * len(compiled_names) / 8.0, 6),
                         byte_footprint=float(max(1, root_bytes + cum_byte_delta)),
-                        calibration_ece=round(max(0.01, 0.05 - 0.001 * cyc), 6),
+                        calibration_ece=round(float(emp_ece), 6),
                         ast_diversity=ast_div,
                         lobe_coverage=round(min(1.0, (cyc % 4 + 1) / 4.0 if cyc < 4 else 1.0), 6),
                         promoted=promoted,

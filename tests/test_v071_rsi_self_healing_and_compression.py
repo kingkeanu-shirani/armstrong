@@ -93,7 +93,9 @@ def test_phase1_frontier_tier_headroom_and_symmetric_script15_audit(tmp_path: Pa
     assert s15["symmetric_fullstack_audit"] is True
     assert s15["difficulty"] == "frontier"
     assert s15["overall_passed"] is True
-    assert s15["vault_before_vs_after"]["paired_mcnemar"]["mid_p"] <= 0.05
+    assert s15["accept_paired_mcnemar"]["mid_p"] <= 0.05
+    assert s15["vault_before_vs_after"]["paired_mcnemar"]["paired_outcomes_available"] is False
+    assert s15["vault_before_vs_after"]["after"]["ring0_promoted"] is True
 
 
 def test_phase1_rolling_incumbent_errorbook_rotation_and_noop_disqualification(tmp_path: Path) -> None:

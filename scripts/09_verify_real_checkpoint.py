@@ -1654,12 +1654,8 @@ def make_real_text_tool_arg_extractor(tokenizer: Any) -> ToolArgExtractor:
         if arith_expr is not None:
             return ("sympy_calc", {"expression": arith_expr})
 
-        # Safe fallback if no expression parsed
-        if len(context_ids) >= 2:
-            fallback_expr = f"{context_ids[-2]} + {context_ids[-1]}"
-        else:
-            fallback_expr = "0"
-        return ("sympy_calc", {"expression": fallback_expr})
+        # Structured parse-error no-op if no expression parsed (Audit Issue 2.6: never add raw token IDs)
+        return ("sympy_calc", {"expression": "PARSE_ERROR_NOOP"})
 
     def _extract_fact_call(clean_text: str) -> ToolCallSpec:
         return ("hipporag_query", {"query": _clean_fact_query(clean_text)})
@@ -2258,7 +2254,6 @@ def score_answer_grounding(
 
     Evaluates ONLY model-emitted text strictly after the final </obs> and outside <think> blocks.
     """
-    _ = observations  # Explicitly ignored: model must emit its own answer after </obs>.
     target = str(expected_target).strip()
     if not target:
         return False

@@ -1043,7 +1043,7 @@ def build_remote_execution_script(
             "spec=json.loads(mf.read_text(encoding='utf-8')); salt=str(spec.get('salt','')); "
             "for part, expected in spec.get('partitions', {}).items(): "
             "  p=vdir / expected['filename']; assert p.is_file(), f'Missing sealed VAULT_V2 partition: {p}'; "
-            "  got=hashlib.sha256((salt + p.read_text(encoding='utf-8')).encode('utf-8')).hexdigest(); "
+            "  got=hashlib.sha256(salt.encode('utf-8') + p.read_bytes()).hexdigest(); "
             "  assert got == expected['salted_sha256'], f'VAULT_V2 SHA-256 mismatch on {part}'; "
             "print('REMOTE_VAULT_V2_SHA256_OK')\"",
             # Pull clean source checkpoint (pre-airgap)

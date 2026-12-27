@@ -404,42 +404,47 @@ def _vault_paired_mcnemar_from_ring0(
     per_track: int,
 ) -> Dict[str, Any]:
     """
-    Computes conservative paired one-sided McNemar mid-p over blind Vault (seed=2029)
-    from strictly redacted Ring0Evaluator per-track pass rates (zero raw Vault prompt access).
+    Computes exact paired McNemar ONLY when real per-item paired outcomes are present.
+    Never reconstructs n10=0 contingency tables from redacted aggregate track pass rates (Audit Issue 4.6).
     """
-    n00 = 0
-    n01 = 0
-    n10 = 0
-    n11 = 0
-    per_track_counts: Dict[str, Dict[str, int]] = {}
+    inc_outcomes = getattr(incumbent_baseline, "per_item_outcomes", None)
+    post_outcomes = getattr(post_baseline, "per_item_outcomes", None)
+    if (
+        isinstance(inc_outcomes, Sequence)
+        and isinstance(post_outcomes, Sequence)
+        and len(inc_outcomes) > 0
+        and len(inc_outcomes) == len(post_outcomes)
+    ):
+        inc_vec = [1 if bool(v) else 0 for v in inc_outcomes]
+        cand_vec = [1 if bool(v) else 0 for v in post_outcomes]
+        out = mcnemar_mid_p_one_sided(inc_vec, cand_vec).to_dict()
+        out["paired_outcomes_available"] = True
+        return out
+
     tracks = sorted(set(incumbent_baseline.track_scores.keys()) | set(post_baseline.track_scores.keys()))
-    for track in tracks:
-        b_rate = float(incumbent_baseline.track_scores.get(track, 0.0))
-        a_rate = float(post_baseline.track_scores.get(track, 0.0))
-        b_pass = max(0, min(int(per_track), int(round(b_rate * per_track))))
-        a_pass = max(0, min(int(per_track), int(round(a_rate * per_track))))
-        t_n11 = min(b_pass, a_pass)
-        t_n01 = max(0, a_pass - b_pass)
-        t_n10 = max(0, b_pass - a_pass)
-        t_n00 = max(0, int(per_track) - t_n11 - t_n01 - t_n10)
-        n00 += t_n00
-        n01 += t_n01
-        n10 += t_n10
-        n11 += t_n11
-        per_track_counts[track] = {
-            "before_passed": b_pass,
-            "after_passed": a_pass,
-            "n00": t_n00,
-            "n01": t_n01,
-            "n10": t_n10,
-            "n11": t_n11,
+    per_track_rates = {
+        tr: {
+            "before_rate": round(float(incumbent_baseline.track_scores.get(tr, 0.0)), 6),
+            "after_rate": round(float(post_baseline.track_scores.get(tr, 0.0)), 6),
+            "per_track": int(per_track),
         }
-    inc_vec = ([0] * n00) + ([0] * n01) + ([1] * n10) + ([1] * n11)
-    cand_vec = ([0] * n00) + ([1] * n01) + ([0] * n10) + ([1] * n11)
-    mc_res = mcnemar_mid_p_one_sided(inc_vec, cand_vec)
-    out = mc_res.to_dict()
-    out["per_track_counts"] = per_track_counts
-    return out
+        for tr in tracks
+    }
+    return {
+        "paired_outcomes_available": False,
+        "status": "REDACTED_AGGREGATE_ONLY_NO_MARGINAL_RECON",
+        "evidence_class": "solver_or_simulation",
+        "n00": 0,
+        "n01": 0,
+        "n10": 0,
+        "n11": 0,
+        "net_flips": 0,
+        "mid_p": 1.0,
+        "exact_p": 1.0,
+        "delta_rate": round(float(post_baseline.composite_score) - float(incumbent_baseline.composite_score), 6),
+        "significant": False,
+        "per_track_rates": per_track_rates,
+    }
 
 
 def export_final_packed_checkpoint(

@@ -478,8 +478,8 @@ class TreeGrpoLoss(nn.Module):
             effective_mask, adv_2d.to(device=device, dtype=dtype).detach(), zero
         )
 
-        # Clipped PPO/GRPO policy surrogate loss
-        log_ratio = (safe_log_probs - safe_old_log_probs).clamp(-20.0, 20.0)
+        # Clipped PPO/GRPO policy surrogate loss (smooth bounded log-ratio preserving gradient flow)
+        log_ratio = 20.0 * torch.tanh((safe_log_probs - safe_old_log_probs) / 20.0)
         ratio = torch.exp(log_ratio)
         clipped_ratio = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps)
         surr1 = ratio * safe_advantages
