@@ -42,6 +42,7 @@ if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
 from armstrong.eval_harness import evaluate_heldout_perplexity_and_kl
 from armstrong.integrity import validate_evidence_record
 from armstrong.rsi.ring0_evaluator import Ring0Evaluator, verify_integrity
+from armstrong.runtime.live_decoder import passive_moe_prefill_skip
 from armstrong.subcortical.roc_calibration import (
     compute_aurc,
     evaluate_error_detection_three_way,
@@ -88,6 +89,22 @@ def _get_text_backbone_and_layers(model: torch.nn.Module) -> Tuple[torch.nn.Modu
     if hasattr(model, "layers"):
         return model, model.layers
     raise AttributeError("Unable to locate transformer decoder backbone/layers on model")
+
+
+def _get_text_device(model: torch.nn.Module) -> torch.device:
+    """Returns the device of the text language_model backbone (never model.visual on CPU)."""
+    backbone, _layers = _get_text_backbone_and_layers(model)
+    return next(backbone.parameters()).device
+
+
+class _ModelSubstrateAdapter:
+    """Minimal adapter exposing .model and .discover_moe_blocks() for passive_moe_prefill_skip."""
+
+    def __init__(self, model: torch.nn.Module) -> None:
+        self.model = model
+
+    def discover_moe_blocks(self) -> List[Any]:
+        return []
 
 
 @contextmanager
@@ -503,7 +520,7 @@ def _eval_arm_chunked_ppl_and_kl(
     chunk_tokens: int,
     parent_hidden_batches: Optional[List[torch.Tensor]] = None,
 ) -> Tuple[Dict[str, Any], Optional[List[torch.Tensor]]]:
-    device = next(model.parameters()).device
+    device = _get_text_device(model)
     lm_w = _get_lm_head_weight(model)
     all_seq_nlls: List[float] = []
     total_nll_sum = 0.0
@@ -567,7 +584,7 @@ def run_substage_6a_htest_ppl(args: argparse.Namespace) -> Dict[str, Any]:
         batch_size = 2
     else:
         model, tok = _load_real_parent_model_gpu(Path(args.model_dir))
-        device = next(model.parameters()).device
+        device = _get_text_device(model)
         num_experts = 256
         batch_size = int(args.batch_size)
         lock = json.loads((_REPO_ROOT / "artifacts/provenance/phase6a_mask_lock.json").read_text(encoding="utf-8"))
@@ -677,7 +694,7 @@ def run_substage_6a_vault_v2a(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(f"Unknown VAULT_V2-A arm {arm!r}; expected one of {sorted(mask_map)}")
 
     model, tok = _load_real_parent_model_gpu(model_dir)
-    device = next(model.parameters()).device
+    device = _get_text_device(model)
     r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
 
     total_emitted = 0
@@ -706,7 +723,7 @@ def run_substage_6a_vault_v2a(args: argparse.Namespace) -> Dict[str, Any]:
     enc_tx_out = out_dir / f"vault_v2a_{arm}_encrypted_transcripts.enc"
     with apply_pre_topk_router_mask(model, mask_map[arm], num_experts=256):
         res = r0.evaluate_sealed_vault_v2_once(
-            _solver,
+            solver=_solver,
             partition="A",
             checkpoint_dir=model_dir,
             arm_fingerprint=f"phase6a_{arm}",
@@ -751,7 +768,7 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
         max_new = 8
     else:
         model, tok = _load_real_parent_model_gpu(Path(args.model_dir))
-        device = next(model.parameters()).device
+        device = _get_text_device(model)
         num_experts = 256
         lock = json.loads((_REPO_ROOT / "artifacts/provenance/phase6a_mask_lock.json").read_text(encoding="utf-8"))
         kept_map = (
@@ -870,7 +887,11 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
 
 
 def run_substage_6a_live_decoder_20(args: argparse.Namespace) -> Dict[str, Any]:
-    """20-item pre-registered D_test live-decoder prefill_skip ON vs OFF ablation (45-min cap, UNDERPOWERED)."""
+    """20-item pre-registered D_test live-decoder prefill_skip ON vs OFF ablation (45-min cap, UNDERPOWERED).
+
+    Exercises real passive_moe_prefill_skip (layers 24..35 on 40L, or final layer on 2L mini-smoke)
+    during the prefill forward pass advancing KV/DeltaNet past_key_values, followed by greedy decoding.
+    """
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     is_smoke = bool(args.mini_smoke)
@@ -882,14 +903,15 @@ def run_substage_6a_live_decoder_20(args: argparse.Namespace) -> Dict[str, Any]:
     target_ids = list(lock.get("live_decoder_20item_ablation_ids", []))
     if is_smoke:
         model, tok = _build_mini_model_for_smoke()
-        device = torch.device("cpu")
+        device = _get_text_device(model)
         num_experts = 8
         kept_map: Optional[Dict[int, List[int]]] = {0: [0, 1, 2, 3], 1: [0, 1, 2, 3]}
         items = [{"orig_id": f"smoke_{i}", "domain": "math", "prompt": f"Solve {i}+1", "target": str(i + 1)} for i in range(2)]
-        max_new = 8
+        max_new = 6
+        skip_layers_cfg = {1}
     else:
         model, tok = _load_real_parent_model_gpu(Path(args.model_dir))
-        device = next(model.parameters()).device
+        device = _get_text_device(model)
         num_experts = 256
         kept_map = load_kept_map_from_mask_json(_REPO_ROOT / lock["winning_mask_path"])
         d_test_by_id = {
@@ -898,8 +920,12 @@ def run_substage_6a_live_decoder_20(args: argparse.Namespace) -> Dict[str, Any]:
         }
         items = [d_test_by_id[iid] for iid in target_ids if iid in d_test_by_id]
         max_new = int(args.max_new_tokens)
+        skip_layers_cfg = set(range(24, 36))
 
+    sub_adapter = _ModelSubstrateAdapter(model)
+    prefill_logits_off: Dict[str, torch.Tensor] = {}
     arms_out: Dict[str, Any] = {}
+
     for mode_name, prefill_skip in (("prefill_skip_off", False), ("prefill_skip_on", True)):
         rows_out: List[Dict[str, Any]] = []
         tx_path = out_dir / f"live_decoder_20_{mode_name}.jsonl"
@@ -907,33 +933,70 @@ def run_substage_6a_live_decoder_20(args: argparse.Namespace) -> Dict[str, Any]:
             for item in items:
                 if time.perf_counter() >= deadline:
                     break
+                iid = str(item.get("orig_id") or item.get("item_id") or "")
                 ex_cap: Dict[int, List[float]] = {}
                 prompt_str = format_uniform_chat_prompt(tok, str(item.get("prompt") or ""))
                 enc = {k: v.to(device) for k, v in tok([prompt_str], return_tensors="pt").items()}
-                in_len = int(enc["input_ids"].shape[1])
-                t_i = time.perf_counter()
+                input_ids = enc["input_ids"]
+                attn_mask = enc["attention_mask"]
+
+                patched_layers_used: List[int] = []
+                t_pre = time.perf_counter()
                 with apply_pre_topk_router_mask(model, kept_map, num_experts=num_experts, capture_excised_mass=ex_cap):
                     with torch.no_grad():
-                        gen_out = model.generate(
-                            **enc,
-                            max_new_tokens=max_new,
-                            do_sample=False,
-                            pad_token_id=int(tok.pad_token_id or 0),
-                        )
-                dt_i = max(time.perf_counter() - t_i, 1e-6)
-                gen_ids = gen_out[0, in_len:].tolist()
+                        if prefill_skip:
+                            with passive_moe_prefill_skip(sub_adapter, skip_layers_cfg) as patched:
+                                patched_layers_used = sorted(patched)
+                                pre_out = model(input_ids=input_ids, attention_mask=attn_mask, use_cache=True)
+                        else:
+                            pre_out = model(input_ids=input_ids, attention_mask=attn_mask, use_cache=True)
+                        prefill_ms = (time.perf_counter() - t_pre) * 1000.0
+                        first_logits = pre_out.logits[:, -1, :].float().detach().cpu()
+                        if not prefill_skip:
+                            prefill_logits_off[iid] = first_logits
+                            logit_diff = 0.0
+                        else:
+                            ref_l = prefill_logits_off.get(iid)
+                            logit_diff = float((first_logits - ref_l).abs().max().item()) if ref_l is not None else 0.0
+
+                        t_dec = time.perf_counter()
+                        past = pre_out.past_key_values
+                        next_tok = torch.argmax(pre_out.logits[:, -1, :], dim=-1, keepdim=True)
+                        gen_ids: List[int] = [int(next_tok.item())]
+                        cur_mask = torch.cat([attn_mask, torch.ones((1, 1), dtype=attn_mask.dtype, device=device)], dim=1)
+                        eos_id = getattr(tok, "eos_token_id", None)
+                        for _ in range(max_new - 1):
+                            if eos_id is not None and gen_ids[-1] == int(eos_id):
+                                break
+                            step_out = model(
+                                input_ids=next_tok,
+                                attention_mask=cur_mask,
+                                past_key_values=past,
+                                use_cache=True,
+                            )
+                            past = step_out.past_key_values
+                            next_tok = torch.argmax(step_out.logits[:, -1, :], dim=-1, keepdim=True)
+                            gen_ids.append(int(next_tok.item()))
+                            cur_mask = torch.cat([cur_mask, torch.ones((1, 1), dtype=attn_mask.dtype, device=device)], dim=1)
+                        decode_sec = max(time.perf_counter() - t_dec, 1e-6)
+
                 decoded = tok.decode(gen_ids, skip_special_tokens=True)
                 ok = grade_d_split_item(item, decoded)
                 row = {
-                    "item_id": str(item.get("orig_id") or item.get("item_id") or ""),
+                    "item_id": iid,
                     "domain": str(item.get("domain", "")),
                     "prefill_skip": prefill_skip,
+                    "prefill_skip_layers": patched_layers_used,
+                    "prefill_logit_max_abs_diff": round(logit_diff, 6),
+                    "prefill_ms": round(prefill_ms, 2),
+                    "decode_ms": round(decode_sec * 1000.0, 2),
                     "correct": bool(ok),
                     "emitted_tokens": len(gen_ids),
-                    "tok_per_sec": round(len(gen_ids) / dt_i, 3),
+                    "tok_per_sec": round(len(gen_ids) / decode_sec, 3),
                     "mean_excised_mass": round(
                         float(np.mean([float(np.mean(v)) for v in ex_cap.values() if v])) if ex_cap else 0.0, 6
                     ),
+                    "generated_ids": gen_ids,
                     "decoded_text": decoded,
                 }
                 rows_out.append(row)
@@ -943,6 +1006,11 @@ def run_substage_6a_live_decoder_20(args: argparse.Namespace) -> Dict[str, Any]:
             "evaluated": len(rows_out),
             "accuracy": round(sum(1 for r in rows_out if r["correct"]) / n_r, 6),
             "mean_tok_per_sec": round(float(np.mean([r["tok_per_sec"] for r in rows_out])) if rows_out else 0.0, 3),
+            "mean_prefill_ms": round(float(np.mean([r["prefill_ms"] for r in rows_out])) if rows_out else 0.0, 2),
+            "max_prefill_logit_abs_diff": round(
+                max((r["prefill_logit_max_abs_diff"] for r in rows_out), default=0.0), 6
+            ),
+            "patched_layers_count": len(rows_out[0]["prefill_skip_layers"]) if rows_out else 0,
         }
 
     summary = {
@@ -991,7 +1059,7 @@ def run_substage_6b_eval_vault_v2b(args: argparse.Namespace) -> Dict[str, Any]:
     cls = AutoModelForImageTextToText if is_cond_gen else AutoModelForCausalLM
     model = cls.from_pretrained(str(model_dir), **load_kwargs)
     model.eval()
-    device = next(model.parameters()).device
+    device = _get_text_device(model)
     r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
 
     total_emitted = 0
@@ -1019,7 +1087,7 @@ def run_substage_6b_eval_vault_v2b(args: argparse.Namespace) -> Dict[str, Any]:
 
     enc_tx_out = out_dir / f"vault_v2b_{arm}_encrypted_transcripts.enc"
     res = r0.evaluate_sealed_vault_v2_once(
-        _solver,
+        solver=_solver,
         partition="B",
         checkpoint_dir=model_dir,
         arm_fingerprint=f"phase6b_{arm}",
