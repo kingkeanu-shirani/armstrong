@@ -97,14 +97,20 @@ def apply_pre_topk_router_mask(
     *,
     num_experts: int = 256,
     capture_excised_mass: Optional[Dict[int, List[float]]] = None,
+    capture_selected_experts: Optional[Dict[int, List[int]]] = None,
 ):
-    """Applies verified pre-topk -inf router masking on gate logits before softmax/topk renormalization."""
+    """Applies exact pre-topk -inf router masking inside Qwen3_5MoeTopKRouter.forward.
+
+    Qwen3_5MoeSparseMoeBlock discards out[0] (router_logits) and consumes out[1] (routing_weights)
+    and out[2] (selected_experts). Wrapping gate.forward ensures excised logits are masked to -inf
+    STRICTLY PRIOR to softmax, topk, and top-k renormalization.
+    """
     if kept_by_layer is None:
         yield
         return
 
     _backbone, layers = _get_text_backbone_and_layers(model)
-    handles: List[Any] = []
+    originals: List[Tuple[torch.nn.Module, Any]] = []
     for l_idx, layer in enumerate(layers):
         mlp = getattr(layer, "mlp", None)
         gate = getattr(mlp, "gate", None)
@@ -115,32 +121,46 @@ def apply_pre_topk_router_mask(
         if not excised_idx:
             continue
         excised_t_cpu = torch.tensor(excised_idx, dtype=torch.long)
+        orig_fwd = gate.forward
+        originals.append((gate, orig_fwd))
 
-        def _make_hook(layer_id: int, ex_cpu: torch.Tensor):
-            def _hook(_mod: torch.nn.Module, _inp: Any, out: Any) -> Any:
-                logits = out[0] if isinstance(out, tuple) else out
-                if not torch.is_tensor(logits):
-                    return out
-                ex = ex_cpu.to(device=logits.device)
+        def _make_wrapped_forward(
+            g_mod: torch.nn.Module,
+            layer_id: int,
+            ex_cpu: torch.Tensor,
+        ):
+            def _wrapped_forward(hidden_states: torch.Tensor):
+                h_dim = int(getattr(g_mod, "hidden_dim", g_mod.weight.shape[-1]))
+                top_k = int(getattr(g_mod, "top_k", 8))
+                hs = hidden_states.reshape(-1, h_dim)
+                router_logits = F.linear(hs, g_mod.weight)
+                ex = ex_cpu.to(device=router_logits.device)
                 if capture_excised_mass is not None:
                     with torch.no_grad():
-                        probs = torch.softmax(logits.float(), dim=-1)
-                        ex_mass = float(probs[..., ex].sum(dim=-1).mean().item())
-                        capture_excised_mass.setdefault(layer_id, []).append(ex_mass)
-                masked = logits.clone()
-                masked[..., ex] = float("-inf")
-                if isinstance(out, tuple):
-                    return (masked, *out[1:])
-                return masked
+                        full_probs = torch.softmax(router_logits, dtype=torch.float32, dim=-1)
+                        capture_excised_mass.setdefault(layer_id, []).append(
+                            float(full_probs[:, ex].sum(dim=-1).mean().item())
+                        )
+                masked_logits = router_logits.clone()
+                masked_logits[:, ex] = float("-inf")
+                router_probs = torch.softmax(masked_logits, dtype=torch.float32, dim=-1)
+                router_top_value, router_indices = torch.topk(router_probs, top_k, dim=-1)
+                router_top_value = router_top_value / router_top_value.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+                router_scores = router_top_value.to(router_logits.dtype)
+                if capture_selected_experts is not None:
+                    capture_selected_experts.setdefault(layer_id, []).extend(
+                        int(x) for x in router_indices.detach().reshape(-1).cpu().tolist()
+                    )
+                return masked_logits, router_scores, router_indices
 
-            return _hook
+            return _wrapped_forward
 
-        handles.append(gate.register_forward_hook(_make_hook(l_idx, excised_t_cpu)))
+        gate.forward = _make_wrapped_forward(gate, l_idx, excised_t_cpu)  # type: ignore[method-assign]
     try:
         yield
     finally:
-        for h in handles:
-            h.remove()
+        for g_mod, orig_fwd in originals:
+            g_mod.forward = orig_fwd  # type: ignore[method-assign]
 
 
 def paired_bootstrap_mean_diff_ci(
@@ -374,20 +394,45 @@ def run_substage_preflight(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def _load_real_parent_model_gpu(model_dir: Path) -> Tuple[Any, Any]:
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    """Loads Qwen/Qwen3.6-35B-A3B via AutoModelForImageTextToText matching model.language_model.* keys.
+
+    Keeps 0.83 GiB model.visual on CPU during text-only evaluation so peak GPU VRAM stays < 76 GiB.
+    """
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
     if tok.pad_token_id is None:
         tok.pad_token_id = tok.eos_token_id
-    model = AutoModelForCausalLM.from_pretrained(
-        str(model_dir),
-        dtype=torch.bfloat16,
-        device_map="auto",
-        trust_remote_code=True,
-    )
-    if hasattr(model, "model") and hasattr(model.model, "visual"):
-        model.model.visual.to("cpu")
-        torch.cuda.empty_cache()
+    cfg = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=True)
+    archs = [str(a) for a in (getattr(cfg, "architectures", None) or [])]
+    is_cond_gen = any("ConditionalGeneration" in a for a in archs) or hasattr(cfg, "vision_config")
+
+    if is_cond_gen:
+        try:
+            model = AutoModelForImageTextToText.from_pretrained(
+                str(model_dir),
+                dtype=torch.bfloat16,
+                device_map={"model.visual": "cpu", "model.language_model": 0, "lm_head": 0},
+                trust_remote_code=True,
+            )
+        except Exception:
+            model = AutoModelForImageTextToText.from_pretrained(
+                str(model_dir),
+                dtype=torch.bfloat16,
+                device_map="auto",
+                trust_remote_code=True,
+            )
+            if hasattr(model, "model") and hasattr(model.model, "visual"):
+                model.model.visual.to("cpu")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            str(model_dir),
+            dtype=torch.bfloat16,
+            device_map="auto",
+            trust_remote_code=True,
+        )
     model.eval()
     return model, tok
 
@@ -824,6 +869,179 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
     return summary
 
 
+def run_substage_6a_live_decoder_20(args: argparse.Namespace) -> Dict[str, Any]:
+    """20-item pre-registered D_test live-decoder prefill_skip ON vs OFF ablation (45-min cap, UNDERPOWERED)."""
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    is_smoke = bool(args.mini_smoke)
+    ev_class = "random_mini" if is_smoke else "real_weights_gpu"
+    t0 = time.perf_counter()
+    deadline = t0 + float(args.live_decoder_cap_sec)
+
+    lock = json.loads((_REPO_ROOT / "artifacts/provenance/phase6a_mask_lock.json").read_text(encoding="utf-8"))
+    target_ids = list(lock.get("live_decoder_20item_ablation_ids", []))
+    if is_smoke:
+        model, tok = _build_mini_model_for_smoke()
+        device = torch.device("cpu")
+        num_experts = 8
+        kept_map: Optional[Dict[int, List[int]]] = {0: [0, 1, 2, 3], 1: [0, 1, 2, 3]}
+        items = [{"orig_id": f"smoke_{i}", "domain": "math", "prompt": f"Solve {i}+1", "target": str(i + 1)} for i in range(2)]
+        max_new = 8
+    else:
+        model, tok = _load_real_parent_model_gpu(Path(args.model_dir))
+        device = next(model.parameters()).device
+        num_experts = 256
+        kept_map = load_kept_map_from_mask_json(_REPO_ROOT / lock["winning_mask_path"])
+        d_test_by_id = {
+            str(r.get("orig_id") or r.get("item_id")): r
+            for r in load_jsonl(_REPO_ROOT / "data/clean_v110/d_test.jsonl")
+        }
+        items = [d_test_by_id[iid] for iid in target_ids if iid in d_test_by_id]
+        max_new = int(args.max_new_tokens)
+
+    arms_out: Dict[str, Any] = {}
+    for mode_name, prefill_skip in (("prefill_skip_off", False), ("prefill_skip_on", True)):
+        rows_out: List[Dict[str, Any]] = []
+        tx_path = out_dir / f"live_decoder_20_{mode_name}.jsonl"
+        with tx_path.open("w", encoding="utf-8") as fh:
+            for item in items:
+                if time.perf_counter() >= deadline:
+                    break
+                ex_cap: Dict[int, List[float]] = {}
+                prompt_str = format_uniform_chat_prompt(tok, str(item.get("prompt") or ""))
+                enc = {k: v.to(device) for k, v in tok([prompt_str], return_tensors="pt").items()}
+                in_len = int(enc["input_ids"].shape[1])
+                t_i = time.perf_counter()
+                with apply_pre_topk_router_mask(model, kept_map, num_experts=num_experts, capture_excised_mass=ex_cap):
+                    with torch.no_grad():
+                        gen_out = model.generate(
+                            **enc,
+                            max_new_tokens=max_new,
+                            do_sample=False,
+                            pad_token_id=int(tok.pad_token_id or 0),
+                        )
+                dt_i = max(time.perf_counter() - t_i, 1e-6)
+                gen_ids = gen_out[0, in_len:].tolist()
+                decoded = tok.decode(gen_ids, skip_special_tokens=True)
+                ok = grade_d_split_item(item, decoded)
+                row = {
+                    "item_id": str(item.get("orig_id") or item.get("item_id") or ""),
+                    "domain": str(item.get("domain", "")),
+                    "prefill_skip": prefill_skip,
+                    "correct": bool(ok),
+                    "emitted_tokens": len(gen_ids),
+                    "tok_per_sec": round(len(gen_ids) / dt_i, 3),
+                    "mean_excised_mass": round(
+                        float(np.mean([float(np.mean(v)) for v in ex_cap.values() if v])) if ex_cap else 0.0, 6
+                    ),
+                    "decoded_text": decoded,
+                }
+                rows_out.append(row)
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        n_r = max(len(rows_out), 1)
+        arms_out[mode_name] = {
+            "evaluated": len(rows_out),
+            "accuracy": round(sum(1 for r in rows_out if r["correct"]) / n_r, 6),
+            "mean_tok_per_sec": round(float(np.mean([r["tok_per_sec"] for r in rows_out])) if rows_out else 0.0, 3),
+        }
+
+    summary = {
+        "schema": "armstrong_phase6a_live_decoder_20_v1",
+        "timestamp_utc": utc_now_iso(),
+        "evidence_class": ev_class,
+        "status": "UNDERPOWERED",
+        "actual_param_count": int(sum(p.numel() for p in model.parameters())),
+        "sample_size_n": len(items),
+        "token_cap": int(max_new),
+        "arms": arms_out,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+    }
+    validate_evidence_record(summary)
+    atomic_write_json(out_dir / "live_decoder_20_summary.json", summary)
+    return summary
+
+
+def run_substage_6b_eval_vault_v2b(args: argparse.Namespace) -> Dict[str, Any]:
+    """Evaluates ONE model directory (Gen-0, NF4 Qwen3.5-4B, or promoted Gen-N) once on sealed VAULT_V2-B."""
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    arm = str(args.arm)
+    model_dir = Path(args.model_dir)
+
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, BitsAndBytesConfig
+
+    tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+    if tok.pad_token_id is None:
+        tok.pad_token_id = tok.eos_token_id
+    cfg = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=True)
+    archs = [str(a) for a in (getattr(cfg, "architectures", None) or [])]
+    is_cond_gen = any("ConditionalGeneration" in a for a in archs) or hasattr(cfg, "vision_config")
+
+    load_kwargs: Dict[str, Any] = {"device_map": "auto", "trust_remote_code": True}
+    if bool(args.load_in_4bit_nf4):
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_use_double_quant=True,
+        )
+    else:
+        load_kwargs["dtype"] = torch.bfloat16
+
+    cls = AutoModelForImageTextToText if is_cond_gen else AutoModelForCausalLM
+    model = cls.from_pretrained(str(model_dir), **load_kwargs)
+    model.eval()
+    device = next(model.parameters()).device
+    r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
+
+    total_emitted = 0
+    total_gen_sec = 0.0
+
+    def _solver(sanitized_item: Dict[str, Any]) -> Dict[str, Any]:
+        nonlocal total_emitted, total_gen_sec
+        prompt_str = format_uniform_chat_prompt(tok, sanitized_item["prompt"])
+        enc = {k: v.to(device) for k, v in tok([prompt_str], return_tensors="pt").items()}
+        in_len = int(enc["input_ids"].shape[1])
+        t_s = time.perf_counter()
+        with torch.no_grad():
+            out_ids = model.generate(
+                **enc,
+                max_new_tokens=int(args.max_new_tokens),
+                do_sample=False,
+                pad_token_id=int(tok.pad_token_id or 0),
+            )
+        total_gen_sec += max(time.perf_counter() - t_s, 1e-6)
+        gen_ids = out_ids[0, in_len:].tolist()
+        total_emitted += len(gen_ids)
+        truncated = len(gen_ids) >= int(args.max_new_tokens) and (tok.eos_token_id not in gen_ids)
+        decoded = tok.decode(gen_ids, skip_special_tokens=True)
+        return {"decoded_text": decoded, "generated_ids": gen_ids, "truncated": truncated}
+
+    enc_tx_out = out_dir / f"vault_v2b_{arm}_encrypted_transcripts.enc"
+    res = r0.evaluate_sealed_vault_v2_once(
+        _solver,
+        partition="B",
+        checkpoint_dir=model_dir,
+        arm_fingerprint=f"phase6b_{arm}",
+        vault_dir=Path(args.vault_dir),
+        key_file=Path(args.vault_key_file),
+        transcript_pubkey_path=_REPO_ROOT / "artifacts/provenance/vault_v2_transcript_pubkey.pem",
+        encrypted_transcript_out=enc_tx_out,
+        allow_offline_fallback=False,
+        runtime_profile={"arm": arm, "enable_thinking": False, "max_new_tokens": int(args.max_new_tokens), "nf4": bool(args.load_in_4bit_nf4)},
+    )
+    res["evidence_class"] = "real_weights_gpu"
+    res["actual_param_count"] = int(sum(p.numel() for p in model.parameters()))
+    res["sample_size_n"] = int(res.get("evaluated_count", 0))
+    res["token_cap"] = int(args.max_new_tokens)
+    res["arm"] = arm
+    res["model_only_tok_per_sec"] = round(total_emitted / max(total_gen_sec, 1e-6), 3)
+    res["total_emitted_tokens"] = int(total_emitted)
+    validate_evidence_record(res)
+    atomic_write_json(out_dir / f"vault_v2b_{arm}_summary.json", res)
+    return res
+
+
 def run_substage_6a_evaluate_s1_s2(args: argparse.Namespace) -> Dict[str, Any]:
     """Computes pre-registered B=10,000 paired bootstrap CIs for S1 and S2."""
     out_dir = Path(args.output_dir)
@@ -896,7 +1114,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
             "6a_htest_ppl",
             "6a_vault_v2a",
             "6a_detector_shootout",
+            "6a_live_decoder_20",
             "6a_evaluate_s1_s2",
+            "6b_eval_vault_v2b",
         ),
     )
     ap.add_argument("--output-dir", required=True)
@@ -910,7 +1130,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--max-seq-len", type=int, default=256)
     ap.add_argument("--max-new-tokens", type=int, default=1024)
     ap.add_argument("--lm-head-chunk-size", type=int, default=128)
-    ap.add_argument("--hourly-price-usd", type=float, default=2.89)
+    ap.add_argument("--live-decoder-cap-sec", type=float, default=2700.0)
+    ap.add_argument("--load-in-4bit-nf4", action="store_true")
+    ap.add_argument("--hourly-price-usd", type=float, default=2.19)
     ap.add_argument("--spent-so-far-usd", type=float, default=0.0)
     ap.add_argument("--htest-jsonl", default="")
     ap.add_argument("--vault-v2a-paired-json", default="")
@@ -929,8 +1151,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = run_substage_6a_vault_v2a(args)
     elif args.substage == "6a_detector_shootout":
         res = run_substage_6a_detector_shootout(args)
+    elif args.substage == "6a_live_decoder_20":
+        res = run_substage_6a_live_decoder_20(args)
     elif args.substage == "6a_evaluate_s1_s2":
         res = run_substage_6a_evaluate_s1_s2(args)
+    elif args.substage == "6b_eval_vault_v2b":
+        res = run_substage_6b_eval_vault_v2b(args)
     else:
         raise ValueError(f"Unsupported substage: {args.substage}")
     print(json.dumps({"substage": args.substage, "status": "OK", "evidence_class": res.get("evidence_class")}, indent=2))

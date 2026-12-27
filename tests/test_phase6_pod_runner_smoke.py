@@ -38,8 +38,30 @@ def test_phase6_pod_runner_mini_smoke(tmp_path: Path) -> None:
     h_sum = json.loads((out_h / "h_test_summary.json").read_text(encoding="utf-8"))
     assert "parent_35p95b" in h_sum["arms"]
     assert "clean_laminar_85_38_75_6092" in h_sum["arms"]
+    # Crucial pre-topk router-masking verification: masked arms MUST produce different NLL and >0 KL vs parent
+    p_nll = float(h_sum["arms"]["parent_35p95b"]["mean_nll"])
+    w_nll = float(h_sum["arms"]["clean_laminar_85_38_75_6092"]["mean_nll"])
+    r_nll = float(h_sum["arms"]["random_6092_s4101"]["mean_nll"])
+    assert abs(w_nll - p_nll) > 1e-5, f"Winner mask had zero effect on Qwen3_5Moe NLL: {w_nll} vs {p_nll}"
+    assert abs(r_nll - p_nll) > 1e-5, f"Random mask had zero effect on Qwen3_5Moe NLL: {r_nll} vs {p_nll}"
+    assert abs(w_nll - r_nll) > 1e-5, f"Disjoint masks produced identical NLL: {w_nll} vs {r_nll}"
+    assert float(h_sum["arms"]["clean_laminar_85_38_75_6092"]["mean_kl_vs_parent"]) > 0.0
     assert (out_h / "h_test_per_sequence_nll.jsonl").is_file()
     assert (out_h / "phase6a_cost_projection.json").is_file()
+
+    # Also verify live_decoder_20 mini-smoke
+    out_ld = tmp_path / "live_dec"
+    p_ld = subprocess.run(
+        [sys.executable, str(SCRIPT_34), "--substage", "6a_live_decoder_20", "--output-dir", str(out_ld), "--mini-smoke"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_ld.returncode == 0, p_ld.stderr
+    ld_sum = json.loads((out_ld / "live_decoder_20_summary.json").read_text(encoding="utf-8"))
+    assert ld_sum["status"] == "UNDERPOWERED"
+    assert "prefill_skip_off" in ld_sum["arms"] and "prefill_skip_on" in ld_sum["arms"]
 
     out_det = tmp_path / "detector"
     p_det = subprocess.run(
