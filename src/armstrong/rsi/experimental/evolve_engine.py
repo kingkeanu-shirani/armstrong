@@ -232,9 +232,9 @@ class EvolveBlockParser:
         cls,
         repo_root: Path | str,
         rel_paths: Sequence[str] = (
-            "src/armstrong/runtime/frontier_graph.py",
-            "src/armstrong/memory/ephemeral_ttt.py",
-            "src/armstrong/runtime/wildcard_mechanisms.py",
+            "src/armstrong/experimental/frontier_graph.py",
+            "src/armstrong/experimental/ephemeral_ttt.py",
+            "src/armstrong/experimental/wildcard_mechanisms.py",
         ),
     ) -> Dict[str, List[EvolveBlock]]:
         root = Path(repo_root).resolve()

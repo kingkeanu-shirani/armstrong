@@ -512,7 +512,7 @@ def test_sentinel_ghost_calibration_mutes_noisy_layers_disjoint_seed_2026(tmp_pa
         num_experts_per_layer=256,
         target_tpr=0.85,
         max_fpr=0.10,
-        token_pooling="last",
+        token_pooling="mean",
         mode="packed_ghost_receptors",
         split_counts={"reason": 10, "trivia": 10, "arith": 10},
         per_layer_fact={0: good_roc, 1: noisy_roc},

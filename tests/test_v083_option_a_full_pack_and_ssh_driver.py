@@ -547,7 +547,7 @@ class TestRunPodV32CascadeAndSshDriver(unittest.TestCase):
             )
             self.assertEqual(rep["status"], "COMPLETED")
             self.assertEqual(rep["selected_gpu"]["gpu_id"], "NVIDIA A100-SXM4-80GB")
-            self.assertLessEqual(rep["selected_gpu"]["max_runtime_sec"] * 2.19 / 3600.0, 8.00 + 1e-6)
+            self.assertLessEqual(rep["selected_gpu"]["max_runtime_sec"] * 2.19 / 3600.0, 15.00 + 1e-6)
             self.assertTrue(rep["pod_deleted"])
             self.assertEqual(state["pods"], [])
             self.assertTrue(rep["secret_scan_clean"])

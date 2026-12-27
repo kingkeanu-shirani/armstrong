@@ -521,7 +521,7 @@ class TestCrossLobeDriftDualArchitecture(unittest.TestCase):
 class TestConnectomeRing0AstFirewallCompliance(unittest.TestCase):
     def test_connectome_3d_passes_ring0_ast_firewall_and_node_budget(self) -> None:
         src_root = Path(__file__).resolve().parents[1] / "src" / "armstrong"
-        connectome_file = src_root / "cortex" / "connectome_3d.py"
+        connectome_file = src_root / "experimental" / "connectome_3d.py"
         self.assertTrue(connectome_file.exists())
 
         tree = ast.parse(connectome_file.read_text(encoding="utf-8"), filename=str(connectome_file))
@@ -1153,7 +1153,7 @@ class TestRidgeMatryoshkaRing0AstFirewallCompliance(unittest.TestCase):
 
         for rel in (
             "src/armstrong/cortex/ridge_compensation.py",
-            "src/armstrong/cortex/matryoshka_slicing.py",
+            "src/armstrong/experimental/matryoshka_slicing.py",
         ):
             src = (WORKTREE_ROOT / rel).read_text(encoding="utf-8")
             nodes = sum(1 for _ in ast.walk(ast.parse(src)))
@@ -1853,7 +1853,7 @@ class TestBoundedBayesianFrontierGraphV070(unittest.TestCase):
         self.assertGreater(key_1hit_noop, key_2hit_noop)
 
         # 3. Verify EVOLVE-BLOCK-START: frontier_curiosity_key intact for EvolveBlockParser & AST < 10k
-        fg_path = WORKTREE_ROOT / "src" / "armstrong" / "runtime" / "frontier_graph.py"
+        fg_path = WORKTREE_ROOT / "src" / "armstrong" / "experimental" / "frontier_graph.py"
         fg_src = fg_path.read_text(encoding="utf-8")
         blocks = EvolveBlockParser.parse_source(fg_src)
         self.assertIn("frontier_curiosity_key", [b.block_id for b in blocks])
@@ -2117,7 +2117,7 @@ class TestInductiveVennAbersAndHolisticCalibrationV070(unittest.TestCase):
             self.assertLess(rep_cal.brier, rep_raw.brier, msg=f"seed={seed} did not improve Brier")
 
     def test_venn_abers_module_ast_budget_and_ring0_firewall(self) -> None:
-        va_file = WORKTREE_ROOT / "src" / "armstrong" / "runtime" / "venn_abers_calibration.py"
+        va_file = WORKTREE_ROOT / "src" / "armstrong" / "experimental" / "venn_abers_calibration.py"
         self.assertTrue(va_file.is_file())
         ast_nodes = sum(1 for _ in ast.walk(ast.parse(va_file.read_text(encoding="utf-8"), filename=str(va_file))))
         self.assertLess(ast_nodes, 6_000)

@@ -245,6 +245,13 @@ def _build_endogenous_runner(
         for lb in PLASTIC_LOBES
     }
 
+    from tests._synthetic_accept_eval import make_unit_test_random_mini_accept_evaluator
+
+    eff_accept_eval = (
+        accept_evaluator_fn
+        if accept_evaluator_fn is not None
+        else make_unit_test_random_mini_accept_evaluator()
+    )
     return EndogenousRsiRunner(
         substrate=substrate,
         orchestrator=orch,
@@ -259,7 +266,7 @@ def _build_endogenous_runner(
         probe_inputs_by_lobe=probes,
         evolve_target_sources=evolve_target_sources,
         evolve_target_paths=evolve_target_paths,
-        accept_evaluator_fn=accept_evaluator_fn,
+        accept_evaluator_fn=eff_accept_eval,
     )
 
 
@@ -1031,7 +1038,7 @@ class TestMetaRsiIgnitionAndCliSmoke(unittest.TestCase):
         import time
 
         script_path = REPO_ROOT / "scripts" / "13_run_v070_endogenous_meta_rsi.py"
-        meta_path = REPO_ROOT / "src" / "armstrong" / "rsi" / "meta_ignition.py"
+        meta_path = REPO_ROOT / "src" / "armstrong" / "rsi" / "experimental" / "meta_ignition.py"
         test_path = Path(__file__).resolve()
 
         # 1. AST zero-sleep audit across all 3 Meta-RSI files

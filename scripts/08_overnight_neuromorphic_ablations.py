@@ -1414,7 +1414,7 @@ def _evaluate_pruned_mask_full(
     router_last_probs = eval_cache["router_last_probs"]
 
     if use_calibrator_auroc:
-        cal = GhostAurocCalibrator(mask, seed=eval_seed, token_pooling="last")
+        cal = GhostAurocCalibrator(mask, seed=eval_seed, token_pooling="mean")
         report = cal.evaluate(
             substrate,
             {
@@ -1432,9 +1432,20 @@ def _evaluate_pruned_mask_full(
             mask, router_last_probs
         )
 
-    # Run pruned forward pass with CaleMoEMaskRuntime attached
+    # Run pruned forward pass with CaleMoEMaskRuntime attached (Issue 1.9: supply full quorum policy)
     acc = AccGhostMonitor(mask)
-    apply_calibrated_thresholds(acc, {"tau_fact": tau_fact, "tau_calc": tau_calc})
+    apply_calibrated_thresholds(
+        acc,
+        {
+            "tau_fact": tau_fact,
+            "tau_calc": tau_calc,
+            "min_trigger_layers": max(1, int(acc.compute_active_quorum())),
+            "persistence_window": 3,
+            "min_persistent_tokens": 1,
+            "min_tau_floor": 0.05,
+            "router_weights_sha256": "live_router_hooks",
+        },
+    )
     cale = CaleMoEMaskRuntime(mask, acc_monitor=None)
     substrate.attach_router_hooks(cale.make_router_interceptor())
 

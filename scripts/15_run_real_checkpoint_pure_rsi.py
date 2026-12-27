@@ -820,6 +820,18 @@ def run_real_checkpoint_pure_rsi(args: argparse.Namespace) -> Dict[str, Any]:
             calibration_seed=BANNED_CHAP_SEED,
         )
 
+        def _smoke_random_mini_accept_eval(proposal: Any, apply_info: Dict[str, Any], runner_obj: Any) -> Dict[str, Any]:
+            inc = list(runner_obj._rolling_incumbent_outcomes)
+            cand = list(runner_obj._rolling_incumbent_outcomes)
+            labels = list(runner_obj._rolling_group_labels)
+            ok = bool(apply_info.get("valid", False)) and not bool(apply_info.get("effective_diff_zero", False))
+            flips = 0
+            for idx, (lbl, cv) in enumerate(zip(labels, inc)):
+                if lbl == proposal.target_lobe.value and ok and cv == 0 and flips < 5:
+                    cand[idx] = 1
+                    flips += 1
+            return {"evidence_class": "random_mini", "incumbent_outcomes": inc, "candidate_outcomes": cand, "group_labels": labels, "cost_ratio_delta": float(proposal.estimated_cost_ratio_delta)}
+
         runner = EndogenousRsiRunner(
             substrate=substrate,
             orchestrator=orchestrator,
@@ -832,6 +844,7 @@ def run_real_checkpoint_pure_rsi(args: argparse.Namespace) -> Dict[str, Any]:
             cfg=rsi_cfg,
             d_reason_inputs=d_reason_inputs,
             probe_inputs_by_lobe=probe_inputs_by_lobe,
+            accept_evaluator_fn=_smoke_random_mini_accept_eval if bool(getattr(args, "synthetic_smoke", False)) else None,
         )
 
         # 6. Execute pre-RSI Ring-0 Vault, air-gapped 4-rung RSI trajectory, and post-RSI Ring-0 Vault + Accept McNemar

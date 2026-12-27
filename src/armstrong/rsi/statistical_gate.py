@@ -1071,6 +1071,66 @@ def evaluate_accept_paired(
     )
 
 
+def verify_distinct_paired_checkpoints_and_mcnemar(
+    *,
+    before_checkpoint_sha: str,
+    after_checkpoint_sha: str,
+    incumbent_outcomes: Sequence[int],
+    candidate_outcomes: Sequence[int],
+    num_hypotheses: int = 1,
+    alpha: float = 0.05,
+    before_obj: Optional[Any] = None,
+    after_obj: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Verify two distinct cold-reloaded checkpoints on exact paired binary item outcomes (Issues 4.4-4.8).
+
+    Rejects identical checkpoint SHA-256s or same-object before/after wrappers, refuses
+    marginal ``n10=0`` reconstructions by requiring full paired item vectors, and computes
+    exact one-sided McNemar binomial p-value with Holm-Bonferroni correction.
+    """
+    b_sha = str(before_checkpoint_sha or "").strip()
+    a_sha = str(after_checkpoint_sha or "").strip()
+    if not b_sha or not a_sha:
+        raise ValueError("before_checkpoint_sha and after_checkpoint_sha must be non-empty.")
+    if b_sha == a_sha:
+        raise ValueError(
+            f"Before and after checkpoints share identical SHA ({b_sha!r}); same-checkpoint promotion is banned (Issue 4.6)."
+        )
+    if before_obj is not None and after_obj is not None and before_obj is after_obj:
+        raise ValueError("before_obj and after_obj refer to the exact same Python object (Issue 4.6).")
+
+    inc = [_coerce_binary_outcome(v, i, "incumbent_outcomes") for i, v in enumerate(incumbent_outcomes)]
+    cand = [_coerce_binary_outcome(v, i, "candidate_outcomes") for i, v in enumerate(candidate_outcomes)]
+    if not inc or len(inc) != len(cand):
+        raise ValueError(f"Paired outcome vectors must be non-empty and equal length ({len(inc)} vs {len(cand)}).")
+
+    n00 = sum(1 for a, b in zip(inc, cand) if a == 0 and b == 0)
+    n01 = sum(1 for a, b in zip(inc, cand) if a == 0 and b == 1)
+    n10 = sum(1 for a, b in zip(inc, cand) if a == 1 and b == 0)
+    n11 = sum(1 for a, b in zip(inc, cand) if a == 1 and b == 1)
+    mid_p, exact_p, _ = mcnemar_mid_p_from_counts(n01, n10)
+    m_hyp = max(1, int(num_hypotheses))
+    holm_p = min(1.0, float(exact_p) * float(m_hyp))
+    promoted = bool(n01 > n10 and holm_p < float(alpha))
+    return {
+        "before_checkpoint_sha": b_sha,
+        "after_checkpoint_sha": a_sha,
+        "n_items": len(inc),
+        "n00": n00,
+        "n01": n01,
+        "n10": n10,
+        "n11": n11,
+        "incumbent_accuracy": round(sum(inc) / float(len(inc)), 6),
+        "candidate_accuracy": round(sum(cand) / float(len(cand)), 6),
+        "exact_mcnemar_p": round(float(exact_p), 8),
+        "mid_p": round(float(mid_p), 8),
+        "num_hypotheses": m_hyp,
+        "holm_bonferroni_p": round(holm_p, 8),
+        "alpha": float(alpha),
+        "promoted": promoted,
+    }
+
+
 __all__ = [
     "ACCEPT_SEED",
     "AcceptPairedReport",
@@ -1090,5 +1150,6 @@ __all__ = [
     "seed_to_split",
     "split_to_seed",
     "validate_rsi_split_seed",
+    "verify_distinct_paired_checkpoints_and_mcnemar",
     "verify_four_split_zero_overlap",
 ]

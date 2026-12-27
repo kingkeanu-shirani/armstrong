@@ -304,9 +304,43 @@ def audit_checkpoint_report_files(
     stage2_omega_path: Optional[Path | str] = None,
     cfg: Optional[CheckpointHealthConfig] = None,
 ) -> CheckpointHealthReport:
-    s1 = json.loads(Path(stage1_proof2_path).read_text(encoding="utf-8")) if stage1_proof2_path and Path(stage1_proof2_path).is_file() else None
-    s2 = json.loads(Path(stage2_omega_path).read_text(encoding="utf-8")) if stage2_omega_path and Path(stage2_omega_path).is_file() else None
-    return audit_checkpoint_reports(stage1_proof2_report=s1, stage2_omega_report=s2, cfg=cfg)
+    """Fail-closed checkpoint report file auditor (Issues 4.1, 4.2, 6.3).
+
+    NEVER fails open as ``healthy=True`` when required audit artifacts are missing.
+    """
+    missing: List[str] = []
+    s1 = None
+    s2 = None
+    if stage1_proof2_path is not None:
+        p1 = Path(stage1_proof2_path)
+        if p1.is_file():
+            s1 = json.loads(p1.read_text(encoding="utf-8"))
+        else:
+            missing.append(f"missing_stage1_proof2_report:{p1}")
+    if stage2_omega_path is not None:
+        p2 = Path(stage2_omega_path)
+        if p2.is_file():
+            s2 = json.loads(p2.read_text(encoding="utf-8"))
+        else:
+            missing.append(f"missing_stage2_omega_report:{p2}")
+    if s1 is None and s2 is None:
+        if not missing:
+            missing.append("no_audit_reports_provided")
+        return CheckpointHealthReport(
+            healthy=False,
+            reanchor_recommended=True,
+            hard_rollback_triggered=True,
+            recommended_anchor="clean_base_qwen36",
+            reasons=missing,
+        )
+    rep = audit_checkpoint_reports(stage1_proof2_report=s1, stage2_omega_report=s2, cfg=cfg)
+    if missing:
+        rep.reasons.extend(missing)
+        rep.healthy = False
+        rep.hard_rollback_triggered = True
+        rep.reanchor_recommended = True
+        rep.recommended_anchor = "clean_base_qwen36"
+    return rep
 
 
 def audit_checkpoint_health(

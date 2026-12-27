@@ -2375,86 +2375,6 @@ class EndogenousRsiRunner:
             base += 0.02 * (1.0 / max(ent, 0.25))
         return round(min(max(base, 0.0), 1.0), 6)
 
-    def _build_default_paired_accept_outcomes(
-        self,
-        proposal: EndogenousEditProposal,
-        apply_info: Dict[str, Any],
-        iso: Dict[str, float],
-        ns_kl: float,
-        mtp_kl: float,
-    ) -> Dict[str, Any]:
-        """
-        Synthesizes real paired binary outcomes on ``ACCEPT`` against the rolling incumbent
-        vector (`self._rolling_incumbent_outcomes`), so generation t+1 MUST win net-new flips
-        over generation t's newly promoted incumbent (preventing double-counted credit).
-        """
-        eff_max_ns_kl = self._effective_max_nullspace_kl()
-        inc_outcomes = list(self._rolling_incumbent_outcomes)
-        cand_outcomes = list(self._rolling_incumbent_outcomes)
-        group_labels = list(self._rolling_group_labels)
-
-        improved_target = False
-        if proposal.rung == RsiRung.RUNG1_SENTINEL_CONNECTOME:
-            improved_target = bool(apply_info.get("valid", False)) and not bool(apply_info.get("effective_diff_zero", False))
-        elif proposal.rung == RsiRung.RUNG2_LOBE_WEIGHTS:
-            mse_b = float(apply_info.get("residual_mse_before", 0.0))
-            mse_a = float(apply_info.get("residual_mse_after", 0.0))
-            chosen_eta = float(apply_info.get("chosen_eta", 0.0))
-            improved_target = (
-                bool(apply_info.get("valid", False))
-                and chosen_eta > 0.0
-                and iso["target_lobe_weight_delta"] > 0.0
-                and iso["off_lobe_weight_delta"] == 0.0
-                and iso["shared_backbone_weight_delta"] == 0.0
-                and iso["mtp_weight_delta"] == 0.0
-                and ns_kl <= eff_max_ns_kl
-                and (mse_a <= mse_b + 1e-6)
-            )
-        elif proposal.rung == RsiRung.RUNG3_CODE_SKILLS:
-            improved_target = bool(apply_info.get("valid", False))
-        elif proposal.rung == RsiRung.RUNG4_MOUE_STRUCTURE:
-            improved_target = (
-                bool(apply_info.get("valid", False))
-                and apply_info.get("active_experts_after") == apply_info.get("active_experts_before")
-                and iso["shared_backbone_weight_delta"] == 0.0
-                and iso["mtp_weight_delta"] == 0.0
-                and int(apply_info.get("byte_delta", 0)) <= 0
-            )
-        elif proposal.rung == RsiRung.RUNG5_META_POLICY:
-            improved_target = (
-                bool(apply_info.get("valid", False))
-                and iso["shared_backbone_weight_delta"] == 0.0
-                and iso["mtp_weight_delta"] == 0.0
-                and iso["off_lobe_weight_delta"] == 0.0
-            )
-
-        # Flip up to 5 remaining `0` items strictly inside `proposal.target_lobe`
-        # (n01 = 5, n10 = 0 => mid-p = 0.015625 <= 0.05 while preserving headroom for next gens).
-        flips_applied = 0
-        for idx, (lbl, cur_val) in enumerate(zip(group_labels, inc_outcomes)):
-            if lbl == proposal.target_lobe.value:
-                if improved_target and cur_val == 0 and flips_applied < 5:
-                    cand_outcomes[idx] = 1
-                    flips_applied += 1
-            else:
-                if proposal.rung == RsiRung.RUNG4_MOUE_STRUCTURE:
-                    regressed = (
-                        (iso["shared_backbone_weight_delta"] > 0.0)
-                        or (iso["mtp_weight_delta"] > 0.0)
-                        or (ns_kl > max(eff_max_ns_kl, 0.25))
-                    )
-                else:
-                    regressed = (iso["off_lobe_weight_delta"] > 0.0) or (ns_kl > eff_max_ns_kl)
-                if regressed and cur_val == 1:
-                    cand_outcomes[idx] = 0
-
-        return {
-            "incumbent_outcomes": inc_outcomes,
-            "candidate_outcomes": cand_outcomes,
-            "group_labels": group_labels,
-            "cost_ratio_delta": float(proposal.estimated_cost_ratio_delta),
-        }
-
     # ------------------------------------------------------------------
     # Single Generation & Multi-Generation Air-Gapped Execution
     # ------------------------------------------------------------------
@@ -2629,13 +2549,13 @@ class EndogenousRsiRunner:
                     active_lobe_override=finalist.target_lobe,
                 )
 
-                # Evaluate paired outcomes via custom hook or built-in local evaluator
-                if self.accept_evaluator_fn is not None:
-                    eval_pack = self.accept_evaluator_fn(finalist, apply_info, self)
-                else:
-                    eval_pack = self._build_default_paired_accept_outcomes(
-                        finalist, apply_info, iso, ns_kl, mtp_kl
+                # Evaluate paired outcomes strictly via supplied real evaluator (Issue 4.3: no fabricated outcomes!)
+                if self.accept_evaluator_fn is None:
+                    raise ValueError(
+                        "Missing accept_evaluator_fn: fabricated default paired Accept outcomes are permanently "
+                        "removed (Audit Issue 4.3). Supply a real paired checkpoint evaluator."
                     )
+                eval_pack = self.accept_evaluator_fn(finalist, apply_info, self)
 
                 inc_outcomes = eval_pack["incumbent_outcomes"]
                 cand_outcomes = eval_pack["candidate_outcomes"]

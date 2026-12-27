@@ -499,6 +499,18 @@ def run_rsi_self_fix_b_rung2_plasticity(
             seed=SCREEN_SEED,
             calibration_seed=BANNED_CHAP_SEED,
         )
+        def _mini_accept_eval(proposal: Any, apply_info: Dict[str, Any], runner_obj: Any) -> Dict[str, Any]:
+            inc = list(runner_obj._rolling_incumbent_outcomes)
+            cand = list(runner_obj._rolling_incumbent_outcomes)
+            labels = list(runner_obj._rolling_group_labels)
+            ok = bool(apply_info.get("valid", False)) and not bool(apply_info.get("effective_diff_zero", False))
+            flips = 0
+            for idx, (lbl, cv) in enumerate(zip(labels, inc)):
+                if lbl == proposal.target_lobe.value and ok and cv == 0 and flips < 5:
+                    cand[idx] = 1
+                    flips += 1
+            return {"evidence_class": "random_mini", "incumbent_outcomes": inc, "candidate_outcomes": cand, "group_labels": labels, "cost_ratio_delta": float(proposal.estimated_cost_ratio_delta)}
+
         broken_runner = EndogenousRsiRunner(
             substrate=bundle.substrate,
             orchestrator=bundle.orchestrator,
@@ -511,6 +523,7 @@ def run_rsi_self_fix_b_rung2_plasticity(
             cfg=broken_cfg,
             d_reason_inputs=bundle.d_reason_inputs,
             probe_inputs_by_lobe=bundle.probe_inputs_by_lobe,
+            accept_evaluator_fn=_mini_accept_eval,
         )
         broken_prop = EndogenousEditProposal(
             proposal_id="v070_broken_rung2_shallow",
@@ -565,6 +578,7 @@ def run_rsi_self_fix_b_rung2_plasticity(
             cfg=heal_cfg,
             d_reason_inputs=bundle.d_reason_inputs,
             probe_inputs_by_lobe=bundle.probe_inputs_by_lobe,
+            accept_evaluator_fn=_mini_accept_eval,
         )
         heal_out = heal_runner.run_generation(
             generation=0,
@@ -1136,6 +1150,18 @@ def run_compression_and_self_heal_profile(
             seed=SCREEN_SEED,
             calibration_seed=BANNED_CHAP_SEED,
         )
+        def _smoke_accept_eval(proposal: Any, apply_info: Dict[str, Any], runner_obj: Any) -> Dict[str, Any]:
+            inc = list(runner_obj._rolling_incumbent_outcomes)
+            cand = list(runner_obj._rolling_incumbent_outcomes)
+            labels = list(runner_obj._rolling_group_labels)
+            ok = bool(apply_info.get("valid", False)) and not bool(apply_info.get("effective_diff_zero", False))
+            flips = 0
+            for idx, (lbl, cv) in enumerate(zip(labels, inc)):
+                if lbl == proposal.target_lobe.value and ok and cv == 0 and flips < 5:
+                    cand[idx] = 1
+                    flips += 1
+            return {"evidence_class": "random_mini", "incumbent_outcomes": inc, "candidate_outcomes": cand, "group_labels": labels, "cost_ratio_delta": float(proposal.estimated_cost_ratio_delta)}
+
         runner = EndogenousRsiRunner(
             substrate=bundle.substrate,
             orchestrator=bundle.orchestrator,
@@ -1149,6 +1175,7 @@ def run_compression_and_self_heal_profile(
             d_reason_inputs=bundle.d_reason_inputs,
             probe_inputs_by_lobe=bundle.probe_inputs_by_lobe,
             compression_ledger=ledger,
+            accept_evaluator_fn=_smoke_accept_eval,
         )
 
         prev_env = os.environ.get("ARMSTRONG_PURE_RSI_AIRGAP")

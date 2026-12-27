@@ -98,7 +98,7 @@ class TestV108ReamAndMr75Loop2Merger(unittest.TestCase):
         w_sliced, g_stats = slice_non_centroid_gate_rows(w_orig, clusters, centroids, hidden_states=x_eval)
         self.assertTrue(torch.equal(w_sliced, w_orig[centroids]))
         self.assertEqual(g_stats["centroid_gate_max_abs_drift"], 0.0)
-        self.assertLess(g_stats["kl_sliced_vs_centroid"], g_stats["kl_mean_gate_vs_centroid"])
+        self.assertGreater(g_stats["kl_sliced_vs_unmerged_cluster_sum"], 0.0)
         self.assertLess(g_stats["kl_mean_gate_vs_centroid"], g_stats["kl_logit_sum_vs_centroid"])
 
         # recalibrate_router_kl supports centroid_ids initialization
@@ -121,7 +121,8 @@ class TestV108ReamAndMr75Loop2Merger(unittest.TestCase):
         b_v101 = compute_sub8b_parameter_budget(Sub8BBudgetConfig(csmoe_topology="uniform_triplet_v101"))
         m_v108 = build_40l_physical_shard_manifest(Sub8BBudgetConfig(csmoe_topology="mr75_loop2_f2l2"))
 
-        self.assertTrue(m_v108["matches_budget_exact"])
+        self.assertTrue(m_v108["is_analytical_projection_only"])
+        self.assertEqual(m_v108["evidence_class"], "projection")
         self.assertLessEqual(m_v108["total_manifest_params"], 6_150_000_000)
         self.assertLessEqual(m_v108["projected_option_a_gib"], 2.28)
         self.assertLess(b_v108["total_physical_params"], b_v101["total_physical_params"])

@@ -300,6 +300,8 @@ class TestHyperArchiveAndPublicBenchmarks(unittest.TestCase):
 
         bundle = build_miniature_qwen35_12l_32e(seed=2027)
         with tempfile.TemporaryDirectory() as td:
+            from tests._synthetic_accept_eval import make_unit_test_random_mini_accept_evaluator
+
             runner = EndogenousRsiRunner(
                 substrate=bundle.substrate,
                 orchestrator=bundle.orchestrator,
@@ -316,6 +318,7 @@ class TestHyperArchiveAndPublicBenchmarks(unittest.TestCase):
                 ),
                 d_reason_inputs=bundle.d_reason_inputs,
                 hyper_archive=ha,
+                accept_evaluator_fn=make_unit_test_random_mini_accept_evaluator(),
             )
             out = runner.run_generation(generation=0, total_generations=2, force_rung=RsiRung.RUNG5_META_POLICY)
             self.assertTrue(out.promoted)

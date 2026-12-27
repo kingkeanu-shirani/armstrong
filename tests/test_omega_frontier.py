@@ -2643,7 +2643,8 @@ class TestOmegaSpineIntegration(unittest.TestCase):
         from armstrong.config import ArmstrongConfig, OmegaConfig
         from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator, build_omega_solver_hooks
 
-        version_tuple = tuple(int(part) for part in armstrong.__version__.split(".")[:3])
+        import re as _re
+        version_tuple = tuple(int(_re.match(r"\d+", part).group()) for part in armstrong.__version__.split(".")[:3])
         self.assertGreaterEqual(version_tuple, (0, 6, 0))
 
         cfg = ArmstrongConfig.from_yaml(REPO_ROOT / "configs" / "armstrong_5090.yaml")
@@ -2663,15 +2664,23 @@ class TestOmegaSpineIntegration(unittest.TestCase):
         self.assertFalse(cfg.omega.enable_conformal_epistemic)
         self.assertFalse(cfg.omega.enable_varentropy_deepconf)
 
-        # PEP 562 lazy exports across all 5 packages
-        self.assertIs(cortex_pkg.CaseDynamicKRouter, CaseDynamicKRouter)
-        self.assertIs(cortex_pkg.MacroBlockRecurrentDepthEngine, MacroBlockRecurrentDepthEngine)
-        self.assertIs(runtime_pkg.StreamingCognitiveParser, StreamingCognitiveParser)
-        self.assertIs(runtime_pkg.FrontierGraph, FrontierGraph)
+        # Feature Freeze (Issue 7.8): unvalidated Omega modules moved to armstrong.experimental, excluded from default package exports
+        import armstrong.experimental.case_dynamic_k as _cr
+        import armstrong.experimental.recurrent_depth as _rd
+        import armstrong.experimental.cognitive_grammar as _cg
+        import armstrong.experimental.frontier_graph as _fg
+        import armstrong.experimental.ephemeral_ttt as _et
+        import armstrong.experimental.azr_self_play as _az
+        import armstrong.experimental.cortical_plasticity as _cp
+
+        self.assertIs(_cr.CaseDynamicKRouter, CaseDynamicKRouter)
+        self.assertIs(_rd.MacroBlockRecurrentDepthEngine, MacroBlockRecurrentDepthEngine)
+        self.assertIs(_cg.StreamingCognitiveParser, StreamingCognitiveParser)
+        self.assertIs(_fg.FrontierGraph, FrontierGraph)
         self.assertIs(runtime_pkg.build_omega_solver_hooks, build_omega_solver_hooks)
-        self.assertIs(memory_pkg.EphemeralTaskLoRA, EphemeralTaskLoRA)
-        self.assertIs(sleep_pkg.NullSpaceSleepConsolidator, NullSpaceSleepConsolidator)
-        self.assertIs(training_pkg.AbsoluteZeroSelfPlayEngine, AbsoluteZeroSelfPlayEngine)
+        self.assertIs(_et.EphemeralTaskLoRA, EphemeralTaskLoRA)
+        self.assertIs(_cp.NullSpaceSleepConsolidator, NullSpaceSleepConsolidator)
+        self.assertIs(_az.AbsoluteZeroSelfPlayEngine, AbsoluteZeroSelfPlayEngine)
         with self.assertRaises(AttributeError):
             _ = cortex_pkg.non_existent_omega_symbol
 
@@ -3109,9 +3118,9 @@ class TestPhase3FrontierRsiEngine(unittest.TestCase):
         self.assertEqual(
             set(discovered.keys()),
             {
-                "src/armstrong/runtime/frontier_graph.py",
-                "src/armstrong/memory/ephemeral_ttt.py",
-                "src/armstrong/runtime/wildcard_mechanisms.py",
+                "src/armstrong/experimental/frontier_graph.py",
+                "src/armstrong/experimental/ephemeral_ttt.py",
+                "src/armstrong/experimental/wildcard_mechanisms.py",
             },
         )
         for rel, blocks in discovered.items():
@@ -3339,7 +3348,7 @@ class TestPhase3FrontierRsiEngine(unittest.TestCase):
         import sys
 
         # 1. Static AST compliance audit: ZERO time.sleep calls in evolve_engine.py & 10_overnight_frontier_rsi.py
-        for rel in ("src/armstrong/rsi/evolve_engine.py", "scripts/10_overnight_frontier_rsi.py"):
+        for rel in ("src/armstrong/rsi/experimental/evolve_engine.py", "scripts/10_overnight_frontier_rsi.py"):
             src = (REPO_ROOT / rel).read_text(encoding="utf-8")
             tree = _ast.parse(src, filename=rel)
             for node in _ast.walk(tree):

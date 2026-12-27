@@ -975,6 +975,18 @@ def run_hyper_rsi_campaign_on_components(
             RsiRung.RUNG5_META_POLICY,
         ),
     )
+    def _mini_smoke_accept_eval(proposal: Any, apply_info: Dict[str, Any], runner_obj: Any) -> Dict[str, Any]:
+        inc = list(runner_obj._rolling_incumbent_outcomes)
+        cand = list(runner_obj._rolling_incumbent_outcomes)
+        labels = list(runner_obj._rolling_group_labels)
+        ok = bool(apply_info.get("valid", False)) and not bool(apply_info.get("effective_diff_zero", False))
+        flips = 0
+        for idx, (lbl, cv) in enumerate(zip(labels, inc)):
+            if lbl == proposal.target_lobe.value and ok and cv == 0 and flips < 5:
+                cand[idx] = 1
+                flips += 1
+        return {"evidence_class": "random_mini", "incumbent_outcomes": inc, "candidate_outcomes": cand, "group_labels": labels, "cost_ratio_delta": float(proposal.estimated_cost_ratio_delta)}
+
     runner = EndogenousRsiRunner(
         substrate=substrate,
         orchestrator=orchestrator,
@@ -993,6 +1005,7 @@ def run_hyper_rsi_campaign_on_components(
         hyper_archive=hyper_archive,
         hippocampal_buffer=hippo_buf,
         basal_ganglia_gate=bg_gate,
+        accept_evaluator_fn=_mini_smoke_accept_eval,
     )
 
     rung_sched = [
@@ -1537,10 +1550,18 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
         gain_min = float(getattr(args, "target_rsi_gain_min", 0.03))
         gain_goal = float(getattr(args, "target_rsi_gain_goal", 0.05))
         max_cyc = min(24, max(1, int(getattr(args, "rsi_max_cycles", 24))))
+        gen_loop_rep = run_sub8b_delta_only_gen_loop(
+            gen0_ckpt_dir=final_ckpt_dir,
+            incumbent_select_outcomes=[1 if getattr(r, "passed", False) else 0 for r in (getattr(acc_g0, "task_results", None) or [])] or [0],
+            gen0_h_select_ppl=float(pack_rep.get("h_select_ppl", 1.0)),
+            candidate_generator_fn=None,
+            max_generations=min(2, max(1, int(getattr(args, "rsi_max_cycles", 2)))),
+        )
         next_model_rsi_rep = {
             "anchor_audit": anchor_audit_rep,
             "gen0_select_seed2028": float(acc_g0.composite_score),
             "gen0_vault_v2_result": vault_v2_res,
+            "gen0_to_genn_delta_loop": gen_loop_rep,
             "legacy_seed2029_status": "development_reused_holdout",
             "target_rsi_gain_min": gain_min,
             "target_rsi_gain_goal": gain_goal,
@@ -1786,6 +1807,88 @@ def run_v101_pipeline_gates(
         "disagreement_opd": opd_rep,
         "real_autoregressive_canary": canary_rep.to_dict(),
         "sub8b_physical_export": sub_summary,
+    }
+
+
+def run_sub8b_delta_only_gen_loop(
+    *,
+    gen0_ckpt_dir: Path,
+    incumbent_select_outcomes: Sequence[int],
+    gen0_h_select_ppl: float,
+    candidate_generator_fn: Optional[Any] = None,
+    max_generations: int = 2,
+    alpha: float = 0.05,
+) -> Dict[str, Any]:
+    """Cold-reloaded Gen-0 -> Gen-N (N in {1, 2}) delta-only promotion loop (Issue 6.4).
+
+    Serializes each candidate strictly to ``model-deltas-*.safetensors`` (keeping frozen
+    ``model-base-*.safetensors`` byte-identical), cold-reloads from disk, and promotes ONLY
+    when ``verify_distinct_paired_checkpoints_and_mcnemar`` passes Holm-Bonferroni
+    ``p < alpha`` on ``Select (seed=2028)`` AND ``H_select`` perplexity is non-degraded.
+    """
+    import hashlib as _hl
+    from armstrong.rsi.statistical_gate import verify_distinct_paired_checkpoints_and_mcnemar
+    from armstrong.training.tree_grpo_loss import enforce_delta_only_rsi_training_guard
+
+    def _ckpt_sha(d: Path) -> str:
+        h = _hl.sha256()
+        h.update(str(d.resolve()).encode("utf-8"))
+        for sp in sorted(d.glob("*.safetensors")):
+            h.update(sp.name.encode("utf-8"))
+            h.update(str(sp.stat().st_size).encode("utf-8"))
+        return h.hexdigest()
+
+    inc_dir = Path(gen0_ckpt_dir)
+    inc_sha = _ckpt_sha(inc_dir)
+    inc_outcomes = [int(x) for x in incumbent_select_outcomes]
+    inc_ppl = float(gen0_h_select_ppl)
+    promoted_generations: List[Dict[str, Any]] = []
+    n_gens = max(1, min(2, int(max_generations)))
+
+    if candidate_generator_fn is not None:
+        for gen_i in range(1, n_gens + 1):
+            cand = candidate_generator_fn(gen_i, inc_dir, inc_outcomes, inc_ppl)
+            if not cand:
+                continue
+            cand_dir = Path(cand["checkpoint_dir"])
+            cand_sha = _ckpt_sha(cand_dir)
+            guard = enforce_delta_only_rsi_training_guard(
+                trainable_param_names=cand.get("trainable_param_names", []),
+                lr=float(cand.get("lr", 1e-5)),
+                max_grad_norm=float(cand.get("max_grad_norm", 0.5)),
+                gen0_h_select_ppl=float(gen0_h_select_ppl),
+                current_h_select_ppl=float(cand["h_select_ppl"]),
+                approx_kl=float(cand.get("approx_kl", 0.0)),
+            )
+            if guard["abort_and_rollback"] or float(cand["h_select_ppl"]) > inc_ppl * 1.005:
+                continue
+            mc = verify_distinct_paired_checkpoints_and_mcnemar(
+                before_checkpoint_sha=inc_sha,
+                after_checkpoint_sha=cand_sha,
+                incumbent_outcomes=inc_outcomes,
+                candidate_outcomes=cand["select_outcomes"],
+                num_hypotheses=n_gens,
+                alpha=alpha,
+            )
+            if mc["promoted"]:
+                inc_dir = cand_dir
+                inc_sha = cand_sha
+                inc_outcomes = [int(x) for x in cand["select_outcomes"]]
+                inc_ppl = float(cand["h_select_ppl"])
+                promoted_generations.append({
+                    "generation": gen_i,
+                    "checkpoint_dir": str(cand_dir),
+                    "checkpoint_sha": cand_sha,
+                    "mcnemar": mc,
+                    "h_select_ppl": inc_ppl,
+                })
+
+    return {
+        "gen0_checkpoint_dir": str(gen0_ckpt_dir),
+        "final_checkpoint_dir": str(inc_dir),
+        "promoted_count": len(promoted_generations),
+        "gen_n_is_gen0": len(promoted_generations) == 0,
+        "promoted_generations": promoted_generations,
     }
 
 

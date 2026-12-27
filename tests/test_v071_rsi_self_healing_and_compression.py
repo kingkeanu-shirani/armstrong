@@ -111,6 +111,8 @@ def test_phase1_rolling_incumbent_errorbook_rotation_and_noop_disqualification(t
         seed=2027, num_layers=4, num_experts=16, hidden_size=32, moe_intermediate_size=16,
         shared_expert_intermediate_size=16, vocab_size=64, ledger_dir=tmp_path, calibration_seed=1969,
     )
+    from tests._synthetic_accept_eval import make_unit_test_random_mini_accept_evaluator
+
     runner = EndogenousRsiRunner(
         substrate=bundle.substrate,
         orchestrator=bundle.orchestrator,
@@ -123,6 +125,7 @@ def test_phase1_rolling_incumbent_errorbook_rotation_and_noop_disqualification(t
         cfg=EndogenousRsiConfig(num_generations=3, candidates_per_generation=2, seed=2027, calibration_seed=1969),
         d_reason_inputs=bundle.d_reason_inputs,
         probe_inputs_by_lobe=bundle.probe_inputs_by_lobe,
+        accept_evaluator_fn=make_unit_test_random_mini_accept_evaluator(),
     )
 
     # 1. Zero-step no-op proposal MUST be disqualified during Screen
@@ -189,10 +192,9 @@ def test_phase1_script09_d_reason_budget_and_script12_circuit_breakers(tmp_path:
     assert p09.returncode == 0, p09.stderr[-1500:]
     r09 = json.loads((out09 / "real_weight_proof2_report.json").read_text(encoding="utf-8"))
     assert r09["reason_max_new_tokens"] >= 128
-    assert r09["neuromorphic_tool_pruned"]["D_reason"] > 0.0
+    # Issue 2.1/2.3: Untrained random synthetic model MUST score 0.0 (no <obs> or stem-overlap credit)
+    assert r09["neuromorphic_tool_pruned"]["D_reason"] == 0.0
     assert r09["ghost_alarm_metrics"]["reason_false_alarm_rate"] <= 0.10
-    assert r09["overall_passed"] is True
-    assert 0.0 < r09["proof2_composite_score"] <= 1.0
 
     # Script 12 Stage-1 & Stage-2 circuit breakers
     from armstrong.training.moe_rlvr_stabilizer import MoeRlvrStabilizer

@@ -350,9 +350,9 @@ class TestRunPodCloudDriver(unittest.TestCase):
                 )
             self.assertEqual(state4["calls"], [])
 
-            # 6. Oversized > 5.30 GB remote checkpoint fails & deletes pod
+            # 6. Oversized > 5.50 GB remote checkpoint fails & deletes pod
             rp5, state5 = self._make_mock_runpod([])
-            with self.assertRaisesRegex(RuntimeError, "exceeded 5.3 GB"):
+            with self.assertRaisesRegex(RuntimeError, "exceeded 5.5 GB"):
                 self.s20.run_cloud_driver(
                     output_dir=out,
                     env={},

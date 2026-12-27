@@ -490,16 +490,24 @@ class TreeGrpoLoss(nn.Module):
         denom = effective_mask.to(dtype=dtype).sum().clamp_min(1.0)
         policy_loss = masked_policy_loss.sum() / denom
 
-        # Unbiased Schulman k3 KL penalty against reference policy: exp(ref - cur) - (ref - cur) - 1
-        log_ref_minus_cur = (safe_ref_log_probs - safe_log_probs).clamp(-20.0, 20.0)
-        per_token_kl = torch.exp(log_ref_minus_cur) - log_ref_minus_cur - 1.0
+        # Unclamped smooth KL penalty against reference policy (Audit Issue 4.9):
+        # Never flat-clamps log_ref_minus_cur at +-20 (which killed restoring gradients on diverged tokens!).
+        # For d <= 12.0: exact Schulman k3 = exp(d) - d - 1 (already finite and strictly convex for all d < 0).
+        # For d > 12.0: finite C^1 linear-quadratic continuation preserving strong non-zero restoring gradient.
+        raw_d = safe_ref_log_probs - safe_log_probs
+        d_cap = 12.0
+        excess = (raw_d - d_cap).clamp_min(0.0)
+        d_exp = torch.minimum(raw_d, torch.full_like(raw_d, d_cap))
+        per_token_kl = (torch.exp(d_exp) - d_exp - 1.0) + (100.0 * excess + 0.5 * excess.pow(2))
         masked_kl = torch.where(effective_mask, per_token_kl, zero)
         kl_loss = masked_kl.sum() / denom
 
-        # Approx KL against old rollout policy (k3 estimator) for logging/monitoring
+        # Approx KL against old rollout policy (k3 estimator with smooth overflow tail)
         with torch.no_grad():
-            log_old_minus_cur = (safe_old_log_probs - safe_log_probs).clamp(-20.0, 20.0)
-            per_token_approx_kl = torch.exp(log_old_minus_cur) - log_old_minus_cur - 1.0
+            raw_old_d = safe_old_log_probs - safe_log_probs
+            old_excess = (raw_old_d - d_cap).clamp_min(0.0)
+            old_d_exp = torch.minimum(raw_old_d, torch.full_like(raw_old_d, d_cap))
+            per_token_approx_kl = (torch.exp(old_d_exp) - old_d_exp - 1.0) + (100.0 * old_excess + 0.5 * old_excess.pow(2))
             approx_kl = torch.where(effective_mask, per_token_approx_kl, zero).sum() / denom
             clipped = ((ratio - 1.0).abs() > self.clip_eps).to(dtype=dtype)
             clip_fraction = torch.where(effective_mask, clipped, zero).sum() / denom
@@ -810,4 +818,50 @@ def configure_qwen35_moe_checkpointing(
         "skipped_experts": skipped_experts,
         "wrapped_mixers": wrapped_mixers,
         "use_reentrant": bool(use_reentrant),
+    }
+
+
+_DELTA_TRAINABLE_TOKENS = ("delta_a", "delta_b", "lora_a", "lora_b", "eora_", ".adapter_")
+
+
+def enforce_delta_only_rsi_training_guard(
+    *,
+    trainable_param_names: Sequence[str],
+    lr: float,
+    max_grad_norm: float,
+    gen0_h_select_ppl: float,
+    current_h_select_ppl: float,
+    approx_kl: float,
+    max_lr: float = 2e-5,
+    max_grad_clip: float = 0.5,
+    max_ppl_rise_ratio: float = 1.05,
+    max_approx_kl: float = 0.05,
+) -> Dict[str, Any]:
+    """Enforces Audit Issue 4.9 online delta-only stability & immediate H_select PPL/KL rollback."""
+    reasons: List[str] = []
+    non_delta = [
+        n for n in trainable_param_names
+        if not any(tok in str(n).lower() for tok in _DELTA_TRAINABLE_TOKENS)
+    ]
+    if non_delta:
+        reasons.append(f"non_delta_trainable_params:{len(non_delta)}")
+    if not trainable_param_names:
+        reasons.append("empty_trainable_params")
+    if float(lr) > float(max_lr) + 1e-12:
+        reasons.append(f"lr={lr}>{max_lr}")
+    if float(max_grad_norm) > float(max_grad_clip) + 1e-12:
+        reasons.append(f"max_grad_norm={max_grad_norm}>{max_grad_clip}")
+    if (not math.isfinite(current_h_select_ppl)) or current_h_select_ppl > float(gen0_h_select_ppl) * float(max_ppl_rise_ratio):
+        reasons.append(
+            f"h_select_ppl_degraded:{current_h_select_ppl:.4f}>{float(gen0_h_select_ppl) * float(max_ppl_rise_ratio):.4f}"
+        )
+    if (not math.isfinite(approx_kl)) or float(approx_kl) > float(max_approx_kl):
+        reasons.append(f"approx_kl={approx_kl}>{max_approx_kl}")
+    return {
+        "abort_and_rollback": bool(reasons),
+        "reasons": reasons,
+        "non_delta_violations": non_delta,
+        "ppl_ratio_vs_gen0": round(float(current_h_select_ppl) / max(float(gen0_h_select_ppl), 1e-9), 6)
+        if math.isfinite(current_h_select_ppl)
+        else float("inf"),
     }
