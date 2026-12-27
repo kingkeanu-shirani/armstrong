@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+echo "[pre-push] Running Project Armstrong clean-clone verification gate..."
+bash "${REPO_ROOT}/scripts/verify_clean_clone.sh"

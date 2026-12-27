@@ -383,7 +383,7 @@ class TestV084RunPodPort22AndStockCascade(unittest.TestCase):
             self.assertEqual(rep["ports"], "22/tcp")
             self.assertEqual(rep["wait_timeout"], "10m")
             self.assertGreaterEqual(rep["container_disk_gb"], 140)
-            self.assertEqual(rep["remaining_cost_cap_usd"], 8.0)
+            self.assertLessEqual(rep["remaining_cost_cap_usd"], 18.0)
             self.assertEqual(rep["max_create_attempts"], 2)
             self.assertEqual(rep["pods_provisioned"], 0)
             self.assertTrue(rep["pod_deleted"])

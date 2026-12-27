@@ -1,0 +1,28 @@
+{
+  "generated_utc": "2026-12-27T11:48:23Z",
+  "evidence_class": "solver_or_simulation",
+  "actual_param_count": 0,
+  "sample_size_n": 0,
+  "token_cap": 0,
+  "historical_solver_and_gaussian_evidence_class": "solver_or_simulation",
+  "deprecated_hf_repos": {
+    "beyblado5/armstrong-18b-a3b-brodmann-v070-rsi": "DEPRECATED_DIVERGED_STAGE2 (SFT 3.01 -> 10.96, RLVR approx_kl=4.38e8, grad_norm=60257.6)"
+  },
+  "quarantined_synthetic_h100_anchor_files": [
+    "artifacts/h100_anchor/DEPRECATED_SYNTHETIC_CPU_SMOKE_ghost_auroc_report.json",
+    "artifacts/h100_anchor/DEPRECATED_SYNTHETIC_CPU_SMOKE_real_weight_proof2_report.json",
+    "artifacts/h100_anchor/DEPRECATED_SYNTHETIC_CPU_SMOKE_calibrated_ghost_thresholds.json"
+  ],
+  "historical_cloud_spend_usd_lower_bound": 3.21,
+  "spend_breakdown": [
+    "~$2.93 USD: v0.7.0 H100 Stage-1/Stage-2 RSI Connectome run (9414cf2)",
+    "$0.2768 USD: 2026-12-26 failed RunPod preflight/boot pods",
+    "Unrecorded additional spend: 2026-12-24 Phase-2 surgery & CHAP profiling H100 pod (exact bill not archived locally; total historical spend >= $3.21 USD)"
+  ],
+  "withdrawn_claims": [
+    "~18B / 40-50% excised on Brodmann (actual header-verified Brodmann = 22.895B / 36.3% excised; Uniform128 = 19.835B / 44.8% excised)",
+    "4.19 GiB / 3.97 GiB '22B' bit-packed sizes (assumed unperformed 42% expert cut; unpruned-22.895B projections are 5.90 GiB / 5.58 GiB)",
+    "6.145B / 2.27 GiB (5.85B / 2.22 GiB) model claims (formula self-check; unimplemented 878M ViT/MTP cuts)",
+    "RTX 5090 262K NVFP4 runtime, cluster veRL/EP training, stock-runtime compatibility of custom laminar/packed config.json, and untested vLLM serving"
+  ]
+}

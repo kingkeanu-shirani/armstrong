@@ -56,7 +56,7 @@ from armstrong.cortex.compression_resilience import (
     DEFAULT_PACK_GROUP_SIZE,
     VALID_PACK_FORMATS,
 )
-from armstrong.cortex.connectome_3d import Connectome3DTopology
+from armstrong.experimental.connectome_3d import Connectome3DTopology
 from armstrong.cortex.local_anchor_loader import (
     build_wake_micro_bootstrap_corpus,
     probe_local_pretrained_anchors,
@@ -90,8 +90,8 @@ from armstrong.rsi.ring0_evaluator import (
     audit_ring1_tree,
     verify_integrity,
 )
-from armstrong.science.experimental_discovery_lab import run_experiment_1_astrocyte_switchboard
-from armstrong.sleep.cortical_plasticity import NullSpaceSleepConsolidator
+from armstrong.experimental.experimental_discovery_lab import run_experiment_1_astrocyte_switchboard
+from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 from armstrong.subcortical.acc_ghost_monitor import AlarmKind, NociceptiveAlarm
 from armstrong.subcortical.amygdala_salience import AmygdalaSalienceMonitor
 from armstrong.subcortical.basal_ganglia_gate import BasalGangliaGate, BasalGangliaGateConfig

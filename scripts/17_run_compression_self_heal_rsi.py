@@ -59,7 +59,7 @@ from armstrong.cortex.compression_resilience import (
     capture_pre_compression_reference,
     heal_compressed_moe_and_mtp,
 )
-from armstrong.cortex.connectome_3d import (
+from armstrong.experimental.connectome_3d import (
     PLASTIC_LOBES,
     Connectome3DTopology,
     FunctionalLobe,
@@ -67,7 +67,7 @@ from armstrong.cortex.connectome_3d import (
     ThalamicGainMode,
     ThalamicReticularController,
 )
-from armstrong.cortex.matryoshka_slicing import MatryoshkaSliceRuntime, MatryoshkaSliceTier
+from armstrong.experimental.matryoshka_slicing import MatryoshkaSliceRuntime, MatryoshkaSliceTier
 from armstrong.cortex.ridge_compensation import (
     ClosedFormRidgeCompensator,
     RidgeCompensationConfig,
@@ -89,8 +89,8 @@ from armstrong.rsi.endogenous_rsi_runner import (
     topology_to_lobe_map,
 )
 from armstrong.rsi.error_book import ErrorBook
-from armstrong.rsi.evolve_engine import EvolveBlockParser
-from armstrong.rsi.meta_ignition import MetaRsiGenome, build_miniature_qwen35_12l_32e
+from armstrong.rsi.experimental.evolve_engine import EvolveBlockParser
+from armstrong.rsi.experimental.meta_ignition import MetaRsiGenome, build_miniature_qwen35_12l_32e
 from armstrong.rsi.ring0_evaluator import Ring0Evaluator, audit_ring1_tree
 from armstrong.rsi.statistical_gate import (
     ACCEPT_SEED,
@@ -104,8 +104,8 @@ from armstrong.rsi.statistical_gate import (
     verify_four_split_zero_overlap,
 )
 from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator
-from armstrong.runtime.venn_abers_calibration import InductiveVennAbersCalibrator
-from armstrong.sleep.cortical_plasticity import NullSpaceSleepConsolidator
+from armstrong.experimental.venn_abers_calibration import InductiveVennAbersCalibrator
+from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 from armstrong.subcortical.acc_ghost_monitor import (
     AccGhostMonitor,
     AlarmKind,

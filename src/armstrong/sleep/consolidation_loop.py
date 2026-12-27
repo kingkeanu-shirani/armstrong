@@ -6,7 +6,7 @@ import torch.nn as nn
 
 from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
 from armstrong.memory.hipporag_graph import HippoConsolidationReport, HippoRagMemory, KnowledgeTriple
-from armstrong.sleep.cortical_plasticity import (
+from armstrong.experimental.cortical_plasticity import (
     HomeostaticSvdMitosis,
     MemoryRoutingController,
     MitosisReport,

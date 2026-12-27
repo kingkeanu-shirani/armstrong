@@ -18,14 +18,14 @@ from armstrong.cortex.compression_resilience import (
     HybridMoeMixedPrecisionCompressor,
     apply_progressive_skill_crystallization_prune,
 )
-from armstrong.cortex.connectome_3d import Connectome3DTopology, ThalamicGainMode
-from armstrong.cortex.prefrontal_world_model import PrefrontalWorldModel
-from armstrong.cortex.recurrent_depth import MacroBlockRecurrentDepthEngine
+from armstrong.experimental.connectome_3d import Connectome3DTopology, ThalamicGainMode
+from armstrong.experimental.prefrontal_world_model import PrefrontalWorldModel
+from armstrong.experimental.recurrent_depth import MacroBlockRecurrentDepthEngine
 from armstrong.rsi.agi_gauntlet import InteractiveFrontierEnv, _generate_env_task
-from armstrong.rsi.meta_ignition import build_miniature_qwen35_12l_32e
+from armstrong.rsi.experimental.meta_ignition import build_miniature_qwen35_12l_32e
 from armstrong.rsi.public_agi_benchmarks import _apply_arc_pipeline
 from armstrong.rsi.ring0_evaluator import RING0_PROTECTED_FILES, audit_ring1_tree, verify_integrity
-from armstrong.runtime.frontier_graph import FrontierGraph
+from armstrong.experimental.frontier_graph import FrontierGraph
 from armstrong.runtime.orchestrator import build_omega_solver_hooks
 from armstrong.subcortical.basal_ganglia_gate import BasalGangliaGate, BasalGangliaGateConfig
 from armstrong.subcortical.hippocampal_consolidation import (

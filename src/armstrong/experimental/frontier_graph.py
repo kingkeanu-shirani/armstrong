@@ -186,7 +186,7 @@ class FrontierGraph:
         if prefrontal_world_model is not None:
             self.world_model: Optional[Any] = prefrontal_world_model
         elif self.enable_world_model_d2:
-            from armstrong.cortex.prefrontal_world_model import PrefrontalWorldModel
+            from armstrong.experimental.prefrontal_world_model import PrefrontalWorldModel
 
             self.world_model = PrefrontalWorldModel(latent_dim=16, rollout_horizon=2)
         else:

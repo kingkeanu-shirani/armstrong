@@ -33,7 +33,7 @@ _SRC_DIR = REPO_ROOT / "src"
 if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from armstrong.cortex.recurrent_depth import assert_no_moe_expert_checkpointing
+from armstrong.experimental.recurrent_depth import assert_no_moe_expert_checkpointing
 from armstrong.cortex.substrate import CorticalSubstrate
 from armstrong.training.tree_grpo_loss import configure_qwen35_moe_checkpointing
 
@@ -354,14 +354,14 @@ def test_endogenous_rsi_cpu_offloaded_snapshots_and_sentinel_mute_preservation(t
 def _run_endogenous_rsi_cpu_offloaded_snapshots_and_sentinel_mute_preservation(tmp_path: Path) -> None:
     from armstrong.config import ArmstrongConfig, SubstrateConfig
     from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
-    from armstrong.cortex.connectome_3d import (
+    from armstrong.experimental.connectome_3d import (
         Connectome3DTopology,
         FunctionalLobe,
         ThalamicGainConfig,
         ThalamicGainMode,
         ThalamicReticularController,
     )
-    from armstrong.cortex.matryoshka_slicing import MatryoshkaSliceRuntime
+    from armstrong.experimental.matryoshka_slicing import MatryoshkaSliceRuntime
     from armstrong.cortex.ridge_compensation import ClosedFormRidgeCompensator, RidgeCompensationConfig
     from armstrong.cortex.substrate import SyntheticQwen36MoE
     from armstrong.rsi.endogenous_rsi_runner import (
@@ -372,7 +372,7 @@ def _run_endogenous_rsi_cpu_offloaded_snapshots_and_sentinel_mute_preservation(t
     )
     from armstrong.rsi.error_book import ErrorBook
     from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator
-    from armstrong.sleep.cortical_plasticity import NullSpaceSleepConsolidator
+    from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 
     sub_cfg = SubstrateConfig(
         num_hidden_layers=4,

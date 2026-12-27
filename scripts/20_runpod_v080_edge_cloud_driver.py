@@ -49,8 +49,9 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SOURCE_REPO = "beyblado5/armstrong-18b-a3b-brodmann-v070-rsi"
-DEFAULT_TARGET_REPO = "beyblado5/armstrong-18b-a3b-brodmann-v080-edge-2p5b"
+DEFAULT_SOURCE_REPO = "Qwen/Qwen3.6-35B-A3B"
+DEFAULT_TARGET_REPO = "beyblado5/armstrong-qwen3.6-sub8b"
+DEPRECATED_DIVERGED_ANCHOR = "beyblado5/armstrong-18b-a3b-brodmann-v070-rsi"
 DEFAULT_GPU_TYPE = "NVIDIA A100-SXM4-80GB"
 DEFAULT_GPU_CASCADE: Tuple[Tuple[str, float], ...] = (
     ("NVIDIA A100-SXM4-80GB", 2.19),
@@ -63,19 +64,21 @@ DEFAULT_RUNPOD_IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
 DEFAULT_RUNPOD_PORTS = "22/tcp"
 DEFAULT_WAIT_TIMEOUT = "10m"
 DEFAULT_SSH_READY_TIMEOUT_SEC = 480
-DEFAULT_RUNTIME_COST_CAP_USD = 8.00
-DEFAULT_REMAINING_COST_CAP_USD = 8.00
+DEFAULT_RUNTIME_COST_CAP_USD = 15.00
+DEFAULT_REMAINING_COST_CAP_USD = 15.00
 DEFAULT_MAX_CREATE_ATTEMPTS = 2
 DEFAULT_CREATE_SUB8B_NEXT_MODEL = False
 DEFAULT_TARGET_RSI_GAIN_MIN = 0.03
 DEFAULT_TARGET_RSI_GAIN_GOAL = 0.05
 DEFAULT_RSI_MAX_CYCLES = 24
 DEFAULT_MIN_CONTAINER_DISK_GB = 140
-DEFAULT_MAX_CHECKPOINT_GB = 5.30
-DEFAULT_MAX_CHECKPOINT_GB_DECIMAL = 5.00
+DEFAULT_MAX_CHECKPOINT_GB = 5.50
+DEFAULT_MAX_CHECKPOINT_GB_DECIMAL = 5.50
+DEFAULT_SEALED_VAULT_V2_DIR = Path.home() / ".local/share/armstrong_sealed_vault_v2"
+DEFAULT_VAULT_V2_SALTED_MANIFEST = _REPO_ROOT / "artifacts/provenance/vault_v2_salted_manifest.json"
 DEFAULT_HF_PRIVATE_QUOTA_GB = 100.0
 DEFAULT_NVME_CACHE_DIR = "/tmp/hf_nvme"
-DEFAULT_NVME_GB = 150
+DEFAULT_NVME_GB = 180
 DEFAULT_MIN_THROUGHPUT_MB_S = 45.0
 DEFAULT_MAX_REPORT_BYTES = 5 * 1024 * 1024  # 5 MB strict bus hygiene
 DEFAULT_TASK_ID = "TASK-20261225-02B"
@@ -860,7 +863,21 @@ def build_remote_execution_script(
             "f=open(d,'wb'); [f.write(data) for _ in range(16)]; f.flush(); os.fsync(f.fileno()); f.close(); "
             "dt=max(time.time()-s,1e-6); mb=1024.0/dt; os.remove(d); print(f'DISK_MB_S={mb:.2f}'); "
             f"assert mb >= {min_throughput_mb_s}, f'NVMe throughput too low: {{mb:.2f}} MB/s'\"",
-            # Pull source v0.7.0 checkpoint (pre-airgap)
+            # Verify Ring-0 manifest inside git bundle AND sealed VAULT_V2 SHA-256 BEFORE any weight download (Issues 6.1, 4.7)
+            "python3 -c \"from pathlib import Path; from armstrong.rsi.ring0_evaluator import verify_integrity; "
+            "m=Path('artifacts/ring0_sha256_manifest.json'); assert m.is_file(), 'Missing artifacts/ring0_sha256_manifest.json in git bundle'; "
+            "verify_integrity(m, repo_root=Path('.')); print('REMOTE_RING0_OK')\"",
+            "python3 -c \"import hashlib, json; from pathlib import Path; "
+            "mf=Path('artifacts/provenance/vault_v2_salted_manifest.json'); "
+            "vdir=Path('/root/.local/share/armstrong_sealed_vault_v2'); "
+            "assert mf.is_file(), 'Missing vault_v2_salted_manifest.json'; "
+            "spec=json.loads(mf.read_text(encoding='utf-8')); salt=str(spec.get('salt','')); "
+            "for part, expected in spec.get('partitions', {}).items(): "
+            "  p=vdir / expected['filename']; assert p.is_file(), f'Missing sealed VAULT_V2 partition: {p}'; "
+            "  got=hashlib.sha256((salt + p.read_text(encoding='utf-8')).encode('utf-8')).hexdigest(); "
+            "  assert got == expected['salted_sha256'], f'VAULT_V2 SHA-256 mismatch on {part}'; "
+            "print('REMOTE_VAULT_V2_SHA256_OK')\"",
+            # Pull clean source checkpoint (pre-airgap)
             f"python3 -c \"import os; from huggingface_hub import snapshot_download; "
             f"snapshot_download('{source_repo}', local_dir='/tmp/armstrong_v070_src', token=os.environ.get('HF_TOKEN'))\"",
             # Execute scripts/18 end-to-end strictly air-gapped with Option A physical uint8 bitpack export

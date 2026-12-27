@@ -28,7 +28,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from armstrong.runtime.tree_search import clone_past_key_values
+from armstrong.experimental.tree_search import clone_past_key_values
 
 
 _DUAL_SCHEMA_LIST_ATTRS: Tuple[str, ...] = (

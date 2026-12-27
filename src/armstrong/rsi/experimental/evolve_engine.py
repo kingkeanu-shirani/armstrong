@@ -1671,7 +1671,7 @@ def _make_formal_z3_solver(
     if not enable_z3_all and not verify_hoare:
         return None
 
-    from armstrong.runtime.wildcard_mechanisms import Z3HoudiniFormalSolver
+    from armstrong.experimental.wildcard_mechanisms import Z3HoudiniFormalSolver
 
     houdini = Z3HoudiniFormalSolver(
         z3_timeout_ms=int(z3_timeout_ms),
@@ -1694,9 +1694,9 @@ def _make_formal_z3_solver(
 
 def build_solver_from_genome(genome: Dict[str, Any]) -> ArmstrongGauntletSolver:
     """Instantiates an ``ArmstrongGauntletSolver`` parameterized by an evolution genome."""
-    from armstrong.memory.ephemeral_ttt import GridRuleSymmetrySolver
-    from armstrong.runtime.frontier_graph import FrontierGraph
-    from armstrong.runtime.wildcard_mechanisms import build_wildcard_solver_bundle
+    from armstrong.experimental.ephemeral_ttt import GridRuleSymmetrySolver
+    from armstrong.experimental.frontier_graph import FrontierGraph
+    from armstrong.experimental.wildcard_mechanisms import build_wildcard_solver_bundle
 
     arc_hook = GridRuleSymmetrySolver(
         use_perspective_consensus=bool(genome.get("arc_use_perspective_consensus", True)),

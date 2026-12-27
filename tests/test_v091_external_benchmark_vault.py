@@ -37,7 +37,7 @@ from armstrong.rsi.external_benchmark_vault import (
     verify_external_dataset_provenance,
     verify_external_six_seed_zero_overlap,
 )
-from armstrong.rsi.meta_ignition import build_miniature_qwen35_12l_32e
+from armstrong.rsi.experimental.meta_ignition import build_miniature_qwen35_12l_32e
 from armstrong.rsi.public_agi_benchmarks import PublicAgiSolver
 from armstrong.rsi.real_token_canary import ByteTokenCodec, RealAutoregressivePublicSolver
 from armstrong.rsi.ring0_evaluator import RING0_PROTECTED_FILES, audit_ring1_tree, verify_integrity

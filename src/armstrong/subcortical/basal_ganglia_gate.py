@@ -23,8 +23,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from armstrong.cortex.connectome_3d import ThalamicGainMode, ThalamicReticularController
-from armstrong.cortex.matryoshka_slicing import MatryoshkaSliceTier
+from armstrong.experimental.connectome_3d import ThalamicGainMode, ThalamicReticularController
+from armstrong.experimental.matryoshka_slicing import MatryoshkaSliceTier
 from armstrong.subcortical.acc_ghost_monitor import AlarmKind, NociceptiveAlarm
 from armstrong.subcortical.basal_router import ActionMode, BasalGangliaRouter, RoutingAction
 from armstrong.subcortical.mtp_free_energy import ComputeRegime, FreeEnergyReading

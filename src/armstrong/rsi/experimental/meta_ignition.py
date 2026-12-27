@@ -46,7 +46,7 @@ from transformers.models.qwen3_5_moe import Qwen3_5MoeForCausalLM, Qwen3_5MoeTex
 
 from armstrong.config import ArmstrongConfig, OmegaConfig, SubstrateConfig
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
-from armstrong.cortex.connectome_3d import (
+from armstrong.experimental.connectome_3d import (
     PLASTIC_LOBES,
     Connectome3DTopology,
     FunctionalLobe,
@@ -55,7 +55,7 @@ from armstrong.cortex.connectome_3d import (
     ThalamicReticularController,
     measure_cross_lobe_drift,
 )
-from armstrong.cortex.matryoshka_slicing import (
+from armstrong.experimental.matryoshka_slicing import (
     MatryoshkaSliceRuntime,
     MatryoshkaSliceTier,
 )
@@ -80,14 +80,14 @@ from armstrong.rsi.endogenous_rsi_runner import (
     topology_to_lobe_map,
 )
 from armstrong.rsi.error_book import ErrorBook
-from armstrong.rsi.evolve_engine import MetaOperatorBandit
+from armstrong.rsi.experimental.evolve_engine import MetaOperatorBandit
 from armstrong.rsi.statistical_gate import (
     ACCEPT_SEED,
     McNemarMidPResult,
     mcnemar_mid_p_one_sided,
 )
 from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator
-from armstrong.sleep.cortical_plasticity import NullSpaceSleepConsolidator
+from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 
 META_IGNITION_OPERATORS: Tuple[str, ...] = (
     "mutate_trn_gain",

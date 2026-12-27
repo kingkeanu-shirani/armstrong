@@ -41,8 +41,8 @@ import torch.nn.functional as F
 from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
 from armstrong.cerebellum.skill_compiler import CerebellarSkillCompiler
 from armstrong.cortex.compression_resilience import fwht_blockwise, ifwht_blockwise
-from armstrong.cortex.prefrontal_world_model import PrefrontalWorldModel
-from armstrong.sleep.cortical_plasticity import NullSpaceSleepConsolidator
+from armstrong.experimental.prefrontal_world_model import PrefrontalWorldModel
+from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 from armstrong.subcortical.astrocyte_switchboard import (
     AstrocyteConfig,
     AstrocyteContextualSwitchboard,

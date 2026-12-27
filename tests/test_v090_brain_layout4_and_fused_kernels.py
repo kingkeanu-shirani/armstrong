@@ -18,7 +18,7 @@ from armstrong.cortex.fused_bitpack_kernels import (
     unpack_active_expert_slice_lut,
     unpack_tensor_lut,
 )
-from armstrong.cortex.recurrent_depth import MacroBlockRecurrentDepthEngine
+from armstrong.experimental.recurrent_depth import MacroBlockRecurrentDepthEngine
 from armstrong.cortex.state_and_kv_quant import (
     GdnLrbBdrStateQuantizer,
     NextnMtpDraftKVCache,
@@ -32,7 +32,7 @@ from armstrong.cortex.substrate import CorticalSubstrate, SyntheticQwen36MoE
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
 from armstrong.runtime.live_decoder import ArmstrongLiveDecoder
 from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator
-from armstrong.science.experimental_discovery_lab import run_experiment_1_astrocyte_switchboard
+from armstrong.experimental.experimental_discovery_lab import run_experiment_1_astrocyte_switchboard
 from armstrong.subcortical.acc_ghost_monitor import AlarmKind, NociceptiveAlarm
 from armstrong.subcortical.amygdala_salience import AmygdalaSalienceMonitor
 from armstrong.subcortical.astrocyte_switchboard import AstrocyteConfig, AstrocyteContextualSwitchboard

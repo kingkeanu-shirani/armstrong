@@ -40,7 +40,7 @@ from armstrong.cortex.sub8b_merger import (
     compute_sub8b_parameter_budget,
 )
 from armstrong.rsi.disagreement_opd import run_disagreement_opd_verification_step
-from armstrong.rsi.meta_ignition import build_miniature_qwen35_12l_32e
+from armstrong.rsi.experimental.meta_ignition import build_miniature_qwen35_12l_32e
 from armstrong.rsi.real_token_canary import run_untrained_random_model_canary
 from armstrong.rsi.ring0_evaluator import RING0_PROTECTED_FILES, audit_ring1_tree, verify_integrity
 

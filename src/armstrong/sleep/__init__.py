@@ -7,18 +7,6 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "SleepConsolidationDaemon": (".consolidation_loop", "SleepConsolidationDaemon"),
     "EpisodeRecord": (".consolidation_loop", "EpisodeRecord"),
     "SleepCycleReport": (".consolidation_loop", "SleepCycleReport"),
-    "MemoryTimescale": (".cortical_plasticity", "MemoryTimescale"),
-    "HebbianRouterEligibility": (".cortical_plasticity", "HebbianRouterEligibility"),
-    "StemCellSlotState": (".cortical_plasticity", "StemCellSlotState"),
-    "StemCellWakeResult": (".cortical_plasticity", "StemCellWakeResult"),
-    "NascentStemCellLoRAPool": (".cortical_plasticity", "NascentStemCellLoRAPool"),
-    "MemoryRoutingDecision": (".cortical_plasticity", "MemoryRoutingDecision"),
-    "MemoryRoutingController": (".cortical_plasticity", "MemoryRoutingController"),
-    "SleepReplayTrace": (".cortical_plasticity", "SleepReplayTrace"),
-    "NullSpaceLtpReport": (".cortical_plasticity", "NullSpaceLtpReport"),
-    "NullSpaceSleepConsolidator": (".cortical_plasticity", "NullSpaceSleepConsolidator"),
-    "MitosisReport": (".cortical_plasticity", "MitosisReport"),
-    "HomeostaticSvdMitosis": (".cortical_plasticity", "HomeostaticSvdMitosis"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())

@@ -15,7 +15,7 @@ import unittest
 import torch
 
 import armstrong
-from armstrong.serving import (
+from armstrong.experimental.vllm_plugin import (
     ArmstrongGhostLogitsProcessor,
     GhostSlotState,
     VLLM_AVAILABLE,
@@ -24,7 +24,7 @@ from armstrong.serving import (
     load_vllm_ghost_thresholds,
     resolve_vllm_plugin_entrypoint,
 )
-from armstrong.serving.vllm_plugin import (
+from armstrong.experimental.vllm_plugin import (
     DEFAULT_ENTROPY_THRESHOLD,
     DEFAULT_KL_THRESHOLD,
     DEFAULT_TAU_CALC,
@@ -169,7 +169,10 @@ def _peaked_logits(batch_size: int, vocab_size: int = 64, peak_token: int = 5, p
 class TestVllmGhostLogitsProcessor(unittest.TestCase):
     def test_cpu_only_import_metadata_entrypoint_and_vllm_ctor_contract(self):
         # 1. Version and CPU-only runtime state
-        self.assertGreaterEqual(tuple(int(p) for p in armstrong.__version__.split(".")[:3]), (0, 3, 8))
+        import re
+        m_ver = re.match(r"(\d+)\.(\d+)\.(\d+)", armstrong.__version__)
+        self.assertIsNotNone(m_ver, f"Unparseable version: {armstrong.__version__}")
+        self.assertGreaterEqual(tuple(int(g) for g in m_ver.groups()), (0, 3, 8))
         self.assertFalse(VLLM_AVAILABLE)
         self.assertIs(VllmLogitsProcessorBase, VllmV1LogitsProcessorBase)
         self.assertFalse(ArmstrongGhostLogitsProcessor.is_argmax_invariant())
@@ -185,7 +188,7 @@ class TestVllmGhostLogitsProcessor(unittest.TestCase):
         ep_info = resolve_vllm_plugin_entrypoint()
         self.assertEqual(ep_info["group"], "vllm.logits_processors")
         self.assertEqual(ep_info["name"], "armstrong_ghost")
-        self.assertEqual(ep_info["value"], "armstrong.serving.vllm_plugin:ArmstrongGhostLogitsProcessor")
+        self.assertEqual(ep_info["value"], "armstrong.experimental.vllm_plugin:ArmstrongGhostLogitsProcessor")
         self.assertIs(ep_info["processor_cls"], ArmstrongGhostLogitsProcessor)
         self.assertIs(ep_info["base_cls"], VllmV1LogitsProcessorBase)
         self.assertFalse(ep_info["vllm_available"])
@@ -198,7 +201,7 @@ class TestVllmGhostLogitsProcessor(unittest.TestCase):
                 "-c",
                 (
                     "import importlib.metadata; "
-                    "from armstrong.serving.vllm_plugin import "
+                    "from armstrong.experimental.vllm_plugin import "
                     "ArmstrongGhostLogitsProcessor, VLLM_AVAILABLE, resolve_vllm_plugin_entrypoint; "
                     "assert VLLM_AVAILABLE is False; "
                     "assert ArmstrongGhostLogitsProcessor.is_argmax_invariant() is False; "

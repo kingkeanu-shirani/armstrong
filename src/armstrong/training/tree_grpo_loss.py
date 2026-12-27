@@ -322,7 +322,7 @@ def build_brain_v1_obs_mask(
       - ``0`` on every token overlapping any ``<obs ...>...</obs>`` span (and any right padding),
       - ``1`` on every cortex/policy token.
     """
-    from armstrong.runtime.cognitive_grammar import build_obs_token_mask
+    from armstrong.experimental.cognitive_grammar import build_obs_token_mask
 
     is_tensor = isinstance(token_id_batches, torch.Tensor)
     if is_tensor:

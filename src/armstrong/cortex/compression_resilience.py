@@ -33,7 +33,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask
-from armstrong.cortex.connectome_3d import PLASTIC_LOBES, Connectome3DTopology, FunctionalLobe
+from armstrong.experimental.connectome_3d import PLASTIC_LOBES, Connectome3DTopology, FunctionalLobe
 from armstrong.cortex.ridge_compensation import (
     _compute_kl_divergence,
     _resolve_3d_down_proj_tensor,
@@ -42,7 +42,7 @@ from armstrong.cortex.ridge_compensation import (
     validate_calibration_seed,
 )
 from armstrong.cortex.substrate import CorticalSubstrate
-from armstrong.sleep.cortical_plasticity import NullSpaceSleepConsolidator
+from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 
 DEFAULT_GROUP_SIZE: int = 64
 DEFAULT_PACK_GROUP_SIZE: int = 128

@@ -2319,7 +2319,7 @@ class TestArmstrongBrain(unittest.TestCase):
 
     def test_v035_tree_verifier_beats_higher_logit_hallucination_and_applies_ghost_penalty(self):
         from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
-        from armstrong.runtime.tree_search import InformationGainTreeVerifier
+        from armstrong.experimental.tree_search import InformationGainTreeVerifier
         from armstrong.subcortical.mtp_free_energy import MtpFreeEnergyMonitor
 
         cfg, substrate = _make_specialized_synthetic_substrate()

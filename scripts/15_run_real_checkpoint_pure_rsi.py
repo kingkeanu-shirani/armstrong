@@ -50,7 +50,7 @@ if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
 
 from armstrong.config import ArmstrongConfig, SubstrateConfig
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
-from armstrong.cortex.connectome_3d import (
+from armstrong.experimental.connectome_3d import (
     PLASTIC_LOBES,
     Connectome3DTopology,
     FunctionalLobe,
@@ -58,7 +58,7 @@ from armstrong.cortex.connectome_3d import (
     ThalamicGainMode,
     ThalamicReticularController,
 )
-from armstrong.cortex.matryoshka_slicing import MatryoshkaSliceRuntime, MatryoshkaSliceTier
+from armstrong.experimental.matryoshka_slicing import MatryoshkaSliceRuntime, MatryoshkaSliceTier
 from armstrong.cortex.packer import ANCILLARY_FILENAMES
 from armstrong.cortex.ridge_compensation import (
     ClosedFormRidgeCompensator,
@@ -92,7 +92,7 @@ from armstrong.rsi.statistical_gate import (
     verify_four_split_zero_overlap,
 )
 from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator, build_omega_solver_hooks
-from armstrong.sleep.cortical_plasticity import NullSpaceSleepConsolidator
+from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 from armstrong.subcortical.roc_calibration import apply_calibrated_thresholds
 
 # Promoted v0.7.0 Meta-RSI Incumbent (`meta_g513_11cace6d3b19`) defaults

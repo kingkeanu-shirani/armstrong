@@ -62,15 +62,15 @@ from armstrong.cortex.compression_resilience import (
     project_22p89b_checkpoint_breakdown,
     apply_progressive_skill_crystallization_prune,
 )
-from armstrong.cortex.connectome_3d import (
+from armstrong.experimental.connectome_3d import (
     Connectome3DTopology,
     ThalamicGainConfig,
     ThalamicGainMode,
     ThalamicReticularController,
 )
 from armstrong.cortex.packer import ANCILLARY_FILENAMES, CheckpointSurgicalPacker
-from armstrong.cortex.prefrontal_world_model import PrefrontalWorldModel
-from armstrong.cortex.recurrent_depth import MacroBlockRecurrentDepthEngine
+from armstrong.experimental.prefrontal_world_model import PrefrontalWorldModel
+from armstrong.experimental.recurrent_depth import MacroBlockRecurrentDepthEngine
 from armstrong.cortex.sub8b_merger import (
     Sub8BBudgetConfig,
     Sub8BStructuralMerger,
@@ -102,7 +102,7 @@ from armstrong.rsi.ring0_evaluator import (
 )
 from armstrong.rsi.statistical_gate import mcnemar_mid_p_one_sided
 from armstrong.runtime.orchestrator import build_omega_solver_hooks
-from armstrong.sleep.cortical_plasticity import NullSpaceSleepConsolidator
+from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 from armstrong.subcortical.acc_ghost_monitor import AccGhostMonitor, AlarmKind
 from armstrong.subcortical.basal_ganglia_gate import BasalGangliaGate, BasalGangliaGateConfig
 from armstrong.subcortical.hippocampal_consolidation import (

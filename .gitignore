@@ -6,11 +6,25 @@ dist/
 build/
 .venv/
 venv/
-artifacts/
 checkpoints/
 data/external_benchmarks_v1/
+data/clean_v110/
 masks/*.safetensors
 probes/*.jsonl
 .pytest_cache/
 .hypothesis/
 *.log
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.ckpt
+*.gguf
+*.onnx
+# Ignore bulk scratch artifacts by default, while explicitly tracking Ring-0 manifest & provenance
+artifacts/*
+!artifacts/ring0_sha256_manifest.json
+!artifacts/provenance/
+!artifacts/provenance/**
+!artifacts/audit_overhaul_v110/
+!artifacts/audit_overhaul_v110/TECHNICAL_ISSUES_CLOSURE_LEDGER.md

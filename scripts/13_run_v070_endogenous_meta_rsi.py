@@ -336,7 +336,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     torch.set_num_threads(threads)
 
-    from armstrong.rsi.meta_ignition import MetaRsiIgnitionEngine
+    from armstrong.rsi.experimental.meta_ignition import MetaRsiIgnitionEngine
 
     num_layers = 4 if args.smoke else int(args.num_layers)
     num_experts = 16 if args.smoke else int(args.num_experts)

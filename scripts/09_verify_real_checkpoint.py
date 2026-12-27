@@ -2715,12 +2715,12 @@ def _evaluate_omega_extensions(
     Evaluates all surviving Phase-2 Omega extensions on `pruned_substrate` and the
     6-track AGI gauntlet (`seed=args.seed`) using `build_omega_solver_hooks(response_cls=SolverResponse)`.
     """
-    from armstrong.cortex.case_dynamic_k import CaseDynamicKConfig, CaseDynamicKRouter
-    from armstrong.cortex.recurrent_depth import MacroBlockRecurrentDepthEngine
-    from armstrong.memory.ephemeral_ttt import EphemeralTaskLoRA
+    from armstrong.experimental.case_dynamic_k import CaseDynamicKConfig, CaseDynamicKRouter
+    from armstrong.experimental.recurrent_depth import MacroBlockRecurrentDepthEngine
+    from armstrong.experimental.ephemeral_ttt import EphemeralTaskLoRA
     from armstrong.rsi import ArmstrongGauntletSolver, SolverResponse, evaluate_gauntlet
     from armstrong.runtime.orchestrator import build_omega_solver_hooks
-    from armstrong.runtime.tree_search import PooledEvolutionarySynthesizer
+    from armstrong.experimental.tree_search import PooledEvolutionarySynthesizer
     from armstrong.subcortical.mtp_free_energy import ComputeRegime
 
     sample_prompts = [row["prompt"] for row in eval_splits["reason"][: max(1, min(4, len(eval_splits["reason"])))]]
@@ -2914,7 +2914,7 @@ def _evaluate_connectome_v070(
       4. FP64 closed-form Tikhonov ridge residual reduction check (strictly on calibration seed=1969)
     """
     from armstrong.cortex.chap_surgery import LayerMaskSpec
-    from armstrong.cortex.connectome_3d import (
+    from armstrong.experimental.connectome_3d import (
         PLASTIC_LOBES,
         Connectome3DTopology,
         FunctionalLobe,
@@ -2923,7 +2923,7 @@ def _evaluate_connectome_v070(
         ThalamicReticularController,
         measure_cross_lobe_drift,
     )
-    from armstrong.cortex.matryoshka_slicing import MatryoshkaSliceRuntime, MatryoshkaSliceTier
+    from armstrong.experimental.matryoshka_slicing import MatryoshkaSliceRuntime, MatryoshkaSliceTier
     from armstrong.cortex.ridge_compensation import (
         ClosedFormRidgeCompensator,
         RidgeCompensationConfig,

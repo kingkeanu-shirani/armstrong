@@ -16,7 +16,7 @@ from transformers.models.qwen3_5_moe import Qwen3_5MoeForCausalLM, Qwen3_5MoeTex
 
 from armstrong.config import ArmstrongConfig, OmegaConfig, SubstrateConfig
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
-from armstrong.cortex.connectome_3d import (
+from armstrong.experimental.connectome_3d import (
     PLASTIC_LOBES,
     Connectome3DTopology,
     FunctionalLobe,
@@ -24,7 +24,7 @@ from armstrong.cortex.connectome_3d import (
     ThalamicGainMode,
     ThalamicReticularController,
 )
-from armstrong.cortex.matryoshka_slicing import MatryoshkaSliceRuntime
+from armstrong.experimental.matryoshka_slicing import MatryoshkaSliceRuntime
 from armstrong.cortex.ridge_compensation import (
     ClosedFormRidgeCompensator,
     RidgeCompensationConfig,
@@ -56,7 +56,7 @@ from armstrong.rsi.ring0_evaluator import (
     verify_integrity,
 )
 from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator
-from armstrong.sleep.cortical_plasticity import NullSpaceSleepConsolidator
+from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 
 torch.set_num_threads(16)
 
@@ -794,7 +794,7 @@ class TestRing0IntegrityAndFirewallAudit(unittest.TestCase):
 class TestMetaRsiIgnitionAndCliSmoke(unittest.TestCase):
     def test_meta_rsi_genome_bounds_mutate_crossover_and_roundtrip(self) -> None:
         import random
-        from armstrong.rsi.meta_ignition import META_IGNITION_OPERATORS, MetaRsiGenome
+        from armstrong.rsi.experimental.meta_ignition import META_IGNITION_OPERATORS, MetaRsiGenome
 
         # Verify clamping and rung weight normalization
         clamped = MetaRsiGenome(
@@ -842,7 +842,7 @@ class TestMetaRsiIgnitionAndCliSmoke(unittest.TestCase):
         self.assertEqual(restored.to_dict(), child.to_dict())
 
     def test_build_miniature_qwen35_12l_32e_real_hybrid_stack(self) -> None:
-        from armstrong.rsi.meta_ignition import build_miniature_qwen35_12l_32e
+        from armstrong.rsi.experimental.meta_ignition import build_miniature_qwen35_12l_32e
 
         with tempfile.TemporaryDirectory() as td1, tempfile.TemporaryDirectory() as td2:
             b1 = build_miniature_qwen35_12l_32e(seed=3011, ledger_dir=Path(td1))
@@ -872,7 +872,7 @@ class TestMetaRsiIgnitionAndCliSmoke(unittest.TestCase):
             self.assertEqual(tuple(out["mtp_logits"].shape), (1, 6, 256))
 
     def test_evaluate_meta_genome_seed_12l_32e_5gen_airgapped(self) -> None:
-        from armstrong.rsi.meta_ignition import MetaRsiGenome, evaluate_meta_genome_seed
+        from armstrong.rsi.experimental.meta_ignition import MetaRsiGenome, evaluate_meta_genome_seed
 
         res = evaluate_meta_genome_seed(
             MetaRsiGenome(),
@@ -897,7 +897,7 @@ class TestMetaRsiIgnitionAndCliSmoke(unittest.TestCase):
         self.assertEqual(res.airgap_blocked_attempts, 0)
 
     def test_run_five_scaling_ablations_seed_verified(self) -> None:
-        from armstrong.rsi.meta_ignition import MetaRsiGenome, run_five_scaling_ablations_seed
+        from armstrong.rsi.experimental.meta_ignition import MetaRsiGenome, run_five_scaling_ablations_seed
 
         rep = run_five_scaling_ablations_seed(
             seed=3007,
@@ -947,7 +947,7 @@ class TestMetaRsiIgnitionAndCliSmoke(unittest.TestCase):
         self.assertGreater(e["naive_continual"]["off_lobe_weight_delta"], 0.0)
 
     def test_meta_promotion_gate_and_engine_state_roundtrip(self) -> None:
-        from armstrong.rsi.meta_ignition import (
+        from armstrong.rsi.experimental.meta_ignition import (
             MetaGenomeAggregateEval,
             MetaRsiGenome,
             MetaRsiIgnitionEngine,

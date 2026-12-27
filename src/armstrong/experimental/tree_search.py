@@ -1674,7 +1674,7 @@ class PooledEvolutionarySynthesizer:
         Returns a hook compatible with ``ArmstrongGauntletSolver(arc_solver=...)``
         combining ``GridRuleSymmetrySolver`` with pooled evolutionary scoring.
         """
-        from armstrong.memory.ephemeral_ttt import GridRuleSymmetrySolver
+        from armstrong.experimental.ephemeral_ttt import GridRuleSymmetrySolver
 
         sym_solver = GridRuleSymmetrySolver(use_perspective_consensus=True)
         return sym_solver.as_arc_solver(response_cls=response_cls)

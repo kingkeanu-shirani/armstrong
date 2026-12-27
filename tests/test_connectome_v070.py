@@ -17,7 +17,7 @@ from transformers.models.qwen3_5_moe import Qwen3_5MoeForCausalLM, Qwen3_5MoeTex
 from armstrong.config import SubstrateConfig
 from armstrong.cortex.cale_mask_runtime import CaleMoEMaskRuntime
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
-from armstrong.cortex.connectome_3d import (
+from armstrong.experimental.connectome_3d import (
     PLASTIC_LOBES,
     Connectome3DTopology,
     ExpertCoord3D,
@@ -552,7 +552,7 @@ from transformers.models.qwen3_5_moe import Qwen3_5MoeForCausalLM, Qwen3_5MoeTex
 
 from armstrong.config import SubstrateConfig
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
-from armstrong.cortex.matryoshka_slicing import (
+from armstrong.experimental.matryoshka_slicing import (
     MatryoshkaSliceRuntime,
     MatryoshkaSliceTier,
     build_nested_order,
@@ -1777,8 +1777,8 @@ class TestRing0IntegrityAndFirewallCompatibility(unittest.TestCase):
 class TestBoundedBayesianFrontierGraphV070(unittest.TestCase):
     def test_bounded_bayesian_active_pool_invariants_and_evolve_block(self) -> None:
         from armstrong.rsi.agi_gauntlet import InteractiveFrontierEnv
-        from armstrong.rsi.evolve_engine import EvolveBlockParser
-        from armstrong.runtime.frontier_graph import (
+        from armstrong.rsi.experimental.evolve_engine import EvolveBlockParser
+        from armstrong.experimental.frontier_graph import (
             FrontierGraph,
             MAX_DP_STATES_VISITED,
             MAX_SHORT_HORIZON_REM,
@@ -1867,7 +1867,7 @@ class TestBoundedBayesianFrontierGraphV070(unittest.TestCase):
             InteractiveFrontierEnv,
             _generate_env_task,
         )
-        from armstrong.runtime.frontier_graph import FrontierGraph
+        from armstrong.experimental.frontier_graph import FrontierGraph
 
         t0 = time.perf_counter()
         max_dp_seen = 0
@@ -1913,7 +1913,7 @@ class TestBoundedBayesianFrontierGraphV070(unittest.TestCase):
 class TestInductiveVennAbersAndHolisticCalibrationV070(unittest.TestCase):
     def test_ivap_exact_gcm_against_bruteforce_pava_and_speed(self) -> None:
         import random
-        from armstrong.runtime.venn_abers_calibration import (
+        from armstrong.experimental.venn_abers_calibration import (
             InductiveVennAbersCalibrator,
             VennAbersPrediction,
         )
@@ -2002,7 +2002,7 @@ class TestInductiveVennAbersAndHolisticCalibrationV070(unittest.TestCase):
     def test_holistic_trajectory_calibrator_signals_fit_and_posthoc_invariance(self) -> None:
         from types import SimpleNamespace
         from armstrong.rsi.agi_gauntlet import SolverResponse
-        from armstrong.runtime.venn_abers_calibration import (
+        from armstrong.experimental.venn_abers_calibration import (
             HolisticTrajectoryCalibrator,
             extract_trajectory_features,
         )
@@ -2133,7 +2133,7 @@ class TestInductiveVennAbersAndHolisticCalibrationV070(unittest.TestCase):
 
 class TestRazorSalienceAdaptiveRidgeAndCrossover(unittest.TestCase):
     def test_razor_consensus_salience_seed_hygiene_and_dual_architecture(self) -> None:
-        from armstrong.cortex.matryoshka_slicing import compute_razor_consensus_salience
+        from armstrong.experimental.matryoshka_slicing import compute_razor_consensus_salience
 
         syn_sub = rm__make_synthetic_substrate(num_layers=2, num_experts=12, hidden_size=32, moe_inter=16, top_k=4)
         hf_sub = rm__make_hf_qwen35_substrate(num_layers=2, num_experts=12, hidden_size=48, moe_inter=24, top_k=4)
@@ -2164,7 +2164,7 @@ class TestRazorSalienceAdaptiveRidgeAndCrossover(unittest.TestCase):
                     self.assertGreater(sum(scores[:8]), 0.0)
 
     def test_razor_penalizes_redundant_clones_and_improves_fast_slice_kl(self) -> None:
-        from armstrong.cortex.matryoshka_slicing import compute_razor_consensus_salience
+        from armstrong.experimental.matryoshka_slicing import compute_razor_consensus_salience
         from armstrong.cortex.ridge_compensation import _compute_kl_divergence, _run_model_forward
 
         sub = rm__make_hf_qwen35_substrate(num_layers=2, num_experts=12, hidden_size=48, moe_inter=24, top_k=4, seed=1969)
@@ -2265,7 +2265,7 @@ class TestRazorSalienceAdaptiveRidgeAndCrossover(unittest.TestCase):
 
     def test_adaptive_lobe_rung_crossover_operator_and_engine_wiring(self) -> None:
         import random
-        from armstrong.rsi.meta_ignition import (
+        from armstrong.rsi.experimental.meta_ignition import (
             ALL_FOUR_RUNGS,
             META_IGNITION_OPERATORS,
             MetaGenomeAggregateEval,
@@ -2345,7 +2345,7 @@ class TestRazorSalienceAdaptiveRidgeAndCrossover(unittest.TestCase):
 class TestWave4RedTeamRegressionsV070(unittest.TestCase):
     def test_ridge_matryoshka_connectome_venn_abers_errorbook_gate_hardening(self) -> None:
         from types import SimpleNamespace
-        from armstrong.runtime.venn_abers_calibration import (
+        from armstrong.experimental.venn_abers_calibration import (
             HolisticTrajectoryCalibrator,
             InductiveVennAbersCalibrator,
         )

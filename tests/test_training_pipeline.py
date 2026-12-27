@@ -171,7 +171,7 @@ class TestDistillationTrajectoryRewriter(unittest.TestCase):
         self.assertEqual(len(traj.obs_char_spans), 4)
 
         # Every emitted <CALL:...> tag must parse cleanly with the tree search parser
-        from armstrong.runtime.tree_search import _extract_call_tags, _parse_call_tag_kwargs
+        from armstrong.experimental.tree_search import _extract_call_tags, _parse_call_tag_kwargs
 
         parsed_calls = _extract_call_tags(traj.rewritten_text)
         self.assertEqual(

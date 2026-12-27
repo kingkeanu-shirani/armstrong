@@ -15,7 +15,7 @@ import unittest
 import torch
 
 from armstrong.rsi.ring0_evaluator import RING0_PROTECTED_FILES, audit_ring1_tree, verify_integrity
-from armstrong.science.experimental_discovery_lab import (
+from armstrong.experimental.experimental_discovery_lab import (
     CatsMaskedFoldLayer,
     NestedSwiGLUBitmaskCartridge,
     NeuronClusterGhostMonitor,

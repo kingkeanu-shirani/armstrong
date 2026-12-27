@@ -65,15 +65,15 @@ from armstrong.cortex.compression_resilience import (
     estimate_tensor_compressed_bytes,
     heal_compressed_moe_and_mtp,
 )
-from armstrong.cortex.connectome_3d import (
+from armstrong.experimental.connectome_3d import (
     Connectome3DTopology,
     ThalamicGainConfig,
     ThalamicGainMode,
     ThalamicReticularController,
 )
 from armstrong.cortex.packer import CheckpointSurgicalPacker
-from armstrong.cortex.prefrontal_world_model import PrefrontalWorldModel
-from armstrong.cortex.recurrent_depth import MacroBlockRecurrentDepthEngine
+from armstrong.experimental.prefrontal_world_model import PrefrontalWorldModel
+from armstrong.experimental.recurrent_depth import MacroBlockRecurrentDepthEngine
 from armstrong.cortex.substrate import CorticalSubstrate
 from armstrong.rsi.agi_gauntlet import (
     BLIND_HOLDOUT_SEED,
@@ -86,7 +86,7 @@ from armstrong.rsi.agi_gauntlet import (
     generate_gauntlet_tasks,
 )
 from armstrong.rsi.airgap_guard import AirGappedExecutionGuard
-from armstrong.rsi.meta_ignition import Qwen35MoeWithMtpHead, build_miniature_qwen35_12l_32e
+from armstrong.rsi.experimental.meta_ignition import Qwen35MoeWithMtpHead, build_miniature_qwen35_12l_32e
 from armstrong.rsi.public_agi_benchmarks import (
     PUBLIC_ACCEPT_SEED,
     PUBLIC_SIX_SEEDS,
@@ -106,9 +106,9 @@ from armstrong.rsi.ring0_evaluator import (
     verify_integrity,
 )
 from armstrong.rsi.statistical_gate import mcnemar_mid_p_one_sided
-from armstrong.runtime.frontier_graph import FrontierGraph
+from armstrong.experimental.frontier_graph import FrontierGraph
 from armstrong.runtime.orchestrator import build_omega_solver_hooks
-from armstrong.sleep.cortical_plasticity import NullSpaceSleepConsolidator
+from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 from armstrong.subcortical.acc_ghost_monitor import AlarmKind, NociceptiveAlarm
 from armstrong.subcortical.basal_ganglia_gate import (
     BasalGangliaGate,

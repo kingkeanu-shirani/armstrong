@@ -13,7 +13,7 @@ Prong A (Pre-Airgap Open Scientific Index Sweep):
 Prong B (Strictly Air-Gapped Experimental Discovery Lab):
   Engages ``AirGappedExecutionGuard`` (``ARMSTRONG_PURE_RSI_AIRGAP=1``) and executes
   all 4 falsifiable experimental discovery protocols from
-  ``armstrong.science.experimental_discovery_lab``, verifies Ring-0 SHA-256 (5/5),
+  ``armstrong.experimental.experimental_discovery_lab``, verifies Ring-0 SHA-256 (5/5),
   Ring-1 AST anti-cheat firewall (0 violations), and secret scan hygiene. Writes:
     - <output-dir>/experimental_discovery_report.json
 """
@@ -43,7 +43,7 @@ if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
 
 from armstrong.rsi.airgap_guard import AirGappedExecutionGuard
 from armstrong.rsi.ring0_evaluator import RING0_PROTECTED_FILES, audit_ring1_tree, verify_integrity
-from armstrong.science.experimental_discovery_lab import run_all_discovery_experiments
+from armstrong.experimental.experimental_discovery_lab import run_all_discovery_experiments
 
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 ARXIV_CATEGORIES: Tuple[str, ...] = (

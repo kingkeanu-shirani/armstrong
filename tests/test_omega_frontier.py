@@ -25,7 +25,7 @@ from transformers.models.qwen3_5_moe import Qwen3_5MoeForCausalLM, Qwen3_5MoeTex
 from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
 from armstrong.cerebellum.skill_compiler import CerebellarSkillCompiler, VerifiedToolStep
 from armstrong.config import ChapSurgeryConfig, SubstrateConfig
-from armstrong.cortex.case_dynamic_k import (
+from armstrong.experimental.case_dynamic_k import (
     CaseDynamicKConfig,
     CaseDynamicKRouter,
     CaseRoutingDecision,
@@ -40,7 +40,7 @@ from armstrong.cortex.chap_surgery import (
 from armstrong.cortex.packer import CheckpointSurgicalPacker
 from armstrong.cortex.substrate import CorticalSubstrate, SyntheticQwen36MoE
 from armstrong.memory.hipporag_graph import HippoRagMemory, KnowledgeTriple
-from armstrong.runtime.cognitive_grammar import (
+from armstrong.experimental.cognitive_grammar import (
     GrammarEventKind,
     StreamingCognitiveParser,
     build_obs_token_mask,
@@ -815,7 +815,7 @@ from transformers.models.qwen3_5_moe import (
 )
 
 from armstrong.config import SubstrateConfig
-from armstrong.cortex.recurrent_depth import (
+from armstrong.experimental.recurrent_depth import (
     MacroBlockRecurrentDepthEngine,
     assert_no_moe_expert_checkpointing,
     clamp_swiglu_rms_spikes,
@@ -824,7 +824,7 @@ from armstrong.cortex.recurrent_depth import (
     snapshot_hybrid_cache,
 )
 from armstrong.cortex.substrate import SyntheticQwen36MoE
-from armstrong.memory.ephemeral_ttt import (
+from armstrong.experimental.ephemeral_ttt import (
     D8_GROUP,
     EphemeralTaskLoRA,
     GridRuleSymmetrySolver,
@@ -847,14 +847,14 @@ from armstrong.rsi import (
     audit_ring1_tree,
     evaluate_gauntlet,
 )
-from armstrong.runtime.frontier_graph import (
+from armstrong.experimental.frontier_graph import (
     BLOCKED_NOOP,
     UNKNOWN,
     FrontierGraph,
     canonical_obs_hash,
     solve_interactive_env,
 )
-from armstrong.runtime.tree_search import (
+from armstrong.experimental.tree_search import (
     EvolutionaryCandidate,
     InformationGainTreeVerifier,
     PooledEvolutionarySynthesizer,
@@ -1487,7 +1487,7 @@ from armstrong.cortex.substrate import SyntheticQwen36MoE
 from armstrong.memory.hipporag_graph import HippoRagMemory, KnowledgeTriple
 from armstrong.rsi import audit_ring1_tree
 from armstrong.sleep.consolidation_loop import EpisodeRecord, SleepConsolidationDaemon
-from armstrong.sleep.cortical_plasticity import (
+from armstrong.experimental.cortical_plasticity import (
     HebbianRouterEligibility,
     HomeostaticSvdMitosis,
     MemoryRoutingController,
@@ -1497,7 +1497,7 @@ from armstrong.sleep.cortical_plasticity import (
     SleepReplayTrace,
 )
 from armstrong.subcortical.acc_ghost_monitor import AccGhostMonitor, AlarmKind, NociceptiveAlarm
-from armstrong.training.azr_self_play import (
+from armstrong.experimental.azr_self_play import (
     AbsoluteZeroSelfPlayEngine,
     AzrRole,
     AzrRollout,
@@ -2217,7 +2217,7 @@ from armstrong.rsi.agi_gauntlet import (
     generate_gauntlet_tasks,
 )
 from armstrong.rsi.ring0_evaluator import audit_ring1_tree
-from armstrong.runtime.wildcard_mechanisms import (
+from armstrong.experimental.wildcard_mechanisms import (
     AdaptiveBucketAndDraftFilter,
     ConformalEpistemicCalibrator,
     PlattAndIsotonicCalibrator,
@@ -3103,7 +3103,7 @@ class TestOmegaSpineIntegration(unittest.TestCase):
 
 class TestPhase3FrontierRsiEngine(unittest.TestCase):
     def test_evolve_block_parser_real_files_enforce_and_firewall(self) -> None:
-        from armstrong.rsi.evolve_engine import EvolveBlockParser
+        from armstrong.rsi.experimental.evolve_engine import EvolveBlockParser
 
         discovered = EvolveBlockParser.discover_repo_evolve_blocks(REPO_ROOT)
         self.assertEqual(
@@ -3172,7 +3172,7 @@ class TestPhase3FrontierRsiEngine(unittest.TestCase):
             ArmstrongGauntletSolver,
             evaluate_gauntlet,
         )
-        from armstrong.rsi.evolve_engine import (
+        from armstrong.rsi.experimental.evolve_engine import (
             ArchiveIndividual,
             DarwinGodelCvtArchive,
             FailureArtifactChannel,
@@ -3267,7 +3267,7 @@ class TestPhase3FrontierRsiEngine(unittest.TestCase):
             chan.ingest_open_dev_report(rep_2028)
 
     def test_meta_operator_bandit_asymmetric_ucb_and_thompson(self) -> None:
-        from armstrong.rsi.evolve_engine import META_OPERATORS, MetaOperatorBandit
+        from armstrong.rsi.experimental.evolve_engine import META_OPERATORS, MetaOperatorBandit
 
         expected_ops = {
             "d8_symmetry_consensus",
@@ -3305,7 +3305,7 @@ class TestPhase3FrontierRsiEngine(unittest.TestCase):
     def test_cerebellar_skill_compounder_fuzz_transfer_and_read_jsonl_reload(self) -> None:
         from armstrong.probes import read_jsonl
         from armstrong.rsi.agi_gauntlet import OPEN_DEV_SEED, ArmstrongGauntletSolver, evaluate_gauntlet
-        from armstrong.rsi.evolve_engine import CerebellarSkillCompounder
+        from armstrong.rsi.experimental.evolve_engine import CerebellarSkillCompounder
 
         dev_rep = evaluate_gauntlet(ArmstrongGauntletSolver(mode="v0.4.5_control"), seed=OPEN_DEV_SEED, per_track=2)
         with tempfile.TemporaryDirectory() as td:
@@ -3504,7 +3504,7 @@ class TestZ3HoudiniFormalSolverGen3(unittest.TestCase):
     """Focused Ring-1 Gen-3 unit tests for Z3HoudiniFormalSolver, orchestrator wiring, and evolve_engine."""
 
     def test_bitvec_and_lia_validity_unsat_and_sat_counterexample_witness(self) -> None:
-        from armstrong.runtime.wildcard_mechanisms import Z3HoudiniFormalSolver
+        from armstrong.experimental.wildcard_mechanisms import Z3HoudiniFormalSolver
 
         solver = Z3HoudiniFormalSolver(z3_timeout_ms=800)
 
@@ -3577,7 +3577,7 @@ class TestZ3HoudiniFormalSolverGen3(unittest.TestCase):
         self.assertNotEqual(bw["x"] ^ bw["y"], bw["x"] | bw["y"])
 
     def test_hoare_3_obligations_and_houdini_greatest_fixpoint_synthesis(self) -> None:
-        from armstrong.runtime.wildcard_mechanisms import Z3HoudiniFormalSolver
+        from armstrong.experimental.wildcard_mechanisms import Z3HoudiniFormalSolver
 
         solver = Z3HoudiniFormalSolver(z3_timeout_ms=800)
 
@@ -3669,7 +3669,7 @@ class TestZ3HoudiniFormalSolverGen3(unittest.TestCase):
             SolverResponse,
             evaluate_gauntlet,
         )
-        from armstrong.rsi.evolve_engine import _make_formal_z3_solver
+        from armstrong.rsi.experimental.evolve_engine import _make_formal_z3_solver
         from armstrong.runtime.orchestrator import build_omega_solver_hooks
 
         hooks = build_omega_solver_hooks(response_cls=SolverResponse)
@@ -3796,7 +3796,7 @@ class TestPhase4RedteamHardeningAndRegression(unittest.TestCase):
         self.assertFalse(rec_spoof.accepted, rec_spoof.reason)
 
     def test_recurrent_depth_checkpointing_and_extreme_spike_bptt_finite(self) -> None:
-        from armstrong.cortex.recurrent_depth import (
+        from armstrong.experimental.recurrent_depth import (
             MacroBlockRecurrentDepthEngine,
             assert_no_moe_expert_checkpointing,
         )
@@ -3866,7 +3866,7 @@ class TestPhase4RedteamHardeningAndRegression(unittest.TestCase):
             self.assertTrue(torch.isfinite(embeds3.grad).all().item(), msg=f"Non-finite input grad for spike={spike}")
 
     def test_evolve_engine_orphan_markers_body_smuggle_and_corrupt_jsonl(self) -> None:
-        from armstrong.rsi.evolve_engine import CerebellarSkillCompounder, EvolveBlockParser
+        from armstrong.rsi.experimental.evolve_engine import CerebellarSkillCompounder, EvolveBlockParser
 
         with self.assertRaises(ValueError):
             EvolveBlockParser.parse_source("x = 1\n# EVOLVE-BLOCK-END\ny = 2\n")

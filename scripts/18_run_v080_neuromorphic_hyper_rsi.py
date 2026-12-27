@@ -68,7 +68,7 @@ from armstrong.cortex.compression_resilience import (
     project_22p89b_checkpoint_breakdown,
     project_22p89b_checkpoint_gb,
 )
-from armstrong.cortex.connectome_3d import (
+from armstrong.experimental.connectome_3d import (
     PLASTIC_LOBES,
     Connectome3DTopology,
     FunctionalLobe,
@@ -76,10 +76,10 @@ from armstrong.cortex.connectome_3d import (
     ThalamicGainMode,
     ThalamicReticularController,
 )
-from armstrong.cortex.matryoshka_slicing import MatryoshkaSliceRuntime, MatryoshkaSliceTier
+from armstrong.experimental.matryoshka_slicing import MatryoshkaSliceRuntime, MatryoshkaSliceTier
 from armstrong.cortex.packer import CheckpointSurgicalPacker
-from armstrong.cortex.prefrontal_world_model import PrefrontalWorldModel
-from armstrong.cortex.recurrent_depth import MacroBlockRecurrentDepthEngine
+from armstrong.experimental.prefrontal_world_model import PrefrontalWorldModel
+from armstrong.experimental.recurrent_depth import MacroBlockRecurrentDepthEngine
 from armstrong.cortex.ridge_compensation import (
     ClosedFormRidgeCompensator,
     RidgeCompensationConfig,
@@ -105,7 +105,7 @@ from armstrong.rsi.endogenous_rsi_runner import (
 )
 from armstrong.rsi.error_book import ErrorBook
 from armstrong.rsi.hyper_archive import HyperArchive
-from armstrong.rsi.meta_ignition import Qwen35MoeWithMtpHead, build_miniature_qwen35_12l_32e
+from armstrong.rsi.experimental.meta_ignition import Qwen35MoeWithMtpHead, build_miniature_qwen35_12l_32e
 from armstrong.rsi.public_agi_benchmarks import (
     PUBLIC_ALL_TRACKS,
     PUBLIC_SIX_SEEDS,
@@ -133,7 +133,7 @@ from armstrong.rsi.statistical_gate import (
     mcnemar_mid_p_one_sided,
 )
 from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator
-from armstrong.sleep.cortical_plasticity import NullSpaceSleepConsolidator
+from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 from armstrong.subcortical.acc_ghost_monitor import (
     AccGhostMonitor,
     AlarmKind,
@@ -843,7 +843,7 @@ def _eval_gauntlet_and_public_vault(
     eval_mode: str = "real_autoregressive",
     model: Optional[nn.Module] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    from armstrong.rsi.evolve_engine import build_solver_from_genome, default_gen0_genome
+    from armstrong.rsi.experimental.evolve_engine import build_solver_from_genome, default_gen0_genome
 
     baseline_gauntlet = ArmstrongGauntletSolver(mode="v0.4.5_control")
     caps = dict(runner.promoted_capabilities)

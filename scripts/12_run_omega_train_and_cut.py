@@ -68,7 +68,7 @@ from armstrong.cortex.chap_surgery import (
     LayerMaskSpec,
 )
 from armstrong.cortex.packer import ANCILLARY_FILENAMES, CheckpointSurgicalPacker
-from armstrong.cortex.recurrent_depth import assert_no_moe_expert_checkpointing
+from armstrong.experimental.recurrent_depth import assert_no_moe_expert_checkpointing
 from armstrong.cortex.substrate import CorticalSubstrate, SyntheticQwen36MoE
 from armstrong.memory.hipporag_graph import HippoRagMemory, KnowledgeTriple
 from armstrong.probes import read_jsonl
@@ -78,10 +78,10 @@ from armstrong.rsi.agi_gauntlet import (
     OPEN_DEV_SEED,
     validate_gauntlet_seed,
 )
-from armstrong.runtime.cognitive_grammar import build_obs_token_mask
+from armstrong.experimental.cognitive_grammar import build_obs_token_mask
 from armstrong.subcortical.roc_calibration import CALIBRATION_SEED
 from armstrong.subcortical.thalamus_gate import ThalamusSensoryGate
-from armstrong.training.azr_self_play import (
+from armstrong.experimental.azr_self_play import (
     AbsoluteZeroSelfPlayEngine,
     AzrRole,
     AzrTask,
@@ -1640,8 +1640,8 @@ def run_stage4_gen2_gen3_cut(
         connectome_obj: Optional[Any] = None
         matryoshka_obj: Optional[Any] = None
         if enable_connectome:
-            from armstrong.cortex.connectome_3d import PLASTIC_LOBES, Connectome3DTopology
-            from armstrong.cortex.matryoshka_slicing import MatryoshkaSliceRuntime
+            from armstrong.experimental.connectome_3d import PLASTIC_LOBES, Connectome3DTopology
+            from armstrong.experimental.matryoshka_slicing import MatryoshkaSliceRuntime
 
             connectome_obj = Connectome3DTopology.from_laminar_mask(
                 remapped_mask,

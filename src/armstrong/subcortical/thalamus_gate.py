@@ -88,7 +88,7 @@ class ThalamusSensoryGate:
         routed-MoE prefill skipping, and `False` (or `0`) marks cortical reasoning tokens.
         """
         safe_text = "" if text is None else str(text)
-        from armstrong.runtime.cognitive_grammar import build_obs_token_mask
+        from armstrong.experimental.cognitive_grammar import build_obs_token_mask
 
         loss_mask = build_obs_token_mask(
             safe_text,

@@ -295,7 +295,7 @@ class TestV101Scripts18And19And20Wiring(unittest.TestCase):
 
     def test_script_18_and_19_v101_gates_wired(self) -> None:
         s18 = _load_mod(SCRIPT_18, "armstrong_s18_v101_test")
-        from armstrong.rsi.meta_ignition import build_miniature_qwen35_12l_32e
+        from armstrong.rsi.experimental.meta_ignition import build_miniature_qwen35_12l_32e
 
         bundle = build_miniature_qwen35_12l_32e(seed=2027, num_layers=4, num_experts=16, calibration_seed=1969)
         g18 = s18.run_v101_pipeline_gates(bundle.substrate, per_track=2)

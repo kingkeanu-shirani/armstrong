@@ -21,7 +21,7 @@ from armstrong.subcortical.roc_calibration import load_calibrated_thresholds
 ENV_GHOST_THRESHOLDS = "ARMSTRONG_GHOST_THRESHOLDS"
 VLLM_ENTRYPOINT_GROUP = "vllm.logits_processors"
 VLLM_ENTRYPOINT_NAME = "armstrong_ghost"
-VLLM_ENTRYPOINT_VALUE = "armstrong.serving.vllm_plugin:ArmstrongGhostLogitsProcessor"
+VLLM_ENTRYPOINT_VALUE = "armstrong.experimental.vllm_plugin:ArmstrongGhostLogitsProcessor"
 
 DEFAULT_TAU_FACT = 0.22
 DEFAULT_TAU_CALC = 0.18

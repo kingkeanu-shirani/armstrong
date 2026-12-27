@@ -1,59 +1,53 @@
-# Project Armstrong
+# Project Armstrong (`v1.1.0a0` Forensic Audit Overhaul)
 
-> *"One small step for open-weight parameter budgets, one giant leap toward general intelligence."*
-
-**Armstrong** is a neuromorphic cognitive architecture built on top of **`Qwen/Qwen3.6-35B-A3B`** (`Qwen3_5MoeForConditionalGeneration`: 40 hybrid layers of 3:1 Gated DeltaNet + Gated Full Attention, 256 routed experts + 1 shared expert per layer, 262K context, native ViT vision encoder, and `NEXTN` Multi-Token Prediction heads).
-
-Instead of asking static neural weights to act simultaneously as an encyclopedia, pocket calculator, logician, and critic, Armstrong performs **Brodmann-style developmental MoE surgery**—excising roughly 40%–50% of total parameters (closed-book trivia and rote arithmetic circuits) while surrounding the surviving **~18B total / ~2.5B–3B active cortical core** with specialized biological subcortical loops.
+**Armstrong** is a research architecture built on **`Qwen/Qwen3.6-35B-A3B`** (`Qwen3_5MoeForConditionalGeneration`, pinned revision `345d467b117d1fd5eda9b879a5988de9ae5f47a7`: 40 hybrid 3:1 Gated DeltaNet + Full Attention layers, 256 routed + 1 shared expert/layer, `hidden_size=2048`, 27-layer `visual.*` ViT encoder `0.447B`, and `mtp.*` `NextN` Multi-Token Prediction head `0.845B`).
 
 ---
 
-## Anatomical Architecture
+## Verified Local Checkpoint Inventory (`.safetensors` Header-Derived)
 
-| Biological Subsystem | Module Path | Engineering Mechanism |
+| Checkpoint | Shards | Model Params | Excised vs Parent | Model Bytes (Decimal / Binary) | Total `.safetensors` (incl. `ghost_receptors`) |
+|---|---:|---:|---:|---:|---:|
+| **`Qwen/Qwen3.6-35B-A3B`** (Parent) | 26 | `35.952B` (`text=34.661B`, `visual=0.447B`, `mtp=0.845B`) | `0.0%` | `71.90 GB` / `66.97 GiB` | `71.90 GB` / `66.97 GiB` |
+| **`armstrong-18b-a3b-brodmann`** (legacy dir name) | 26 + ghost | `22.895B` | `36.3%` | `45.79 GB` / `42.65 GiB` | `45.83 GB` / `42.68 GiB` |
+| **`armstrong-18b-a3b-uniform128`** (legacy dir name) | 26 + ghost | `19.835B` | `44.8%` | `39.67 GB` / `36.95 GiB` | `39.71 GB` / `36.99 GiB` |
+
+> [!IMPORTANT]
+> **Withdrawn Unverified Claims (`v1.1.0-audit`):**
+> - Historical descriptions of `~18B` / `40–50%` excised on Brodmann, legacy compressed-22B bit-packed figures (which assumed an unperformed 42% additional expert cut; unpruned `22.895B` projections are `5.90 GiB` / `5.58 GiB`, `evidence_class: projection`), `RTX 5090` 262K `NVFP4` throughput, multi-node cluster `veRL` / Expert Parallelism training, stock-runtime compatibility of custom laminar/packed `config.json` expert counts, and untested `vLLM` serving are **withdrawn** until verified on real 40-layer weights (`real_weights_cpu` / `real_weights_gpu`).
+> - `beyblado5/armstrong-18b-a3b-brodmann-v070-rsi` is marked **`DEPRECATED_DIVERGED_STAGE2`** (Stage-2 SFT loss `3.01 -> 10.96`, RLVR `approx_kl = 4.38e8`) and is blocked as a default base anchor.
+> - Unvalidated modules lacking real-weight evidence have been moved to `src/armstrong/experimental/` (excluded from default package imports), including `src/armstrong/experimental/vllm_plugin.py`.
+
+---
+
+## Core Architecture (Default Production Packages)
+
+| Subsystem | Module Path | Description |
 |---|---|---|
-| **Laminar Neocortex** | `armstrong.cortex` | **Contrastive Hebbian / Anti-Hebbian Plasticity (CHAP)** across the 40 layers (10,240 routed experts). Preserves shared experts & top-5% universal "Super Experts", lightly trims Layers `0–11` & `32–39`, and deeply excises trivia/arithmetic experts in associative Layers `12–31`. Includes Cale/REAP closed-form top-$k$ router renormalization. |
-| **Anterior Cingulate Cortex (ACC)** | `armstrong.subcortical.acc_ghost_monitor` | **Ghost-Receptor Nociception:** Retains the tiny `2048`-dim router rows of excised experts (~16 MB across the entire model) tagged as `GHOST_FACT` or `GHOST_CALC`. When pre-mask router probability mass hits excised receptors, ACC fires an epistemic interrupt *before* hallucinated tokens are emitted. |
-| **Thalamocortical Loop & Basal Ganglia** | `armstrong.subcortical.mtp_free_energy`, `thalamus_gate`, `basal_router` | **Active Inference (`NEXTN` Free Energy):** Tracks Jensen-Shannon / KL divergence between Qwen 3.6's native MTP head and main LM head to toggle **System 1** fast reflex decoding vs. **System 2** counterfactual verification and compulsory MCP tool dispatch, with AST/diff observation compression. |
-| **Hippocampal Complex** | `armstrong.memory` | **Dual Plasticity (`Titans` + `HippoRAG`):** High-surprise prediction errors update a fast-weight low-rank test-time memory adapter with adaptive weight decay alongside a Personalized PageRank entity-causality graph. |
-| **Cerebellum** | `armstrong.cerebellum` | **Verified Skill Foundry:** Compiles multi-step deliberate Python/SymPy trajectories into typed, AST-audited, property-fuzzed deterministic MCP tools hot-mounted at runtime. |
-| **Sleep Spindle Daemon** | `armstrong.sleep` | **Slow-Wave / REM Consolidation:** Offline replay recalibrates per-layer Ghost thresholds $\tau_l$, prunes flaky Cerebellar tools, and prepares QLoRA / GRPO preference pairs. |
+| **Cortical Surgery & Streaming** | `armstrong.cortex` | Layer-major `.safetensors` streaming (`~/armstrong_recovery`), unnormalized `REAP` & legacy contrastive `CHAP` saliency profiling, pre-`topk` `-inf` router masking + renormalization (`CaleMoEMaskRuntime`), `NextN` `mtp.*` execution, `ViT` verification, and header-derived `< 8.0B` / `<= 5.5 GB` physical packing with separate `model-base-*.safetensors` and `model-deltas-*.safetensors` shards. |
+| **Integrity Firewall** | `armstrong.integrity` | Machine-validated `evidence_class` schema (`random_mini`, `real_weights_cpu`, `real_weights_gpu`, `projection`, `solver_or_simulation`), mute-model `0.0` canary, non-empty all-split disjointness, format-blind prompt AUROC (`<= 0.55`), header-derived byte/param budgets, and Ring-1 AST anti-fabrication firewall. |
+| **Subcortical Monitors** | `armstrong.subcortical` | `AccGhostMonitor` (fail-closed on missing policy keys or router-hash mismatch, with `GHOST_REASON_LOSS`), `MtpFreeEnergyMonitor`, `ThalamusSensoryGate`, and held-out `D_fit -> D_tune_quorum -> D_test` calibration against `token_entropy`, `1 - max_prob`, and real `MTP-KL`. |
+| **Memory & Cerebellum** | `armstrong.memory`, `armstrong.cerebellum` | `PersonalizedPageRankTripleStore` (formerly `HippoRAG`), default-off gated `TitansSurpriseMemory` (`alpha=0.0`), and MCP tool server (`SymPy`, `Z3`, AST-sandboxed Python). |
+| **Evaluation & Ring-0** | `armstrong.rsi` | SHA-256-locked Ring-0 evaluator (`artifacts/ring0_sha256_manifest.json`), one-shot sealed `VAULT_V2` evaluation, chunked `lm_head` held-out perplexity (`H_select` / `H_test`), and exact cold-reloaded per-item paired McNemar promotion gates. |
 
 ---
 
-## Hardware Profiles
-
-1. **Local Workstation (`configs/armstrong_5090.yaml` — 1x NVIDIA RTX 5090 32 GB GDDR7):**
-   - Layer-streamed BF16/FP8 CHAP saliency profiling (<12 GB peak VRAM).
-   - Full neuromorphic runtime in Blackwell `NVFP4` / `FP8` (~11.5–14.5 GB cortical weights after surgery + ~14 GB headroom for 262K hybrid DeltaNet KV cache, Ghost monitor, Titans fast weights, and tree rollouts).
-2. **Rented Cloud Cluster (`configs/cloud_rent_h100.yaml` — 4x–8x H100 / B200):**
-   - Full-dataset BF16 CHAP profiling with Expert Parallelism (`EP=4`), teacher-rewritten MCP trajectory distillation, and multi-turn `veRL-tool` Tree-GRPO training (`scripts/cloud_h100_launch.sh`).
-
----
-
-## Quickstart
+## Quickstart (Safe, Reproducible, Non-Destructive)
 
 ```bash
 pip install -e ".[dev]"
 
-# 1. Run full unit & neuromorphic integration test suite (no GPU download required)
+# 1. Run clean-clone reproducibility & integrity verification (zero untracked files)
+bash scripts/verify_clean_clone.sh
+
+# 2. Run unit & integration suite (add -m real_weights to run streamed ~/armstrong_recovery checks)
 pytest -v
 
-# 2. Generate Contrastive Calibration Probes (D_reason, D_trivia, D_arith)
-python scripts/01_generate_probes.py --out-dir probes --count-per-split 200
+# 3. Build uncontaminated training-only calibration/eval splits into a dedicated directory (never overwrites real probes)
+python scripts/22b_build_clean_preairgap_splits.py --out-dir data/clean_v110
 
-# 3. Run a fast synthetic end-to-end cognitive loop smoke test (CHAP + Ghost ACC + SymPy/HippoRAG + Cerebellum)
-armstrong-demo
-
-# 4. Profile live Qwen/Qwen3.6-35B-A3B on your RTX 5090 (or rented H100s) and export Brodmann mask + Ghost table
-python scripts/02_run_chap_profiler.py \
-    --config configs/armstrong_5090.yaml \
-    --probes-dir probes \
-    --out-mask artifacts/brodmann_chap_mask.json
-
-# 5. Physically strip excised expert MLP tensors from safetensors shards while preserving Ghost router rows
-python scripts/03_pack_pruned_model.py \
-    --model-dir /path/to/Qwen3.6-35B-A3B \
-    --mask artifacts/brodmann_chap_mask.json \
-    --out-dir checkpoints/armstrong-18b-a3b
+# 4. Run real-weight layer-major H_select audit against ~/armstrong_recovery (CPU, < 8 GiB RAM)
+python scripts/33_run_real_layer_major_hselect_audit.py --model-dir ~/armstrong_recovery/models/Qwen3.6-35B-A3B
 ```
+
+See [docs/AUDIT_ISSUES_REGISTER_DF11903.md](docs/AUDIT_ISSUES_REGISTER_DF11903.md), [docs/TECHNICAL_ISSUES_CLOSURE_LEDGER.md](docs/TECHNICAL_ISSUES_CLOSURE_LEDGER.md), and `.licenses/` for provenance, licensing (`Apache-2.0`; `GSM-Symbolic` is `CC-BY-NC-ND-4.0` non-commercial evaluation only), and pre-registered stopping rules.

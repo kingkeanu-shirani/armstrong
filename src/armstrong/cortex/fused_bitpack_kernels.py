@@ -727,7 +727,7 @@ class SharedExpertCatsMaskedFold(nn.Module):
         layer_idx: int = 0,
     ) -> None:
         super().__init__()
-        from armstrong.science.experimental_discovery_lab import NestedSwiGLUBitmaskCartridge
+        from armstrong.experimental.experimental_discovery_lab import NestedSwiGLUBitmaskCartridge
 
         self.shared_expert = shared_expert
         self.layer_idx = int(layer_idx)

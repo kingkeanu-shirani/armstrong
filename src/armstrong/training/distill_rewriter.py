@@ -1012,7 +1012,7 @@ class DistillationTrajectoryRewriter:
             raise ValueError(f"Unsupported format_style '{style}'. Expected 'legacy' or 'brain_v1'.")
 
         if style == "brain_v1":
-            from armstrong.runtime.cognitive_grammar import (
+            from armstrong.experimental.cognitive_grammar import (
                 format_call as _format_brain_v1_call,
                 format_cortex_block as _format_brain_v1_cortex_block,
                 format_nocicept as _format_brain_v1_nocicept,

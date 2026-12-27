@@ -58,11 +58,6 @@ fi
   --max-len "${MAX_LEN:-512}" \
   --out-mask "${BRODMANN_MASK}" \
   ${CHAP_EXTRA_FLAGS[@]+"${CHAP_EXTRA_FLAGS[@]}"}
-  --probes-dir "${CALIB_PROBES_DIR}" \
-  --quant-mode bf16_auto \
-  --batch-size "${BATCH_SIZE}" \
-  --max-len "${MAX_LEN:-512}" \
-  --out-mask "${BRODMANN_MASK}" ${CHAP_EXTRA_ARGS:-}
 
 echo "[Armstrong] Step 3/6: Deriving uniform-${UNIFORM_EXPERTS} ablation mask from ${BRODMANN_MASK}..."
 "${PYTHON_BIN}" - "${BRODMANN_MASK}" "${UNIFORM_MASK}" "${UNIFORM_EXPERTS}" <<'PY'

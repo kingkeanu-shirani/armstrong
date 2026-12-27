@@ -45,7 +45,7 @@ from armstrong.rsi.disagreement_opd import (
     compute_disagreement_opd_loss,
     run_disagreement_opd_verification_step,
 )
-from armstrong.rsi.meta_ignition import build_miniature_qwen35_12l_32e
+from armstrong.rsi.experimental.meta_ignition import build_miniature_qwen35_12l_32e
 from armstrong.rsi.real_token_canary import (
     RealAutoregressivePublicSolver,
     audit_solver_no_harness_shortcut,

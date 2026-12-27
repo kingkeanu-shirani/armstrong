@@ -16,9 +16,9 @@ from dataclasses import dataclass, field
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from armstrong.cortex.connectome_3d import ThalamicGainMode
-from armstrong.cortex.matryoshka_slicing import MatryoshkaSliceTier
-from armstrong.cortex.recurrent_depth import snapshot_hybrid_cache
+from armstrong.experimental.connectome_3d import ThalamicGainMode
+from armstrong.experimental.matryoshka_slicing import MatryoshkaSliceTier
+from armstrong.experimental.recurrent_depth import snapshot_hybrid_cache
 from armstrong.subcortical.basal_ganglia_gate import BasalGangliaDecision, BasalGangliaPathway
 from armstrong.subcortical.basal_router import ActionMode
 

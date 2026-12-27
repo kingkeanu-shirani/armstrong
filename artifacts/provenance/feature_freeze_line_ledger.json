@@ -1,0 +1,38 @@
+{
+  "generated_utc": "2026-12-27T11:48:23Z",
+  "before_df11903": {
+    "default_prod_modules": 78,
+    "default_prod_lines": 65830,
+    "experimental_modules": 0,
+    "experimental_lines": 0,
+    "script_count": 32
+  },
+  "after": {
+    "default_prod_modules": 62,
+    "default_prod_lines": 44995,
+    "experimental_modules": 20,
+    "experimental_lines": 21569,
+    "script_count": 30,
+    "delta_default_prod_lines": -20835,
+    "quarantined_modules": [
+      "armstrong.experimental.azr_self_play",
+      "armstrong.experimental.case_dynamic_k",
+      "armstrong.experimental.cognitive_grammar",
+      "armstrong.experimental.connectome_3d",
+      "armstrong.experimental.cortical_plasticity",
+      "armstrong.experimental.ephemeral_ttt",
+      "armstrong.experimental.evolve_engine",
+      "armstrong.experimental.experimental_discovery_lab",
+      "armstrong.experimental.frontier_graph",
+      "armstrong.experimental.frontier_rsi_hooks",
+      "armstrong.experimental.matryoshka_slicing",
+      "armstrong.experimental.meta_ignition",
+      "armstrong.experimental.prefrontal_world_model",
+      "armstrong.experimental.recurrent_depth",
+      "armstrong.experimental.tree_search",
+      "armstrong.experimental.venn_abers_calibration",
+      "armstrong.experimental.vllm_plugin",
+      "armstrong.experimental.wildcard_mechanisms"
+    ]
+  }
+}

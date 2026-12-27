@@ -35,7 +35,7 @@ from armstrong.cortex.state_and_kv_quant import (
     _build_rope_tables,
     evaluate_gdn_lrb_bdr_multi_step_drift,
 )
-from armstrong.science.experimental_discovery_lab import run_experiment_1_astrocyte_switchboard
+from armstrong.experimental.experimental_discovery_lab import run_experiment_1_astrocyte_switchboard
 from armstrong.subcortical.amygdala_salience import AmygdalaSalienceMonitor
 from armstrong.subcortical.basal_ganglia_gate import BasalGangliaGate
 from armstrong.subcortical.dentate_gyrus import DentateGyrusConfig, DentateGyrusSeparator

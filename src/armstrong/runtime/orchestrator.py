@@ -53,9 +53,9 @@ def build_omega_solver_hooks(
     Explicitly omits the killed ``W3b_agg_skip`` verification-skipping heuristic.
     Pass ``response_cls=SolverResponse`` when invoking the AGI gauntlet.
     """
-    from armstrong.memory.ephemeral_ttt import GridRuleSymmetrySolver
-    from armstrong.runtime.frontier_graph import FrontierGraph
-    from armstrong.runtime.wildcard_mechanisms import build_wildcard_solver_bundle
+    from armstrong.experimental.ephemeral_ttt import GridRuleSymmetrySolver
+    from armstrong.experimental.frontier_graph import FrontierGraph
+    from armstrong.experimental.wildcard_mechanisms import build_wildcard_solver_bundle
 
     arc_hook = GridRuleSymmetrySolver(use_perspective_consensus=True).as_arc_solver(
         response_cls=response_cls
@@ -86,7 +86,7 @@ def build_omega_solver_hooks(
         "epistemic_solver": w1.solve_epistemic_task,
     }
     if promoted_capabilities:
-        from armstrong.runtime.frontier_rsi_hooks import wrap_omega_hooks_with_promoted_capabilities
+        from armstrong.experimental.frontier_rsi_hooks import wrap_omega_hooks_with_promoted_capabilities
 
         hooks = wrap_omega_hooks_with_promoted_capabilities(
             hooks,
@@ -94,7 +94,7 @@ def build_omega_solver_hooks(
             response_cls=response_cls,
         )
     if enable_venn_abers_calibration:
-        from armstrong.runtime.venn_abers_calibration import HolisticTrajectoryCalibrator
+        from armstrong.experimental.venn_abers_calibration import HolisticTrajectoryCalibrator
 
         cal = (
             trajectory_calibrator
@@ -196,7 +196,7 @@ class ArmstrongBrainOrchestrator:
         if omega is not None:
             enable_all = bool(getattr(omega, "enable_omega", False))
             if enable_all or bool(getattr(omega, "enable_case_dynamic_k", False)):
-                from armstrong.cortex.case_dynamic_k import CaseDynamicKConfig, CaseDynamicKRouter
+                from armstrong.experimental.case_dynamic_k import CaseDynamicKConfig, CaseDynamicKRouter
 
                 self.case_router = CaseDynamicKRouter(
                     CaseDynamicKConfig(
@@ -207,7 +207,7 @@ class ArmstrongBrainOrchestrator:
                     )
                 )
             if enable_all or bool(getattr(omega, "enable_recurrent_depth", False)):
-                from armstrong.cortex.recurrent_depth import MacroBlockRecurrentDepthEngine
+                from armstrong.experimental.recurrent_depth import MacroBlockRecurrentDepthEngine
 
                 self.recurrent_engine = MacroBlockRecurrentDepthEngine(
                     model=self.substrate.model,
@@ -216,7 +216,7 @@ class ArmstrongBrainOrchestrator:
                     tau_halt=float(omega.recurrent_halt_kl),
                 )
             if enable_all or bool(getattr(omega, "enable_ephemeral_ttt", False)):
-                from armstrong.memory.ephemeral_ttt import (
+                from armstrong.experimental.ephemeral_ttt import (
                     InPlaceTTTAdapter,
                     UnifiedFastWeightCoordinator,
                 )
@@ -230,7 +230,7 @@ class ArmstrongBrainOrchestrator:
                     ttt=self.inplace_ttt,
                 )
             if enable_all or bool(getattr(omega, "enable_null_space_plasticity", False)):
-                from armstrong.sleep.cortical_plasticity import (
+                from armstrong.experimental.cortical_plasticity import (
                     HebbianRouterEligibility,
                     MemoryRoutingController,
                     NascentStemCellLoRAPool,
@@ -254,11 +254,11 @@ class ArmstrongBrainOrchestrator:
                     min_workflow_steps=int(cfg.cerebellum.min_verified_steps_to_compile),
                 )
             if enable_all or bool(getattr(omega, "enable_conformal_epistemic", False)):
-                from armstrong.runtime.wildcard_mechanisms import ConformalEpistemicCalibrator
+                from armstrong.experimental.wildcard_mechanisms import ConformalEpistemicCalibrator
 
                 self.conformal_calibrator = ConformalEpistemicCalibrator()
             if enable_all or bool(getattr(omega, "enable_varentropy_deepconf", False)):
-                from armstrong.runtime.wildcard_mechanisms import VarentropyDeepConfGate
+                from armstrong.experimental.wildcard_mechanisms import VarentropyDeepConfGate
 
                 self.varentropy_gate = VarentropyDeepConfGate()
 
@@ -274,7 +274,7 @@ class ArmstrongBrainOrchestrator:
         enable_ridge = bool(conn_cfg is not None and getattr(conn_cfg, "enable_ridge_compensation", False))
 
         if enable_c3d:
-            from armstrong.cortex.connectome_3d import (
+            from armstrong.experimental.connectome_3d import (
                 Connectome3DTopology,
                 ThalamicGainConfig,
                 ThalamicGainMode,
@@ -315,14 +315,14 @@ class ArmstrongBrainOrchestrator:
             )
 
         if enable_mat:
-            from armstrong.cortex.matryoshka_slicing import (
+            from armstrong.experimental.matryoshka_slicing import (
                 MatryoshkaSliceRuntime,
                 MatryoshkaSliceTier,
             )
 
             lobe_map: Optional[Dict[int, Dict[str, List[int]]]] = None
             if self.connectome is not None:
-                from armstrong.cortex.connectome_3d import PLASTIC_LOBES
+                from armstrong.experimental.connectome_3d import PLASTIC_LOBES
 
                 lobe_map = {
                     int(l_idx): {
@@ -439,7 +439,7 @@ class ArmstrongBrainOrchestrator:
                 "ThalamicReticularController is not enabled. "
                 "Set cfg.connectome.enable_connectome_3d = True."
             )
-        from armstrong.cortex.connectome_3d import ThalamicGainMode
+        from armstrong.experimental.connectome_3d import ThalamicGainMode
 
         resolved = mode if isinstance(mode, ThalamicGainMode) else ThalamicGainMode(str(mode))
         self.trn_controller.set_mode(resolved)

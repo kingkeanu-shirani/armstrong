@@ -98,14 +98,14 @@ def test_phase1_frontier_tier_headroom_and_symmetric_script15_audit(tmp_path: Pa
 
 def test_phase1_rolling_incumbent_errorbook_rotation_and_noop_disqualification(tmp_path: Path) -> None:
     """Verifies rolling incumbent advancement, ErrorBook n00 lobe rotation, and zero-step no-op rejection."""
-    from armstrong.cortex.connectome_3d import FunctionalLobe
+    from armstrong.experimental.connectome_3d import FunctionalLobe
     from armstrong.rsi.endogenous_rsi_runner import (
         EndogenousEditProposal,
         EndogenousRsiConfig,
         EndogenousRsiRunner,
         RsiRung,
     )
-    from armstrong.rsi.meta_ignition import build_miniature_qwen35_12l_32e
+    from armstrong.rsi.experimental.meta_ignition import build_miniature_qwen35_12l_32e
 
     bundle = build_miniature_qwen35_12l_32e(
         seed=2027, num_layers=4, num_experts=16, hidden_size=32, moe_intermediate_size=16,
@@ -255,8 +255,8 @@ def test_phase3_hadamard_gdn_replay_ssm_and_isobyte_compression_primitives(tmp_p
         fwht_blockwise,
         ifwht_blockwise,
     )
-    from armstrong.cortex.connectome_3d import FunctionalLobe
-    from armstrong.rsi.meta_ignition import build_miniature_qwen35_12l_32e
+    from armstrong.experimental.connectome_3d import FunctionalLobe
+    from armstrong.rsi.experimental.meta_ignition import build_miniature_qwen35_12l_32e
 
     # 1. Walsh-Hadamard ortho-involution exact round-trip
     gen = torch.Generator().manual_seed(1969)

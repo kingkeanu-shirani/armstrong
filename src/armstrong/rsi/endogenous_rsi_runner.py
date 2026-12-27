@@ -43,7 +43,7 @@ from armstrong.cerebellum.skill_compiler import (
     VerifiedToolStep,
 )
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
-from armstrong.cortex.connectome_3d import (
+from armstrong.experimental.connectome_3d import (
     PLASTIC_LOBES,
     Connectome3DTopology,
     ExpertCoord3D,
@@ -51,7 +51,7 @@ from armstrong.cortex.connectome_3d import (
     ThalamicGainMode,
     ThalamicReticularController,
 )
-from armstrong.cortex.matryoshka_slicing import (
+from armstrong.experimental.matryoshka_slicing import (
     MatryoshkaSliceRuntime,
     MatryoshkaSliceTier,
     build_nested_order,
@@ -73,14 +73,14 @@ from armstrong.subcortical.roc_calibration import macro_block_layer_ranges
 from armstrong.cortex.substrate import CorticalSubstrate
 from armstrong.rsi.airgap_guard import AirGappedExecutionGuard, AirGapReport
 from armstrong.rsi.error_book import ErrorBook
-from armstrong.rsi.evolve_engine import EvolveBlockParser
+from armstrong.rsi.experimental.evolve_engine import EvolveBlockParser
 from armstrong.rsi.statistical_gate import (
     PairedPromotionDecision,
     RsiEvalSplit,
     StatisticalPromotionGate,
 )
 from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator
-from armstrong.sleep.cortical_plasticity import (
+from armstrong.experimental.cortical_plasticity import (
     HomeostaticSvdMitosis,
     NascentStemCellLoRAPool,
     NullSpaceSleepConsolidator,

@@ -13,7 +13,7 @@ from armstrong.cortex.cale_mask_runtime import CaleMoEMaskRuntime
 from armstrong.cortex.substrate import CorticalSubstrate
 from armstrong.memory.titans_adapter import TitansSurpriseMemory
 from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator
-from armstrong.runtime.tree_search import InformationGainTreeVerifier
+from armstrong.experimental.tree_search import InformationGainTreeVerifier
 from armstrong.subcortical.acc_ghost_monitor import AccGhostMonitor, AlarmKind
 from armstrong.subcortical.basal_router import ActionMode, BasalGangliaRouter
 from armstrong.subcortical.mtp_free_energy import ComputeRegime, MtpFreeEnergyMonitor
@@ -458,7 +458,7 @@ class ArmstrongLiveDecoder:
             raise RuntimeError(
                 "ThalamicReticularController is not attached to this ArmstrongLiveDecoder."
             )
-        from armstrong.cortex.connectome_3d import ThalamicGainMode
+        from armstrong.experimental.connectome_3d import ThalamicGainMode
 
         resolved = mode if isinstance(mode, ThalamicGainMode) else ThalamicGainMode(str(mode))
         self.trn_controller.set_mode(resolved)
@@ -1187,7 +1187,7 @@ class ArmstrongLiveDecoder:
 
         grammar_parser: Optional[Any] = None
         if self.enable_cognitive_grammar:
-            from armstrong.runtime.cognitive_grammar import GrammarEventKind, StreamingCognitiveParser
+            from armstrong.experimental.cognitive_grammar import GrammarEventKind, StreamingCognitiveParser
 
             grammar_parser = StreamingCognitiveParser()
         else:

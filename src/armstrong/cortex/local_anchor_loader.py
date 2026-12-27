@@ -39,13 +39,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 DEFAULT_CACHE_DIRS: Tuple[str, ...] = (
+    "~/armstrong_recovery/models",
+    "~/armstrong_recovery/checkpoints",
     "~/.cache/huggingface/hub",
     "/tmp/hf_nvme",
     "checkpoints",
 )
 _WEIGHT_EXTS: Tuple[str, ...] = (".safetensors", ".bin")
 _NON_MODEL_WEIGHT_NAMES = frozenset({"ghost_receptors.safetensors"})
-_MODEL_DIR_KEYWORDS: Tuple[str, ...] = ("qwen3", "qwen3.5", "qwen3_5", "armstrong")
+_MODEL_DIR_KEYWORDS: Tuple[str, ...] = ("qwen3", "qwen3.5", "qwen3_5", "qwen3.6", "qwen3_6", "armstrong")
 _SPACE_RE = re.compile(r"\s+")
 
 

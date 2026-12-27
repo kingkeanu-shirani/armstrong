@@ -34,7 +34,7 @@ from armstrong.cerebellum.skill_compiler import (
     VerifiedToolStep,
 )
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask
-from armstrong.sleep.cortical_plasticity import NullSpaceSleepConsolidator
+from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")

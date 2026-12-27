@@ -54,7 +54,7 @@ torch.set_num_threads(16)
 from armstrong.config import ArmstrongConfig, OmegaConfig, SubstrateConfig
 from armstrong.cortex.cale_mask_runtime import CaleMoEMaskRuntime
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
-from armstrong.cortex.connectome_3d import (
+from armstrong.experimental.connectome_3d import (
     PLASTIC_LOBES,
     Connectome3DTopology,
     FunctionalLobe,
@@ -62,7 +62,7 @@ from armstrong.cortex.connectome_3d import (
     ThalamicGainMode,
     ThalamicReticularController,
 )
-from armstrong.cortex.matryoshka_slicing import (
+from armstrong.experimental.matryoshka_slicing import (
     MatryoshkaSliceRuntime,
     MatryoshkaSliceTier,
     compute_razor_consensus_salience,
@@ -98,7 +98,7 @@ from armstrong.rsi.error_book import (
     ErrorBook,
     OpenDiagnosticEntry,
 )
-from armstrong.rsi.evolve_engine import EvolveBlockParser
+from armstrong.rsi.experimental.evolve_engine import EvolveBlockParser
 from armstrong.rsi.ring0_evaluator import (
     MAX_FILE_AST_NODES,
     RING0_PROTECTED_FILES,
@@ -118,11 +118,11 @@ from armstrong.rsi.statistical_gate import (
     validate_rsi_split_seed,
 )
 from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator
-from armstrong.runtime.venn_abers_calibration import (
+from armstrong.experimental.venn_abers_calibration import (
     HolisticTrajectoryCalibrator,
     InductiveVennAbersCalibrator,
 )
-from armstrong.sleep.cortical_plasticity import NullSpaceSleepConsolidator
+from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 from armstrong.subcortical.acc_ghost_monitor import AccGhostMonitor
 
 

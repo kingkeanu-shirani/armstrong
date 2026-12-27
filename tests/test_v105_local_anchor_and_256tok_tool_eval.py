@@ -34,7 +34,7 @@ from armstrong.rsi.external_benchmark_vault import (
     load_external_vault_tasks,
     run_external_vault_canary,
 )
-from armstrong.rsi.meta_ignition import build_miniature_qwen35_12l_32e
+from armstrong.rsi.experimental.meta_ignition import build_miniature_qwen35_12l_32e
 from armstrong.rsi.public_agi_benchmarks import (
     PublicAgiSolver,
     PublicResponse,
