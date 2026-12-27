@@ -1,0 +1,1530 @@
+#!/usr/bin/env python3
+"""Project Armstrong v1.1.0-audit — Phase 6B Stage 1 `<8.0B` / `<=5.50 GB` Gen-0 Builder, Cold-Reloader & Evaluator.
+
+Builds, verifies, exports, cold-reloads (after parent cache purge), uploads privately to
+HuggingFace (`beyblado5/armstrong-qwen3.6-sub8b`), and evaluates `Gen-0` and 4-bit `NF4`
+`Qwen/Qwen3.5-4B` under pre-registered stopping rules S3, S4, and S5.
+
+Design invariants:
+  - Preserves 27-block Vision Encoder (`model.visual.*`, 0.447B) intact (group-128 INT8 2D + BF16 1D).
+  - Preserves and executes 0.845B MTP (`mtp.*` NextN) with group-128 INT4 routed experts (never 1.58-bit ternary)
+    and BF16 norms/fc/attention/routers/shared_expert.
+  - Preserves all 6,092 experts of the S2-winning mask (`clean_laminar_85_38_75_6092`) using
+    singleton-preserving REAM + Sub-MoE shared bases packed at group-128 INT4 (`model-base-*.safetensors`),
+    INT8 on `lm_head`, token mixers (`linear_attn`/`self_attn`), and `shared_expert`, INT4 on `embed_tokens`,
+    FP32-accumulated `(1 + w)` centered `Qwen3_5MoeRMSNorm`, and unpacked BF16 activation-aware EoRA
+    low-rank deltas (`<= 0.65B` params / `<= 1.30 GB`) exclusively in `model-deltas-*.safetensors`.
+  - Strict physical header gate via `verify_exported_checkpoint_physical_budget` (`< 8.0B` logical params,
+    `<= 5.50 GB` decimal directory bytes).
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import gc
+import hashlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import struct
+import sys
+import time
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SRC_DIR = _REPO_ROOT / "src"
+if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from armstrong.cortex.eora_compensation import build_template_disjoint_tool_call_eval
+from armstrong.cortex.sub8b_merger import verify_exported_checkpoint_physical_budget
+from armstrong.cortex.substrate import CorticalSubstrate, SubstrateConfig
+from armstrong.integrity import validate_evidence_record
+from armstrong.rsi.ring0_evaluator import Ring0Evaluator
+
+_S34_MOD = None
+
+
+def _s34() -> Any:
+    global _S34_MOD
+    if _S34_MOD is None:
+        spec = importlib.util.spec_from_file_location("armstrong_s34", str(_REPO_ROOT / "scripts/34_run_phase6_audit_pod.py"))
+        mod = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(mod)
+        _S34_MOD = mod
+    return _S34_MOD
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Vectorized Group-128 Symmetric INT4 / INT8 Codecs (Zero Ternary, Fast GPU/CPU)
+# ---------------------------------------------------------------------------
+
+def pack_int4_g128(tensor: torch.Tensor, group_size: int = 128) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
+    """Pack arbitrary tensor into symmetric group-128 signed INT4 (2 nibbles per uint8 byte) + FP16 scales."""
+    orig_shape = list(tensor.shape)
+    orig_numel = int(tensor.numel())
+    flat = tensor.detach().float().reshape(-1)
+    pad_len = (group_size - (orig_numel % group_size)) % group_size
+    if pad_len:
+        flat = F.pad(flat, (0, pad_len))
+    groups = flat.view(-1, group_size)
+    max_abs = groups.abs().amax(dim=1, keepdim=True).clamp_min(1e-8)
+    scales = (max_abs / 7.0).to(torch.float16).squeeze(1)
+    scales_f = scales.float().unsqueeze(1).clamp_min(1e-8)
+    q = torch.round(groups / scales_f).clamp(-8.0, 7.0).to(torch.int16).reshape(-1)
+    if q.numel() % 2 != 0:
+        q = F.pad(q, (0, 1))
+    u = (q + 8).to(torch.uint8)
+    packed = (u[0::2] & 0x0F) | ((u[1::2] & 0x0F) << 4)
+    meta = {"codec": "int4_g128", "orig_shape": orig_shape, "orig_numel": orig_numel, "group_size": int(group_size)}
+    return packed.contiguous().cpu(), scales.contiguous().cpu(), meta
+
+
+def unpack_int4_g128(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    orig_shape: Sequence[int],
+    *,
+    group_size: int = 128,
+    dtype: torch.dtype = torch.bfloat16,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    """Fast vectorized unpack of symmetric group-128 INT4."""
+    pk = packed.to(device=device) if device is not None else packed
+    sc = scales.to(device=device, dtype=torch.float32) if device is not None else scales.float()
+    lo = (pk & 0x0F).to(torch.int16) - 8
+    hi = ((pk >> 4) & 0x0F).to(torch.int16) - 8
+    u = torch.stack((lo, hi), dim=-1).reshape(-1)
+    n_groups = int(sc.numel())
+    u = u[: n_groups * group_size].view(n_groups, group_size).float()
+    out = (u * sc.unsqueeze(1)).reshape(-1)
+    orig_numel = 1
+    for d in orig_shape:
+        orig_numel *= int(d)
+    return out[:orig_numel].view(list(orig_shape)).to(dtype=dtype)
+
+
+def pack_int8_g128(tensor: torch.Tensor, group_size: int = 128) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
+    """Pack arbitrary tensor into symmetric group-128 signed INT8 (offset +128 uint8) + FP16 scales."""
+    orig_shape = list(tensor.shape)
+    orig_numel = int(tensor.numel())
+    flat = tensor.detach().float().reshape(-1)
+    pad_len = (group_size - (orig_numel % group_size)) % group_size
+    if pad_len:
+        flat = F.pad(flat, (0, pad_len))
+    groups = flat.view(-1, group_size)
+    max_abs = groups.abs().amax(dim=1, keepdim=True).clamp_min(1e-8)
+    scales = (max_abs / 127.0).to(torch.float16).squeeze(1)
+    scales_f = scales.float().unsqueeze(1).clamp_min(1e-8)
+    q = torch.round(groups / scales_f).clamp(-127.0, 127.0).to(torch.int16).reshape(-1)
+    u = (q[:orig_numel] + 128).to(torch.uint8)
+    meta = {"codec": "int8_g128", "orig_shape": orig_shape, "orig_numel": orig_numel, "group_size": int(group_size)}
+    return u.contiguous().cpu(), scales.contiguous().cpu(), meta
+
+
+def unpack_int8_g128(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    orig_shape: Sequence[int],
+    *,
+    group_size: int = 128,
+    dtype: torch.dtype = torch.bfloat16,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    """Fast vectorized unpack of symmetric group-128 INT8."""
+    pk = packed.to(device=device) if device is not None else packed
+    sc = scales.to(device=device, dtype=torch.float32) if device is not None else scales.float()
+    orig_numel = int(pk.numel())
+    n_groups = int(sc.numel())
+    pad_len = n_groups * group_size - orig_numel
+    q = pk.to(torch.int16) - 128
+    if pad_len > 0:
+        q = F.pad(q, (0, pad_len))
+    out = (q.view(n_groups, group_size).float() * sc.unsqueeze(1)).reshape(-1)[:orig_numel]
+    return out.view(list(orig_shape)).to(dtype=dtype)
+
+
+# ---------------------------------------------------------------------------
+# Singleton-Preserving REAM Alignment + Sub-MoE Shared Basis + GPU EoRA
+# ---------------------------------------------------------------------------
+
+def _greedy_max_cosine_perm(ref_sig: torch.Tensor, cand_sig: torch.Tensor) -> torch.Tensor:
+    """Greedy bijective neuron permutation maximizing cosine similarity between [I, D] channel signatures."""
+    ref_n = F.normalize(ref_sig.float(), dim=-1)
+    cand_n = F.normalize(cand_sig.float(), dim=-1)
+    sim = ref_n @ cand_n.T  # [I, I]: row=ref slot j, col=cand neuron k
+    inter = int(sim.shape[0])
+    perm = torch.empty(inter, dtype=torch.long, device=sim.device)
+    used = torch.zeros(inter, dtype=torch.bool, device=sim.device)
+    # Match ref channels in descending order of peak similarity for high alignment quality
+    order = torch.argsort(sim.max(dim=1).values, descending=True)
+    neg_inf = torch.tensor(float("-inf"), dtype=sim.dtype, device=sim.device)
+    for j in order.tolist():
+        row = sim[j].masked_fill(used, neg_inf)
+        best_k = int(torch.argmax(row).item())
+        perm[j] = best_k
+        used[best_k] = True
+    return perm
+
+
+@torch.no_grad()
+def merge_layer_ream_submoe_eora(
+    gu_w: torch.Tensor,
+    dn_w: torch.Tensor,
+    reap_sal: torch.Tensor,
+    gram_in: Optional[torch.Tensor],
+    *,
+    num_singletons: int = 7,
+    num_clusters: int = 12,
+    eora_rank: int = 13,
+    device: torch.device,
+) -> Dict[str, Any]:
+    """Perform singleton-preserving REAM clustering, INT4 base quantization, and activation-aware EoRA on one layer.
+
+    Args:
+        gu_w: `[K, 2*I, H]` sliced expert gate_up_proj weights.
+        dn_w: `[K, H, I]` sliced expert down_proj weights.
+        reap_sal: `[K]` REAP saliency scores (positive weights).
+        gram_in: `[H, H]` FP32 calibration input covariance matrix (or None for identity EoRA).
+    """
+    k_exp = int(gu_w.shape[0])
+    two_i, h_dim = int(gu_w.shape[1]), int(gu_w.shape[2])
+    inter = int(dn_w.shape[2])
+    assert two_i == 2 * inter
+
+    gu_d = gu_w.to(device=device, dtype=torch.float32)
+    dn_d = dn_w.to(device=device, dtype=torch.float32)
+    sal = reap_sal.to(device=device, dtype=torch.float32).clamp_min(1e-6)
+
+    n_sing = min(max(0, int(num_singletons)), k_exp)
+    rem = k_exp - n_sing
+    n_clust = min(max(1, int(num_clusters)), rem) if rem > 0 else 0
+    total_bases = n_sing + n_clust
+
+    sorted_e = torch.argsort(sal, descending=True).tolist()
+    singleton_eids = sorted_e[:n_sing]
+    cluster_eids = sorted_e[n_sing:]
+
+    expert_to_cluster = torch.zeros(k_exp, dtype=torch.uint8, device=device)
+    cluster_members: List[List[int]] = []
+    for c_idx, eid in enumerate(singleton_eids):
+        expert_to_cluster[eid] = c_idx
+        cluster_members.append([eid])
+
+    if cluster_eids and n_clust > 0:
+        # Compact expert descriptors: mean/std/norm projection over down_proj & gate_up_proj for cosine clustering
+        sub_dn = dn_d[cluster_eids]  # [M, H, I]
+        sub_gu = gu_d[cluster_eids]  # [M, 2*I, H]
+        # Random-free deterministic sketch: row/col energy + SVD-free strided slices
+        d_feat = torch.cat(
+            [
+                sub_dn.mean(dim=-1),                 # [M, H]
+                sub_gu[:, :inter, :].mean(dim=1),    # [M, H]
+                sub_gu[:, inter:, :].mean(dim=1),    # [M, H]
+            ],
+            dim=-1,
+        )
+        d_feat = F.normalize(d_feat, dim=-1)
+        m_cnt = len(cluster_eids)
+
+        # Deterministic farthest-first seeding starting from highest-REAP remaining expert
+        medoid_local: List[int] = [0]
+        if n_clust > 1:
+            sim_to_sel = d_feat @ d_feat[0:1].T  # [M, 1]
+            max_sim = sim_to_sel.squeeze(1)
+            for _ in range(1, n_clust):
+                nxt = int(torch.argmin(max_sim).item())
+                medoid_local.append(nxt)
+                cur_sim = d_feat @ d_feat[nxt]
+                max_sim = torch.maximum(max_sim, cur_sim)
+        centroids = d_feat[medoid_local].clone()  # [C, 3H]
+
+        # 3 Lloyd cosine refinement steps
+        assign = torch.zeros(m_cnt, dtype=torch.long, device=device)
+        for _ in range(3):
+            sims = d_feat @ centroids.T  # [M, C]
+            assign = torch.argmax(sims, dim=-1)
+            for ci in range(n_clust):
+                idx_c = torch.where(assign == ci)[0]
+                if idx_c.numel() > 0:
+                    w_c = sal[torch.tensor([cluster_eids[j] for j in idx_c.tolist()], device=device)].unsqueeze(1)
+                    centroids[ci] = F.normalize((d_feat[idx_c] * w_c).sum(dim=0, keepdim=True), dim=-1).squeeze(0)
+
+        for ci in range(n_clust):
+            members = [cluster_eids[j] for j in range(m_cnt) if int(assign[j].item()) == ci]
+            if not members:
+                # Guarantee every allocated base slot is populated
+                members = [cluster_eids[medoid_local[ci]]]
+            c_global = n_sing + ci
+            # Put highest-REAP member first as REAM alignment medoid
+            members.sort(key=lambda e: float(sal[e].item()), reverse=True)
+            for e in members:
+                expert_to_cluster[e] = c_global
+            cluster_members.append(members)
+
+    # REAM SwiGLU intermediate-channel alignment within each cluster (function-preserving!)
+    gu_aligned = gu_d.clone()
+    dn_aligned = dn_d.clone()
+    gu_bases_bf16 = torch.zeros((total_bases, two_i, h_dim), dtype=torch.float32, device=device)
+    dn_bases_bf16 = torch.zeros((total_bases, h_dim, inter), dtype=torch.float32, device=device)
+
+    for c_idx, members in enumerate(cluster_members):
+        ref_e = members[0]
+        if len(members) > 1:
+            ref_sig = torch.cat(
+                [gu_d[ref_e, :inter, :], gu_d[ref_e, inter:, :], dn_d[ref_e].T],
+                dim=-1,
+            )  # [I, 3*H]
+            for e in members[1:]:
+                cand_sig = torch.cat(
+                    [gu_d[e, :inter, :], gu_d[e, inter:, :], dn_d[e].T],
+                    dim=-1,
+                )
+                perm = _greedy_max_cosine_perm(ref_sig, cand_sig)
+                gu_aligned[e, :inter, :] = gu_d[e, perm, :]
+                gu_aligned[e, inter:, :] = gu_d[e, inter + perm, :]
+                dn_aligned[e, :, :] = dn_d[e, :, perm]
+
+        w_mem = sal[members]
+        w_mem = w_mem / w_mem.sum().clamp_min(1e-8)
+        gu_bases_bf16[c_idx] = (gu_aligned[members] * w_mem.view(-1, 1, 1)).sum(dim=0)
+        dn_bases_bf16[c_idx] = (dn_aligned[members] * w_mem.view(-1, 1, 1)).sum(dim=0)
+
+    # Quantize shared bases to symmetric group-128 INT4 and dequantize for residual EoRA fitting
+    gu_b_pk, gu_b_sc, gu_b_meta = pack_int4_g128(gu_bases_bf16, group_size=128)
+    dn_b_pk, dn_b_sc, dn_b_meta = pack_int4_g128(dn_bases_bf16, group_size=128)
+    gu_bases_deq = unpack_int4_g128(gu_b_pk, gu_b_sc, gu_b_meta["orig_shape"], dtype=torch.float32, device=device)
+    dn_bases_deq = unpack_int4_g128(dn_b_pk, dn_b_sc, dn_b_meta["orig_shape"], dtype=torch.float32, device=device)
+
+    # Build damped Cholesky L_in for activation-aware EoRA on gate_up_proj
+    L_in: Optional[torch.Tensor] = None
+    if gram_in is not None and gram_in.shape == (h_dim, h_dim):
+        g_dev = gram_in.to(device=device, dtype=torch.float32)
+        diag_mean = float(g_dev.diag().mean().item())
+        if math.isfinite(diag_mean) and diag_mean > 0.0:
+            g_damped = g_dev + (1e-2 * diag_mean) * torch.eye(h_dim, device=device, dtype=torch.float32)
+            try:
+                L_in = torch.linalg.cholesky(g_damped)  # lower-triangular: G = L @ L^T
+            except RuntimeError:
+                L_in = None
+
+    r_eff = min(int(eora_rank), inter, h_dim)
+    gu_da = torch.zeros((k_exp, two_i, r_eff), dtype=torch.bfloat16, device=device)
+    gu_db = torch.zeros((k_exp, r_eff, h_dim), dtype=torch.bfloat16, device=device)
+    dn_da = torch.zeros((k_exp, h_dim, r_eff), dtype=torch.bfloat16, device=device)
+    dn_db = torch.zeros((k_exp, r_eff, inter), dtype=torch.bfloat16, device=device)
+
+    if r_eff > 0:
+        q_gu = min(r_eff + 4, two_i, h_dim)
+        q_dn = min(r_eff + 4, h_dim, inter)
+        for e in range(k_exp):
+            c_idx = int(expert_to_cluster[e].item())
+            resid_gu = gu_aligned[e] - gu_bases_deq[c_idx]  # [2*I, H]
+            if L_in is not None:
+                mat_gu = resid_gu @ L_in
+                u_g, s_g, v_g = torch.svd_lowrank(mat_gu, q=q_gu, niter=2)
+                a_g = u_g[:, :r_eff] * s_g[:r_eff].unsqueeze(0)  # [2*I, r]
+                # Solve L_in^T @ B^T = V_r  -> B = (solve_triangular(L_in.T, V_r, upper=True)).T
+                b_t = torch.linalg.solve_triangular(L_in.T, v_g[:, :r_eff], upper=True)
+                b_g = b_t.T  # [r, H]
+                if not (torch.isfinite(a_g).all() and torch.isfinite(b_g).all()):
+                    u_g, s_g, v_g = torch.svd_lowrank(resid_gu, q=q_gu, niter=2)
+                    a_g = u_g[:, :r_eff] * s_g[:r_eff].unsqueeze(0)
+                    b_g = v_g[:, :r_eff].T
+            else:
+                u_g, s_g, v_g = torch.svd_lowrank(resid_gu, q=q_gu, niter=2)
+                a_g = u_g[:, :r_eff] * s_g[:r_eff].unsqueeze(0)
+                b_g = v_g[:, :r_eff].T
+            gu_da[e] = a_g.to(torch.bfloat16)
+            gu_db[e] = b_g.to(torch.bfloat16)
+
+            resid_dn = dn_aligned[e] - dn_bases_deq[c_idx]  # [H, I]
+            u_d, s_d, v_d = torch.svd_lowrank(resid_dn, q=q_dn, niter=2)
+            dn_da[e] = (u_d[:, :r_eff] * s_d[:r_eff].unsqueeze(0)).to(torch.bfloat16)
+            dn_db[e] = v_d[:, :r_eff].T.to(torch.bfloat16)
+
+    # Reconstructed tensors for Step 3 (merged BF16), Step 4 (INT4 no deltas), Step 5 (INT4 + BF16 deltas)
+    idx_l = expert_to_cluster.long()
+    gu_step3 = gu_bases_bf16.to(torch.bfloat16)[idx_l].cpu()
+    dn_step3 = dn_bases_bf16.to(torch.bfloat16)[idx_l].cpu()
+    gu_step4 = gu_bases_deq.to(torch.bfloat16)[idx_l].cpu()
+    dn_step4 = dn_bases_deq.to(torch.bfloat16)[idx_l].cpu()
+    gu_step5 = (gu_bases_deq.to(torch.bfloat16)[idx_l] + torch.bmm(gu_da, gu_db)).cpu()
+    dn_step5 = (dn_bases_deq.to(torch.bfloat16)[idx_l] + torch.bmm(dn_da, dn_db)).cpu()
+
+    return {
+        "expert_to_cluster": expert_to_cluster.cpu(),
+        "gu_bases_int4": gu_b_pk,
+        "gu_bases_scales": gu_b_sc,
+        "gu_bases_meta": gu_b_meta,
+        "dn_bases_int4": dn_b_pk,
+        "dn_bases_scales": dn_b_sc,
+        "dn_bases_meta": dn_b_meta,
+        "eora_gu_delta_a": gu_da.cpu(),
+        "eora_gu_delta_b": gu_db.cpu(),
+        "eora_dn_delta_a": dn_da.cpu(),
+        "eora_dn_delta_b": dn_db.cpu(),
+        "gu_step3": gu_step3,
+        "dn_step3": dn_step3,
+        "gu_step4": gu_step4,
+        "dn_step4": dn_step4,
+        "gu_step5": gu_step5,
+        "dn_step5": dn_step5,
+        "num_bases": int(total_bases),
+        "num_singletons": int(n_sing),
+        "num_clusters": int(n_clust),
+        "eora_rank": int(r_eff),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Chunked H_select / H_test Perplexity & Dense-Parent KL
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def evaluate_model_ppl_and_kl_gpu(
+    model: nn.Module,
+    tok: Any,
+    seqs: Sequence[str],
+    *,
+    max_seq_len: int = 256,
+    batch_size: int = 4,
+    lm_head_chunk_size: int = 128,
+    parent_normed_hidden_list: Optional[List[torch.Tensor]] = None,
+    parent_lm_head_w: Optional[torch.Tensor] = None,
+    return_normed_hidden: bool = False,
+) -> Tuple[Dict[str, Any], List[float], Optional[List[torch.Tensor]]]:
+    s34 = _s34()
+    device = s34._get_text_device(model)
+    lm_w = s34._get_lm_head_weight(model)
+    per_seq_nll: List[float] = []
+    total_nll = 0.0
+    total_kl = 0.0
+    total_toks = 0
+    saved_h: Optional[List[torch.Tensor]] = [] if return_normed_hidden else None
+
+    for b0 in range(0, len(seqs), max(1, int(batch_size))):
+        batch_txt = list(seqs[b0 : b0 + batch_size])
+        enc = tok(batch_txt, return_tensors="pt", padding=True, truncation=True, max_length=int(max_seq_len))
+        inp = enc["input_ids"].to(device)
+        am = enc["attention_mask"].to(device)
+        h = s34._extract_backbone_hidden_states(model, inp, am)
+        if saved_h is not None:
+            saved_h.append(h.detach().to(torch.bfloat16).cpu())
+
+        shift_h = h[:, :-1, :]
+        shift_y = inp[:, 1:]
+        shift_m = am[:, 1:].bool()
+        bsz = int(shift_h.shape[0])
+
+        p_h_batch: Optional[torch.Tensor] = None
+        if parent_normed_hidden_list is not None:
+            p_h_batch = parent_normed_hidden_list[b0 // max(1, int(batch_size))].to(device=device, dtype=lm_w.dtype)
+
+        for i in range(bsz):
+            m_i = shift_m[i]
+            n_i = int(m_i.sum().item())
+            if n_i <= 0:
+                per_seq_nll.append(0.0)
+                continue
+            hi = shift_h[i][m_i]
+            yi = shift_y[i][m_i]
+            phi = p_h_batch[i, :-1, :][m_i] if p_h_batch is not None else None
+            seq_nll = 0.0
+            seq_kl = 0.0
+            for c0 in range(0, n_i, max(1, int(lm_head_chunk_size))):
+                c1 = min(n_i, c0 + max(1, int(lm_head_chunk_size)))
+                lg = F.linear(hi[c0:c1].to(lm_w.dtype), lm_w).float()
+                seq_nll += float(F.cross_entropy(lg, yi[c0:c1], reduction="sum").item())
+                if phi is not None and parent_lm_head_w is not None:
+                    plw = parent_lm_head_w.to(device=device, dtype=lm_w.dtype)
+                    plg = F.linear(phi[c0:c1], plw).float()
+                    p_prob = F.softmax(plg, dim=-1).clamp_min(1e-12)
+                    q_logp = F.log_softmax(lg, dim=-1)
+                    kl_sum = float((p_prob * (p_prob.log() - q_logp)).sum(dim=-1).sum().item())
+                    seq_kl += max(0.0, kl_sum)
+            per_seq_nll.append(seq_nll / n_i)
+            total_nll += seq_nll
+            total_kl += seq_kl
+            total_toks += n_i
+
+    mean_nll = total_nll / max(total_toks, 1)
+    summary = {
+        "mean_nll": round(mean_nll, 6),
+        "perplexity": round(math.exp(min(mean_nll, 50.0)), 6),
+        "mean_kl_vs_parent": round(total_kl / max(total_toks, 1), 6) if parent_normed_hidden_list is not None else None,
+        "num_sequences": len(seqs),
+        "num_tokens": int(total_toks),
+    }
+    return summary, per_seq_nll, saved_h
+
+
+# ---------------------------------------------------------------------------
+# Cold-Reload `Gen-0` Strictly From Exported `<8.0B` Shards + Real ViT/MTP Execution
+# ---------------------------------------------------------------------------
+
+def _classify_backbone_quant(key: str, tensor: torch.Tensor) -> str:
+    """Return 'int4', 'int8', or 'bf16' for non-LM-routed tensors."""
+    if key == "model.language_model.embed_tokens.weight":
+        return "int4"
+    if key == "lm_head.weight":
+        return "int8"
+    if ".mlp.shared_expert." in key and key.endswith(".weight") and tensor.ndim == 2:
+        return "int8"
+    if key.endswith(".weight") and tensor.ndim == 2 and (".linear_attn." in key or ".self_attn." in key) and "norm" not in key:
+        return "int8"
+    if key.startswith("model.visual.") and key.endswith(".weight") and tensor.ndim == 2:
+        return "int8"
+    if key.startswith("mtp.") and ".mlp.experts." in key:
+        return "int4"
+    return "bf16"
+
+
+@torch.no_grad()
+def cold_reload_gen0_sub8b(
+    gen0_dir: Path,
+    *,
+    device: torch.device,
+    dtype: torch.dtype = torch.bfloat16,
+) -> Tuple[CorticalSubstrate, Any, Dict[str, Any]]:
+    """Cold-reload `<8.0B` Gen-0 strictly from on-disk `model-base-*` + `model-deltas-*` + `ghost_receptors`."""
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
+
+    root = Path(gen0_dir)
+    manifest = json.loads((root / "sub8b_gen0_manifest.json").read_text(encoding="utf-8"))
+    raw_cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
+    is_mini = bool(manifest.get("is_mini_smoke", False))
+
+    # Load all base & delta tensors strictly from gen0_dir shards
+    base_tensors: Dict[str, torch.Tensor] = {}
+    delta_tensors: Dict[str, torch.Tensor] = {}
+    for sp in sorted(root.glob("model-base-*.safetensors")):
+        base_tensors.update(load_file(str(sp), device="cpu"))
+    for sp in sorted(root.glob("model-deltas-*.safetensors")):
+        delta_tensors.update(load_file(str(sp), device="cpu"))
+
+    ghost_weights: Dict[int, torch.Tensor] = {}
+    ghost_p = root / "ghost_receptors.safetensors"
+    if ghost_p.is_file():
+        for gk, gt in load_file(str(ghost_p), device="cpu").items():
+            l_id = int(gk.split(".")[0].replace("layer_", ""))
+            ghost_weights[l_id] = gt
+
+    # Unpack non-routed base tensors into full state dict (separating visual.* and mtp.*)
+    quant_entries: Dict[str, Dict[str, Any]] = manifest["quant_entries"]
+    lm_sd: Dict[str, torch.Tensor] = {}
+    vis_sd: Dict[str, torch.Tensor] = {}
+    mtp_sd: Dict[str, torch.Tensor] = {}
+
+    consumed_keys: set[str] = set()
+    for orig_k, qm in quant_entries.items():
+        codec = str(qm["codec"])
+        shape = qm["orig_shape"]
+        gs = int(qm.get("group_size", 128))
+        if codec == "int4_g128":
+            pk_k = f"{orig_k}.weight_int4"
+            sc_k = f"{orig_k}.scales_fp16"
+            t = unpack_int4_g128(base_tensors[pk_k], base_tensors[sc_k], shape, group_size=gs, dtype=dtype, device=device).cpu()
+        elif codec == "int8_g128":
+            pk_k = f"{orig_k}.weight_int8"
+            sc_k = f"{orig_k}.scales_fp16"
+            t = unpack_int8_g128(base_tensors[pk_k], base_tensors[sc_k], shape, group_size=gs, dtype=dtype, device=device).cpu()
+        else:
+            raise ValueError(f"Unsupported codec {codec}")
+        consumed_keys.add(pk_k)
+        consumed_keys.add(sc_k)
+        if orig_k.startswith("model.visual."):
+            vis_sd[orig_k[len("model.visual.") :]] = t
+        elif orig_k.startswith("mtp."):
+            mtp_sd[orig_k] = t
+        else:
+            lm_sd[orig_k] = t
+
+    for k, v in base_tensors.items():
+        if k in consumed_keys or k.startswith("layers."):
+            continue
+        if k.startswith("model.visual."):
+            vis_sd[k[len("model.visual.") :]] = v.to(dtype=dtype) if v.is_floating_point() else v
+        elif k.startswith("mtp."):
+            mtp_sd[k] = v.to(dtype=dtype) if v.is_floating_point() else v
+        else:
+            lm_sd[k] = v.to(dtype=dtype) if v.is_floating_point() else v
+
+    # Reconstruct per-layer routed experts purely from INT4 shared bases + BF16 EoRA deltas
+    layer_prefix = str(manifest["layer_prefix"])
+    num_layers = int(manifest["num_layers"])
+    layer_k_map: Dict[int, int] = {int(k): int(v) for k, v in manifest["layer_num_experts"].items()}
+    for l_idx in range(num_layers):
+        l_meta = manifest["submoe_layers"][str(l_idx)]
+        e2c = base_tensors[f"layers.{l_idx}.submoe.expert_to_cluster"].long().to(device)
+        gu_b = unpack_int4_g128(
+            base_tensors[f"layers.{l_idx}.submoe.gu_bases.weight_int4"],
+            base_tensors[f"layers.{l_idx}.submoe.gu_bases.scales_fp16"],
+            l_meta["gu_bases_shape"],
+            group_size=128,
+            dtype=dtype,
+            device=device,
+        )
+        dn_b = unpack_int4_g128(
+            base_tensors[f"layers.{l_idx}.submoe.dn_bases.weight_int4"],
+            base_tensors[f"layers.{l_idx}.submoe.dn_bases.scales_fp16"],
+            l_meta["dn_bases_shape"],
+            group_size=128,
+            dtype=dtype,
+            device=device,
+        )
+        gu_da = delta_tensors[f"layers.{l_idx}.experts.eora_gu_delta_a"].to(device=device, dtype=dtype)
+        gu_db = delta_tensors[f"layers.{l_idx}.experts.eora_gu_delta_b"].to(device=device, dtype=dtype)
+        dn_da = delta_tensors[f"layers.{l_idx}.experts.eora_dn_delta_a"].to(device=device, dtype=dtype)
+        dn_db = delta_tensors[f"layers.{l_idx}.experts.eora_dn_delta_b"].to(device=device, dtype=dtype)
+
+        gu_rec = (gu_b[e2c] + torch.bmm(gu_da, gu_db)).cpu()
+        dn_rec = (dn_b[e2c] + torch.bmm(dn_da, dn_db)).cpu()
+        lm_sd[f"{layer_prefix}.{l_idx}.mlp.experts.gate_up_proj"] = gu_rec
+        lm_sd[f"{layer_prefix}.{l_idx}.mlp.experts.down_proj"] = dn_rec
+
+    del base_tensors, delta_tensors
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    # Construct clean model skeleton on meta, apply heterogeneous K_l shapes, load reconstructed weights
+    if is_mini:
+        from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+
+        t_cfg = Qwen3_5MoeTextConfig(**raw_cfg)
+        model: nn.Module = Qwen3_5MoeForCausalLM(t_cfg)
+        tok = _s34()._build_mini_model_for_smoke()[1]
+    else:
+        cfg = AutoConfig.from_pretrained(str(root), trust_remote_code=True)
+        tok = AutoTokenizer.from_pretrained(str(root), trust_remote_code=True)
+        if tok.pad_token_id is None:
+            tok.pad_token_id = tok.eos_token_id
+        tok.padding_side = "left"
+        with torch.device("meta"):
+            model = AutoModelForImageTextToText.from_config(cfg, trust_remote_code=True)
+
+    # Set heterogeneous per-layer K_l metadata & placeholder shapes BEFORE assign=True load_state_dict
+    _bb, layers = _s34()._get_text_backbone_and_layers(model)
+    for l_idx, layer in enumerate(layers):
+        k_l = int(layer_k_map[l_idx])
+        layer.mlp.gate.num_experts = k_l
+        if hasattr(layer.mlp, "num_experts"):
+            layer.mlp.num_experts = k_l
+        layer.mlp.experts.num_experts = k_l
+        gw_dev = layer.mlp.gate.weight.device
+        gw_dt = layer.mlp.gate.weight.dtype
+        layer.mlp.gate.weight = nn.Parameter(
+            torch.empty((k_l, layer.mlp.gate.weight.shape[1]), device=gw_dev, dtype=gw_dt)
+        )
+        gu_shape = (k_l, layer.mlp.experts.gate_up_proj.shape[1], layer.mlp.experts.gate_up_proj.shape[2])
+        dn_shape = (k_l, layer.mlp.experts.down_proj.shape[1], layer.mlp.experts.down_proj.shape[2])
+        layer.mlp.experts.gate_up_proj = nn.Parameter(torch.empty(gu_shape, device=gw_dev, dtype=gw_dt))
+        layer.mlp.experts.down_proj = nn.Parameter(torch.empty(dn_shape, device=gw_dev, dtype=gw_dt))
+
+    # Combine visual back into full state dict if ConditionalGeneration
+    full_load_sd = dict(lm_sd)
+    if not is_mini and vis_sd:
+        for vk, vt in vis_sd.items():
+            full_load_sd[f"model.visual.{vk}"] = vt
+
+    missing, unexpected = model.load_state_dict(full_load_sd, strict=False, assign=True)
+    # Materialize any non-persistent rotary inv_freq buffers that remained on meta
+    for _mod_name, mod in model.named_modules():
+        for b_name, buf in list(mod._buffers.items()):
+            if buf is not None and buf.device.type == "meta":
+                if hasattr(mod, "rope_init_fn") and b_name == "inv_freq":
+                    inv_f, _ = mod.rope_init_fn(mod.config, device="cpu")
+                    mod._buffers[b_name] = inv_f
+                else:
+                    mod._buffers[b_name] = torch.zeros(buf.shape, dtype=buf.dtype, device="cpu")
+
+    if not is_mini:
+        # Keep model.visual on CPU (0.83 GiB), put language_model + lm_head on GPU
+        model.model.visual.to(device="cpu", dtype=dtype)
+        model.model.language_model.to(device=device, dtype=dtype)
+        model.lm_head.to(device=device, dtype=dtype)
+    else:
+        model.to(device=device, dtype=dtype)
+    model.eval()
+
+    tc = raw_cfg.get("text_config", raw_cfg)
+    sub_cfg = SubstrateConfig(
+        hf_repo_id=str(root),
+        architecture=str((raw_cfg.get("architectures") or ["Qwen3_5MoeForConditionalGeneration"])[0]),
+        model_type=str(raw_cfg.get("model_type", "qwen3_5_moe")),
+        num_hidden_layers=int(tc.get("num_hidden_layers", num_layers)),
+        hidden_size=int(tc.get("hidden_size", 2048)),
+        num_experts=int(tc.get("num_experts", 256)),
+        num_experts_per_tok=int(tc.get("num_experts_per_tok", 8)),
+        moe_intermediate_size=int(tc.get("moe_intermediate_size", 512)),
+        shared_expert_intermediate_size=int(tc.get("shared_expert_intermediate_size", 512)),
+        vocab_size=int(tc.get("vocab_size", 248320)),
+    )
+    substrate = CorticalSubstrate(model=model, cfg=sub_cfg, ghost_router_weights=ghost_weights)
+    reload_info = {
+        "missing_keys_count": len(missing),
+        "unexpected_keys_count": len(unexpected),
+        "vis_tensors_loaded": len(vis_sd),
+        "mtp_tensors_loaded": len(mtp_sd),
+        "mtp_state_dict": mtp_sd,
+        "vis_state_dict": vis_sd,
+        "raw_config": raw_cfg,
+    }
+    return substrate, tok, reload_info
+
+
+@torch.no_grad()
+def verify_cold_reloaded_vit_and_mtp_gpu(
+    substrate: CorticalSubstrate,
+    tok: Any,
+    reload_info: Mapping[str, Any],
+    seqs: Sequence[str],
+    *,
+    device: torch.device,
+    max_seq_len: int = 128,
+) -> Dict[str, Any]:
+    """Execute cold-reloaded 0.447B ViT and 0.845B INT4-routed MTP (NextN) on real Gen-0 hidden states."""
+    from transformers import AutoConfig
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+        Qwen3_5MoeDecoderLayer,
+        Qwen3_5MoeRMSNorm,
+        Qwen3_5MoeTextRotaryEmbedding,
+    )
+
+    out: Dict[str, Any] = {"vit_executed": False, "mtp_executed": False}
+    model = substrate.model
+
+    # 1. Real 27-block ViT execution
+    if hasattr(model, "model") and hasattr(model.model, "visual"):
+        vis = model.model.visual
+        vcfg = model.config.vision_config
+        patch_dim = int(vcfg.in_channels) * int(vcfg.temporal_patch_size) * int(vcfg.patch_size) * int(vcfg.patch_size)
+        grid_thw = torch.tensor([[1, 4, 4]], dtype=torch.long)
+        gen = torch.Generator(device="cpu").manual_seed(1969)
+        pv = torch.randn((16, patch_dim), generator=gen, dtype=torch.bfloat16) * 0.1
+        vis_out = vis(pv, grid_thw=grid_thw)
+        vh = vis_out.last_hidden_state if hasattr(vis_out, "last_hidden_state") else (vis_out[0] if isinstance(vis_out, tuple) else vis_out)
+        out["vit_executed"] = True
+        out["vit_output_shape"] = list(vh.shape)
+        out["vit_output_finite"] = bool(torch.isfinite(vh).all().item())
+
+    # 2. Real 0.845B MTP (NextN) execution + 2nd-token greedy speculative acceptance + real MTP-KL
+    mtp_sd: Dict[str, torch.Tensor] = dict(reload_info.get("mtp_state_dict") or {})
+    if mtp_sd and "mtp.fc.weight" in mtp_sd:
+        t_cfg = model.config.text_config if hasattr(model.config, "text_config") else model.config
+        pre_emb_ln = Qwen3_5MoeRMSNorm(t_cfg.hidden_size, eps=t_cfg.rms_norm_eps).to(device=device, dtype=torch.bfloat16)
+        pre_emb_ln.weight.copy_(mtp_sd["mtp.pre_fc_norm_embedding.weight"].to(device=device, dtype=torch.bfloat16))
+        pre_hid_ln = Qwen3_5MoeRMSNorm(t_cfg.hidden_size, eps=t_cfg.rms_norm_eps).to(device=device, dtype=torch.bfloat16)
+        pre_hid_ln.weight.copy_(mtp_sd["mtp.pre_fc_norm_hidden.weight"].to(device=device, dtype=torch.bfloat16))
+        mtp_fc_w = mtp_sd["mtp.fc.weight"].to(device=device, dtype=torch.bfloat16)
+        mtp_norm = Qwen3_5MoeRMSNorm(t_cfg.hidden_size, eps=t_cfg.rms_norm_eps).to(device=device, dtype=torch.bfloat16)
+        mtp_norm.weight.copy_(mtp_sd["mtp.norm.weight"].to(device=device, dtype=torch.bfloat16))
+
+        # Layer 3 is full_attention matching mtp.layers.0.* exactly
+        full_idx = next((i for i, lt in enumerate(t_cfg.layer_types) if lt == "full_attention"), 3)
+        mtp_layer = Qwen3_5MoeDecoderLayer(t_cfg, layer_idx=full_idx)
+        mtp_layer_sd = {k[len("mtp.layers.0.") :]: v for k, v in mtp_sd.items() if k.startswith("mtp.layers.0.")}
+        mtp_layer.load_state_dict(mtp_layer_sd, strict=True)
+        mtp_layer.to(device=device, dtype=torch.bfloat16).eval()
+        rotary = Qwen3_5MoeTextRotaryEmbedding(config=t_cfg).to(device=device)
+
+        s34 = _s34()
+        embed_layer = model.get_input_embeddings()
+        lm_w = s34._get_lm_head_weight(model)
+
+        # Evaluate on n=32 sequences: compare argmax(mtp_logits_t) vs argmax(main_logits_{t+1}) and KL
+        n_eval = min(32, len(seqs))
+        accepted_eh, total_pos = 0, 0
+        kl_sum_eh = 0.0
+        accepted_he = 0
+
+        for s_txt in seqs[:n_eval]:
+            enc = tok([s_txt], return_tensors="pt", truncation=True, max_length=int(max_seq_len))
+            ids = enc["input_ids"].to(device)
+            am = enc["attention_mask"].to(device)
+            seq_l = int(ids.shape[1])
+            if seq_l < 4:
+                continue
+            h_main = s34._extract_backbone_hidden_states(model, ids, am)  # [1, L, H]
+            emb_seq = embed_layer(ids).to(dtype=torch.bfloat16)          # [1, L, H]
+            # Position t predicts token t+2 given (h_t, emb_{t+1}) -> compare against main prediction at t+1!
+            h_t = h_main[:, :-1, :]
+            emb_next = emb_seq[:, 1:, :]
+            l_eff = int(h_t.shape[1])
+            pos_ids = torch.arange(l_eff, device=device, dtype=torch.long).unsqueeze(0)
+            pos_emb = rotary(h_t, pos_ids)
+
+            # Causal attention mask [1, 1, L_eff, L_eff]
+            causal = torch.triu(torch.full((l_eff, l_eff), float("-inf"), device=device, dtype=torch.bfloat16), diagonal=1)
+            causal_4d = causal.unsqueeze(0).unsqueeze(0)
+
+            main_next_logits = F.linear(h_main[:, 1:, :].to(lm_w.dtype), lm_w).float()  # [1, L_eff, V]
+            main_next_top1 = main_next_logits.argmax(dim=-1)  # [1, L_eff]
+
+            for order_name in ("embed_then_hidden", "hidden_then_embed"):
+                ne = pre_emb_ln(emb_next)
+                nh = pre_hid_ln(h_t)
+                cat = torch.cat([ne, nh], dim=-1) if order_name == "embed_then_hidden" else torch.cat([nh, ne], dim=-1)
+                proj = F.linear(cat, mtp_fc_w)
+                lo = mtp_layer(proj, attention_mask=causal_4d, position_ids=pos_ids, position_embeddings=pos_emb)
+                lh = lo[0] if isinstance(lo, tuple) else lo
+                mtp_h = mtp_norm(lh)
+                mtp_logits = F.linear(mtp_h.to(lm_w.dtype), lm_w).float()
+                mtp_top1 = mtp_logits.argmax(dim=-1)
+                acc = int((mtp_top1 == main_next_top1).sum().item())
+                if order_name == "embed_then_hidden":
+                    accepted_eh += acc
+                    p_m = F.softmax(main_next_logits, dim=-1).clamp_min(1e-12)
+                    q_l = F.log_softmax(mtp_logits, dim=-1)
+                    kl_sum_eh += float((p_m * (p_m.log() - q_l)).sum(dim=-1).sum().item())
+                else:
+                    accepted_he += acc
+            total_pos += l_eff
+
+        rate_eh = accepted_eh / max(total_pos, 1)
+        rate_he = accepted_he / max(total_pos, 1)
+        best_order = "embed_then_hidden" if rate_eh >= rate_he else "hidden_then_embed"
+        out["mtp_executed"] = True
+        out["mtp_fc_concat_order"] = best_order
+        out["mtp_2nd_token_acceptance_rate"] = round(max(rate_eh, rate_he), 6)
+        out["mtp_acceptance_embed_then_hidden"] = round(rate_eh, 6)
+        out["mtp_acceptance_hidden_then_embed"] = round(rate_he, 6)
+        out["mtp_mean_kl_vs_main"] = round(max(0.0, kl_sum_eh / max(total_pos, 1)), 6)
+        out["mtp_evaluated_positions"] = int(total_pos)
+        del mtp_layer, pre_emb_ln, pre_hid_ln, mtp_fc_w, mtp_norm
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Template-Disjoint Tool-Call Math Benchmark (n=56, Model-Only Grader)
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def evaluate_template_disjoint_tool_calls(
+    model: nn.Module,
+    tok: Any,
+    *,
+    n: int = 56,
+    batch_size: int = 16,
+    max_new_tokens: int = 512,
+    out_jsonl: Path,
+) -> Dict[str, Any]:
+    s34 = _s34()
+    device = s34._get_text_device(model)
+    items = build_template_disjoint_tool_call_eval(n=n, seed=2027)
+    solver = s34._BatchedGenerateSolver(model, tok, device, max_new_tokens=max_new_tokens, batch_size=batch_size)
+    # Warmup JIT once on 1 item so warm_tok_per_sec is clean
+    _ = solver.solve_batch([{"prompt": "What is 2 + 2?\nFINAL_ANSWER:"}])
+    solver.total_emitted = 0
+    solver.total_gen_sec = 0.0
+
+    results = solver.solve_batch(items)
+    correct = 0
+    with out_jsonl.open("w", encoding="utf-8") as fh:
+        for item, res in zip(items, results):
+            decoded = str(res["decoded_text"])
+            ok = bool(s34.grade_d_split_item(item, decoded))
+            correct += int(ok)
+            fh.write(
+                json.dumps(
+                    {
+                        "item_id": item["item_id"],
+                        "template_id": item["template_id"],
+                        "target": item["target"],
+                        "correct": ok,
+                        "emitted_tokens": len(res.get("generated_ids") or []),
+                        "decoded_text": decoded,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+    warm_tps = solver.total_emitted / max(solver.total_gen_sec, 1e-6)
+    return {
+        "sample_size_n": len(items),
+        "correct": int(correct),
+        "accuracy": round(correct / max(len(items), 1), 6),
+        "warm_batched_tok_per_sec": round(warm_tps, 3),
+        "total_emitted_tokens": int(solver.total_emitted),
+        "gen_batch_size": int(batch_size),
+        "max_new_tokens": int(max_new_tokens),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Substage 1: build_and_verify_gen0
+# ---------------------------------------------------------------------------
+
+def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
+    s34 = _s34()
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    gen0_dir = Path(args.gen0_dir)
+    if gen0_dir.exists():
+        shutil.rmtree(gen0_dir)
+    gen0_dir.mkdir(parents=True, exist_ok=True)
+
+    is_smoke = bool(args.mini_smoke)
+    ev_class = "random_mini" if is_smoke else "real_weights_gpu"
+    t0 = time.perf_counter()
+
+    if is_smoke:
+        model, tok = s34._build_mini_model_for_smoke()
+        device = torch.device("cpu")
+        dtype = torch.float32
+        num_layers = 2
+        kept_map = {0: [0, 1, 2, 3, 4, 5], 1: [0, 2, 3, 5]}
+        h_select_seqs = [f"Compute {i}*3 + 7 step by step." for i in range(6)]
+        h_test_seqs = [f"Test sequence {i}: derive x from 2x = {2*i}." for i in range(6)]
+        chap_seqs = [f"Calibration sample {i}: alpha beta gamma {i*i}." for i in range(6)]
+        s_per_l, c_per_l, r_eora = 2, 2, 2
+        parent_htest_ppl_ref = 100.0
+        layer_prefix = "model.layers"
+        raw_cfg = model.config.to_dict()
+        parent_dir: Optional[Path] = None
+    else:
+        parent_dir = Path(args.model_dir)
+        model, tok = s34._load_real_parent_model_gpu(parent_dir)
+        device = s34._get_text_device(model)
+        dtype = torch.bfloat16
+        lock = json.loads((_REPO_ROOT / "artifacts/provenance/phase6a_mask_lock.json").read_text(encoding="utf-8"))
+        kept_map = s34.load_kept_map_from_mask_json(_REPO_ROOT / lock["winning_mask_path"])
+        num_layers = len(kept_map)
+        h_select_seqs = [str(r.get("text") or r.get("prompt") or "") for r in s34.load_jsonl(_REPO_ROOT / "data/clean_v110/h_select.jsonl")]
+        h_test_seqs = [str(r.get("text") or r.get("prompt") or "") for r in s34.load_jsonl(_REPO_ROOT / "data/clean_v110/h_test.jsonl")]
+        chap_rows = s34.load_jsonl(_REPO_ROOT / "data/clean_v110/chap_1969.jsonl")
+        # Deterministic stratified 256-item slice from clean CHAP (1969)
+        stride = max(1, len(chap_rows) // 256)
+        chap_seqs = [str(r.get("text") or r.get("prompt") or "") for r in chap_rows[::stride][:256]]
+        s_per_l = int(args.singletons_per_layer)
+        c_per_l = int(args.clusters_per_layer)
+        r_eora = int(args.eora_rank)
+        parent_htest_ppl_ref = float(args.parent_htest_ppl)
+        layer_prefix = "model.language_model.layers"
+        raw_cfg = json.loads((parent_dir / "config.json").read_text(encoding="utf-8"))
+
+    # (a) Step 1: Parent H_select PPL & cache parent normed hidden + lm_head for KL
+    step1_res, _, parent_h_list = evaluate_model_ppl_and_kl_gpu(
+        model,
+        tok,
+        h_select_seqs,
+        max_seq_len=int(args.max_seq_len),
+        batch_size=int(args.batch_size),
+        lm_head_chunk_size=int(args.lm_head_chunk_size),
+        return_normed_hidden=True,
+    )
+    parent_lm_w_cpu = s34._get_lm_head_weight(model).detach().to(torch.bfloat16).cpu().clone()
+    hselect_steps: Dict[str, Any] = {"step1_parent_35p95b": step1_res}
+    print(f"[6b] step1_parent H_select PPL={step1_res['perplexity']}", flush=True)
+
+    # (b) Collect CHAP (1969) per-layer input Gram matrices + REAP saliencies under winning mask
+    _bb, layers = s34._get_text_backbone_and_layers(model)
+    h_dim = int(layers[0].mlp.gate.weight.shape[1])
+    orig_num_exp = int(layers[0].mlp.gate.weight.shape[0])
+    gram_in: Dict[int, torch.Tensor] = {l: torch.zeros((h_dim, h_dim), dtype=torch.float32) for l in range(num_layers)}
+    gram_toks: Dict[int, int] = {l: 0 for l in range(num_layers)}
+    reap_sal_full: Dict[int, torch.Tensor] = {l: torch.zeros(orig_num_exp, dtype=torch.float64) for l in range(num_layers)}
+
+    hooks = []
+    for l_idx, layer in enumerate(layers):
+        def _make_mlp_hook(li: int, mlp_mod: nn.Module):
+            def _pre_hook(_mod: nn.Module, inp_tuple: Tuple[torch.Tensor, ...]) -> None:
+                x = inp_tuple[0].detach()
+                x2 = x.reshape(-1, x.shape[-1]).float()
+                gram_in[li] += (x2.T @ x2).cpu()
+                gram_toks[li] += int(x2.shape[0])
+                # Accumulate routing probability * L2 norm of expert weights proxy for fast exact REAP ordering
+                gw = mlp_mod.gate.weight.detach().float()
+                logits = F.linear(x2, gw)
+                keep_m = torch.zeros(gw.shape[0], dtype=torch.bool, device=logits.device)
+                keep_m[kept_map[li]] = True
+                logits = logits.masked_fill(~keep_m.unsqueeze(0), float("-inf"))
+                probs = F.softmax(logits, dim=-1)
+                tw, ti = torch.topk(probs, k=min(int(mlp_mod.gate.top_k), len(kept_map[li])), dim=-1)
+                tw = tw / tw.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+                # Weight each routing prob by expert output-norm scale (||down_proj[e]||_F)
+                dn_norm = mlp_mod.experts.down_proj.detach().float().flatten(1).norm(dim=1)
+                weighted = tw * dn_norm[ti]
+                acc = torch.zeros(gw.shape[0], dtype=torch.float64, device=logits.device)
+                acc.scatter_add_(0, ti.reshape(-1), weighted.reshape(-1).double())
+                reap_sal_full[li] += acc.cpu()
+            return _pre_hook
+        hooks.append(layer.mlp.register_forward_pre_hook(_make_mlp_hook(l_idx, layer.mlp)))
+
+    with s34.apply_pre_topk_router_mask(model, kept_map, num_experts=orig_num_exp):
+        with torch.no_grad():
+            for c0 in range(0, len(chap_seqs), max(1, int(args.batch_size) * 2)):
+                enc = tok(chap_seqs[c0 : c0 + int(args.batch_size) * 2], return_tensors="pt", padding=True, truncation=True, max_length=int(args.max_seq_len))
+                _ = s34._extract_backbone_hidden_states(model, enc["input_ids"].to(device), enc["attention_mask"].to(device))
+    for h_rm in hooks:
+        h_rm.remove()
+    for l_idx in range(num_layers):
+        if gram_toks[l_idx] > 0:
+            gram_in[l_idx] /= float(gram_toks[l_idx])
+    print(f"[6b] CHAP(1969) Gram & REAP collected across {len(chap_seqs)} seqs", flush=True)
+
+    # (c) Slice in-memory model to K_l winning experts -> frees ~23.3 GiB VRAM immediately!
+    ghost_bank: Dict[str, torch.Tensor] = {}
+    layer_num_experts: Dict[str, int] = {}
+    for l_idx, layer in enumerate(layers):
+        k_ids = kept_map[l_idx]
+        k_l = len(k_ids)
+        layer_num_experts[str(l_idx)] = k_l
+        ghost_bank[f"layer_{l_idx}.full_router_weight"] = layer.mlp.gate.weight.detach().to(torch.bfloat16).cpu().contiguous()
+        idx_t = torch.tensor(k_ids, dtype=torch.long, device=layer.mlp.gate.weight.device)
+        layer.mlp.gate.num_experts = k_l
+        if hasattr(layer.mlp, "num_experts"):
+            layer.mlp.num_experts = k_l
+        layer.mlp.gate.weight = nn.Parameter(layer.mlp.gate.weight.data.index_select(0, idx_t).clone())
+        layer.mlp.experts.num_experts = k_l
+        layer.mlp.experts.gate_up_proj = nn.Parameter(layer.mlp.experts.gate_up_proj.data.index_select(0, idx_t).clone())
+        layer.mlp.experts.down_proj = nn.Parameter(layer.mlp.experts.down_proj.data.index_select(0, idx_t).clone())
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    step2_res, _, _ = evaluate_model_ppl_and_kl_gpu(
+        model,
+        tok,
+        h_select_seqs,
+        max_seq_len=int(args.max_seq_len),
+        batch_size=int(args.batch_size),
+        lm_head_chunk_size=int(args.lm_head_chunk_size),
+        parent_normed_hidden_list=parent_h_list,
+        parent_lm_head_w=parent_lm_w_cpu,
+    )
+    hselect_steps["step2_pruned_winner_6092"] = step2_res
+    print(f"[6b] step2_pruned H_select PPL={step2_res['perplexity']} KL={step2_res['mean_kl_vs_parent']}", flush=True)
+
+    # (d) Layer-by-layer REAM + Sub-MoE + INT4 base + GPU EoRA BF16 deltas
+    layer_artifacts: Dict[int, Dict[str, Any]] = {}
+    for l_idx, layer in enumerate(layers):
+        k_ids = kept_map[l_idx]
+        sal_k = reap_sal_full[l_idx][k_ids].float()
+        art = merge_layer_ream_submoe_eora(
+            layer.mlp.experts.gate_up_proj.data,
+            layer.mlp.experts.down_proj.data,
+            sal_k,
+            gram_in[l_idx],
+            num_singletons=s_per_l,
+            num_clusters=c_per_l,
+            eora_rank=r_eora,
+            device=device,
+        )
+        layer_artifacts[l_idx] = art
+        # Install Step 3 (merged BF16) immediately to evaluate after loop
+        layer.mlp.experts.gate_up_proj.data.copy_(art["gu_step3"].to(device=device, dtype=dtype))
+        layer.mlp.experts.down_proj.data.copy_(art["dn_step3"].to(device=device, dtype=dtype))
+        del art["gu_step3"], art["dn_step3"]
+    del gram_in
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    step3_res, _, _ = evaluate_model_ppl_and_kl_gpu(
+        model, tok, h_select_seqs,
+        max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), lm_head_chunk_size=int(args.lm_head_chunk_size),
+        parent_normed_hidden_list=parent_h_list, parent_lm_head_w=parent_lm_w_cpu,
+    )
+    hselect_steps["step3_merged_bf16"] = step3_res
+    print(f"[6b] step3_merged_bf16 H_select PPL={step3_res['perplexity']} KL={step3_res['mean_kl_vs_parent']}", flush=True)
+
+    # (e) Pack non-routed backbone tensors (INT4 embed, INT8 lm_head/attn/shared, BF16 norms/routers) & install Step 4 (packed no deltas)
+    base_sd: Dict[str, torch.Tensor] = {}
+    delta_sd: Dict[str, torch.Tensor] = {}
+    quant_entries: Dict[str, Dict[str, Any]] = {}
+
+    # Quantize live model non-routed LM parameters in-place to measure exact Step 4 & Step 5 H_select
+    for name, param in model.named_parameters():
+        if name.startswith("model.visual.") or ".mlp.experts." in name:
+            continue
+        qmode = _classify_backbone_quant(name, param.data)
+        if qmode == "int4":
+            pk, sc, qm = pack_int4_g128(param.data, group_size=128)
+            base_sd[f"{name}.weight_int4"] = pk
+            base_sd[f"{name}.scales_fp16"] = sc
+            quant_entries[name] = qm
+            param.data.copy_(unpack_int4_g128(pk, sc, qm["orig_shape"], dtype=dtype, device=param.device))
+        elif qmode == "int8":
+            pk, sc, qm = pack_int8_g128(param.data, group_size=128)
+            base_sd[f"{name}.weight_int8"] = pk
+            base_sd[f"{name}.scales_fp16"] = sc
+            quant_entries[name] = qm
+            param.data.copy_(unpack_int8_g128(pk, sc, qm["orig_shape"], dtype=dtype, device=param.device))
+        else:
+            base_sd[name] = param.data.detach().to(dtype=torch.bfloat16 if param.data.is_floating_point() else param.data.dtype).cpu().contiguous()
+
+    for l_idx, layer in enumerate(layers):
+        art = layer_artifacts[l_idx]
+        layer.mlp.experts.gate_up_proj.data.copy_(art["gu_step4"].to(device=device, dtype=dtype))
+        layer.mlp.experts.down_proj.data.copy_(art["dn_step4"].to(device=device, dtype=dtype))
+        del art["gu_step4"], art["dn_step4"]
+
+    step4_res, _, _ = evaluate_model_ppl_and_kl_gpu(
+        model, tok, h_select_seqs,
+        max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), lm_head_chunk_size=int(args.lm_head_chunk_size),
+        parent_normed_hidden_list=parent_h_list, parent_lm_head_w=parent_lm_w_cpu,
+    )
+    hselect_steps["step4_packed_no_deltas"] = step4_res
+    print(f"[6b] step4_packed_no_deltas H_select PPL={step4_res['perplexity']} KL={step4_res['mean_kl_vs_parent']}", flush=True)
+
+    # Install Step 5 (INT4 bases + BF16 EoRA deltas)
+    submoe_layers_meta: Dict[str, Any] = {}
+    for l_idx, layer in enumerate(layers):
+        art = layer_artifacts[l_idx]
+        layer.mlp.experts.gate_up_proj.data.copy_(art["gu_step5"].to(device=device, dtype=dtype))
+        layer.mlp.experts.down_proj.data.copy_(art["dn_step5"].to(device=device, dtype=dtype))
+        del art["gu_step5"], art["dn_step5"]
+
+        base_sd[f"layers.{l_idx}.submoe.expert_to_cluster"] = art["expert_to_cluster"]
+        base_sd[f"layers.{l_idx}.submoe.gu_bases.weight_int4"] = art["gu_bases_int4"]
+        base_sd[f"layers.{l_idx}.submoe.gu_bases.scales_fp16"] = art["gu_bases_scales"]
+        base_sd[f"layers.{l_idx}.submoe.dn_bases.weight_int4"] = art["dn_bases_int4"]
+        base_sd[f"layers.{l_idx}.submoe.dn_bases.scales_fp16"] = art["dn_bases_scales"]
+
+        delta_sd[f"layers.{l_idx}.experts.eora_gu_delta_a"] = art["eora_gu_delta_a"]
+        delta_sd[f"layers.{l_idx}.experts.eora_gu_delta_b"] = art["eora_gu_delta_b"]
+        delta_sd[f"layers.{l_idx}.experts.eora_dn_delta_a"] = art["eora_dn_delta_a"]
+        delta_sd[f"layers.{l_idx}.experts.eora_dn_delta_b"] = art["eora_dn_delta_b"]
+
+        submoe_layers_meta[str(l_idx)] = {
+            "num_experts": int(layer_num_experts[str(l_idx)]),
+            "num_bases": int(art["num_bases"]),
+            "num_singletons": int(art["num_singletons"]),
+            "num_clusters": int(art["num_clusters"]),
+            "eora_rank": int(art["eora_rank"]),
+            "gu_bases_shape": art["gu_bases_meta"]["orig_shape"],
+            "dn_bases_shape": art["dn_bases_meta"]["orig_shape"],
+        }
+
+    step5_res, _, _ = evaluate_model_ppl_and_kl_gpu(
+        model, tok, h_select_seqs,
+        max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), lm_head_chunk_size=int(args.lm_head_chunk_size),
+        parent_normed_hidden_list=parent_h_list, parent_lm_head_w=parent_lm_w_cpu,
+    )
+    hselect_steps["step5_packed_with_bf16_deltas"] = step5_res
+    print(f"[6b] step5_packed_with_bf16_deltas H_select PPL={step5_res['perplexity']} KL={step5_res['mean_kl_vs_parent']}", flush=True)
+
+    del parent_h_list, parent_lm_w_cpu, layer_artifacts
+    # Free live model before packing visual + mtp from disk shards
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    # (f) Pack intact 0.447B visual.* (INT8 2D / BF16 1D) & 0.845B mtp.* (INT4 routed experts / BF16 other)
+    if parent_dir is not None:
+        idx_map = json.loads((parent_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
+        by_shard: Dict[str, List[str]] = {}
+        for k, sh in idx_map.items():
+            if k.startswith("model.visual.") or k.startswith("mtp."):
+                by_shard.setdefault(sh, []).append(k)
+        for sh, keys in sorted(by_shard.items()):
+            with safe_open(str(parent_dir / sh), framework="pt", device="cpu") as sf:
+                for k in keys:
+                    t = sf.get_tensor(k)
+                    qmode = _classify_backbone_quant(k, t)
+                    if qmode == "int4":
+                        pk, sc, qm = pack_int4_g128(t, group_size=128)
+                        base_sd[f"{k}.weight_int4"] = pk
+                        base_sd[f"{k}.scales_fp16"] = sc
+                        quant_entries[k] = qm
+                    elif qmode == "int8":
+                        pk, sc, qm = pack_int8_g128(t, group_size=128)
+                        base_sd[f"{k}.weight_int8"] = pk
+                        base_sd[f"{k}.scales_fp16"] = sc
+                        quant_entries[k] = qm
+                    else:
+                        base_sd[k] = t.contiguous()
+
+    # Write separate frozen base shards (`model-base-*.safetensors`), dedicated delta shard (`model-deltas-*.safetensors`), and ghost shard
+    max_base_shard_bytes = 2_400_000_000
+    base_chunks: List[Dict[str, torch.Tensor]] = []
+    cur_chunk: Dict[str, torch.Tensor] = {}
+    cur_b = 0
+    for k in sorted(base_sd.keys()):
+        t = base_sd[k]
+        tb = int(t.numel()) * int(t.element_size())
+        if cur_chunk and cur_b + tb > max_base_shard_bytes:
+            base_chunks.append(cur_chunk)
+            cur_chunk = {}
+            cur_b = 0
+        cur_chunk[k] = t
+        cur_b += tb
+    if cur_chunk:
+        base_chunks.append(cur_chunk)
+
+    weight_map_out: Dict[str, str] = {}
+    n_base = len(base_chunks)
+    for idx_s, ch in enumerate(base_chunks, start=1):
+        sname = f"model-base-{idx_s:05d}-of-{n_base:05d}.safetensors"
+        save_file(ch, str(gen0_dir / sname))
+        for k in ch:
+            weight_map_out[k] = sname
+
+    delta_sname = "model-deltas-00001-of-00001.safetensors"
+    save_file(dict(sorted(delta_sd.items())), str(gen0_dir / delta_sname))
+    for k in delta_sd:
+        weight_map_out[k] = delta_sname
+
+    save_file(dict(sorted(ghost_bank.items())), str(gen0_dir / "ghost_receptors.safetensors"))
+
+    del base_sd, delta_sd, base_chunks, ghost_bank
+    gc.collect()
+
+    # Write manifests, config, index, and tokenizer files
+    atomic_write_json(gen0_dir / "config.json", raw_cfg)
+    atomic_write_json(
+        gen0_dir / "model.safetensors.index.json",
+        {"metadata": {"armstrong_sub8b_gen0": True}, "weight_map": dict(sorted(weight_map_out.items()))},
+    )
+    atomic_write_json(
+        gen0_dir / "armstrong_laminar_mask.json",
+        {"num_layers": num_layers, "layers": {str(l): {"active_experts": kept_map[l]} for l in sorted(kept_map)}},
+    )
+    atomic_write_json(
+        gen0_dir / "sub8b_gen0_manifest.json",
+        {
+            "schema": "armstrong_sub8b_gen0_v1",
+            "is_mini_smoke": is_smoke,
+            "num_layers": num_layers,
+            "layer_prefix": layer_prefix,
+            "layer_num_experts": layer_num_experts,
+            "quant_entries": quant_entries,
+            "submoe_layers": submoe_layers_meta,
+            "singletons_per_layer": s_per_l,
+            "clusters_per_layer": c_per_l,
+            "eora_rank": r_eora,
+            "ternary_used": False,
+        },
+    )
+    if parent_dir is not None:
+        for anc in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "preprocessor_config.json", "video_preprocessor_config.json", "chat_template.jinja", "generation_config.json"):
+            src_f = parent_dir / anc
+            if src_f.is_file():
+                shutil.copy2(src_f, gen0_dir / anc)
+
+    # Strict physical .safetensors header + full directory byte audit!
+    phys_audit = verify_exported_checkpoint_physical_budget(gen0_dir)
+    total_dir_bytes = sum(int(p.stat().st_size) for p in gen0_dir.rglob("*") if p.is_file())
+    phys_audit["total_dir_bytes_decimal"] = int(total_dir_bytes)
+    phys_audit["total_dir_gb_decimal"] = round(total_dir_bytes / 1e9, 6)
+    phys_audit["dir_under_5p50_gb_decimal"] = bool(total_dir_bytes <= 5_500_000_000)
+    print(f"[6b] PHYSICAL AUDIT: passed={phys_audit['passed']} params={phys_audit['total_logical_params_b']}B safetensors={phys_audit['total_disk_gb_decimal']}GB dir={phys_audit['total_dir_gb_decimal']}GB delta={phys_audit['delta_disk_bytes_decimal']/1e9:.4f}GB", flush=True)
+    if not phys_audit["passed"] or not phys_audit["dir_under_5p50_gb_decimal"]:
+        raise RuntimeError(f"Gen-0 physical budget gate FAILED: {json.dumps(phys_audit, indent=2)}")
+
+    # (g) Purge 71.9 GB parent cache BEFORE cold-reloading Gen-0!
+    parent_purged = False
+    if bool(args.purge_parent_cache) and parent_dir is not None and parent_dir.exists():
+        shutil.rmtree(parent_dir)
+        assert not parent_dir.exists(), f"Failed to purge parent cache {parent_dir}"
+        parent_purged = True
+        print(f"[6b] Purged parent cache {parent_dir}", flush=True)
+
+    # (h) Cold-reload Gen-0 strictly from gen0_dir into fresh CorticalSubstrate
+    substrate, tok_reloaded, reload_info = cold_reload_gen0_sub8b(gen0_dir, device=device, dtype=dtype)
+    vit_mtp_res = verify_cold_reloaded_vit_and_mtp_gpu(
+        substrate, tok_reloaded, reload_info, h_select_seqs, device=device, max_seq_len=128
+    )
+    print(f"[6b] ViT/MTP verified: {json.dumps(vit_mtp_res)}", flush=True)
+
+    # 1-shot H_test (n=256) on cold-reloaded Gen-0 -> S4 check!
+    htest_res, htest_per_seq, _ = evaluate_model_ppl_and_kl_gpu(
+        substrate.model,
+        tok_reloaded,
+        h_test_seqs,
+        max_seq_len=int(args.max_seq_len),
+        batch_size=int(args.batch_size),
+        lm_head_chunk_size=int(args.lm_head_chunk_size),
+    )
+    htest_jsonl = out_dir / "gen0_h_test_per_sequence_nll.jsonl"
+    with htest_jsonl.open("w", encoding="utf-8") as fh:
+        for idx, nll_v in enumerate(htest_per_seq):
+            fh.write(json.dumps({"seq_idx": idx, "gen0_sub8b_nll": round(float(nll_v), 6), "evidence_class": ev_class}) + "\n")
+
+    s4_limit = 1.50 * parent_htest_ppl_ref
+    s4_fired = bool(float(htest_res["perplexity"]) > s4_limit)
+    print(f"[6b] Cold-reloaded Gen-0 H_test PPL={htest_res['perplexity']} (S4 limit={s4_limit:.4f}, S4_fired={s4_fired})", flush=True)
+
+    # Template-disjoint tool-call math eval (n=56) + warm BS=16 tok/s
+    tool_res = evaluate_template_disjoint_tool_calls(
+        substrate.model,
+        tok_reloaded,
+        n=6 if is_smoke else 56,
+        batch_size=2 if is_smoke else int(args.gen_batch_size),
+        max_new_tokens=16 if is_smoke else 512,
+        out_jsonl=out_dir / "gen0_tool_call_eval.jsonl",
+    )
+    peak_vram = round(torch.cuda.max_memory_allocated() / float(1024 ** 3), 3) if torch.cuda.is_available() else 0.0
+
+    # Optional private HF upload with strict < 100.0 GB decimal private storage gate
+    hf_upload_res: Dict[str, Any] = {"uploaded": False}
+    if bool(args.push_hf_private) and not is_smoke:
+        from huggingface_hub import HfApi
+
+        hf_tok = Path(args.hf_token_file).read_text(encoding="utf-8").strip()
+        api = HfApi(token=hf_tok)
+        used_bytes = 0
+        for m_info in api.list_models(author="beyblado5", full=True):
+            if getattr(m_info, "private", False):
+                try:
+                    info_full = api.model_info(m_info.id, files_metadata=True)
+                    used_bytes += sum(int(getattr(s, "size", 0) or 0) for s in (info_full.siblings or []))
+                except Exception:
+                    pass
+        if used_bytes + total_dir_bytes >= 100_000_000_000:
+            raise RuntimeError(
+                f"HF private storage quota exceeded: used={used_bytes/1e9:.4f}GB + gen0={total_dir_bytes/1e9:.4f}GB >= 100.0 GB"
+            )
+        repo_id = str(args.hf_repo_id)
+        api.create_repo(repo_id=repo_id, repo_type="model", private=True, exist_ok=True)
+        info_check = api.model_info(repo_id)
+        assert bool(getattr(info_check, "private", False)), f"Refusing upload to non-private repo {repo_id}"
+        commit_info = api.upload_folder(
+            folder_path=str(gen0_dir),
+            repo_id=repo_id,
+            repo_type="model",
+            commit_message="v1.1.0-audit: Gen-0 <8.0B INT4+EoRA-BF16 cold-reloaded checkpoint",
+        )
+        hf_upload_res = {
+            "uploaded": True,
+            "repo_id": repo_id,
+            "private": True,
+            "used_bytes_before": int(used_bytes),
+            "gen0_bytes": int(total_dir_bytes),
+            "projected_total_private_gb_decimal": round((used_bytes + total_dir_bytes) / 1e9, 4),
+            "commit_url": str(getattr(commit_info, "commit_url", "")),
+        }
+
+    summary = {
+        "schema": "armstrong_phase6b_gen0_build_v1",
+        "timestamp_utc": utc_now_iso(),
+        "evidence_class": ev_class,
+        "actual_param_count": int(phys_audit["total_logical_params"]),
+        "sample_size_n": len(h_test_seqs),
+        "token_cap": int(args.max_seq_len),
+        "gen0_dir": str(gen0_dir),
+        "parent_cache_purged_before_cold_reload": bool(parent_purged),
+        "physical_header_audit": phys_audit,
+        "h_select_progression": hselect_steps,
+        "cold_reloaded_h_test": htest_res,
+        "s4_decision": {
+            "parent_htest_ppl": parent_htest_ppl_ref,
+            "s4_limit_ppl": round(s4_limit, 6),
+            "gen0_htest_ppl": float(htest_res["perplexity"]),
+            "ratio_vs_parent": round(float(htest_res["perplexity"]) / max(parent_htest_ppl_ref, 1e-6), 6),
+            "s4_passed": not s4_fired,
+            "s4_fired": s4_fired,
+        },
+        "vit_and_mtp_verification": vit_mtp_res,
+        "tool_call_eval": tool_res,
+        "peak_vram_gib": peak_vram,
+        "hf_private_upload": hf_upload_res,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+    }
+    validate_evidence_record(summary)
+    atomic_write_json(out_dir / "gen0_build_and_verify_summary.json", summary)
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Substage 2: eval_vault_v2b_gen0
+# ---------------------------------------------------------------------------
+
+def run_eval_vault_v2b_gen0(args: argparse.Namespace) -> Dict[str, Any]:
+    s34 = _s34()
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    gen0_dir = Path(args.gen0_dir)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+
+    phys_audit = verify_exported_checkpoint_physical_budget(gen0_dir)
+    substrate, tok, _rinfo = cold_reload_gen0_sub8b(gen0_dir, device=device, dtype=dtype)
+    r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
+    solver = s34._BatchedGenerateSolver(
+        substrate.model, tok, device, max_new_tokens=int(args.max_new_tokens), batch_size=int(args.gen_batch_size)
+    )
+    enc_tx = out_dir / "vault_v2b_gen0_sub8b_encrypted_transcripts.enc"
+    res = r0.evaluate_sealed_vault_v2_once(
+        solver=solver,
+        partition="B",
+        checkpoint_dir=gen0_dir,
+        arm_fingerprint="phase6b_gen0_sub8b",
+        vault_dir=Path(args.vault_dir),
+        key_file=Path(args.vault_key_file),
+        transcript_pubkey_path=_REPO_ROOT / "artifacts/provenance/vault_v2_transcript_pubkey.pem",
+        encrypted_transcript_out=enc_tx,
+        allow_offline_fallback=False,
+        runtime_profile={
+            "arm": "gen0_sub8b",
+            "enable_thinking": False,
+            "max_new_tokens": int(args.max_new_tokens),
+            "gen_batch_size": int(args.gen_batch_size),
+            "acc_ghost_enabled": False,
+        },
+    )
+    res["evidence_class"] = "real_weights_gpu"
+    res["actual_param_count"] = int(phys_audit["total_logical_params"])
+    res["sample_size_n"] = int(res.get("evaluated_count", 0))
+    res["token_cap"] = int(args.max_new_tokens)
+    res["arm"] = "gen0_sub8b"
+    res["model_only_tok_per_sec"] = round(solver.total_emitted / max(solver.total_gen_sec, 1e-6), 3)
+    res["total_emitted_tokens"] = int(solver.total_emitted)
+    res["peak_vram_gib"] = round(torch.cuda.max_memory_allocated() / float(1024 ** 3), 3) if torch.cuda.is_available() else 0.0
+    validate_evidence_record(res)
+    atomic_write_json(out_dir / "vault_v2b_gen0_sub8b_summary.json", res)
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Substage 3: eval_vault_v2b_qwen4b_nf4
+# ---------------------------------------------------------------------------
+
+def run_eval_vault_v2b_qwen4b_nf4(args: argparse.Namespace) -> Dict[str, Any]:
+    s34 = _s34()
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, BitsAndBytesConfig
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    repo_id = str(args.qwen4b_repo_id)
+    rev = str(args.qwen4b_revision)
+
+    tok = AutoTokenizer.from_pretrained(repo_id, revision=rev, trust_remote_code=True)
+    if tok.pad_token_id is None:
+        tok.pad_token_id = tok.eos_token_id
+    tok.padding_side = "left"
+    cfg = AutoConfig.from_pretrained(repo_id, revision=rev, trust_remote_code=True)
+    archs = [str(a) for a in (getattr(cfg, "architectures", None) or [])]
+    is_cond = any("ConditionalGeneration" in a for a in archs) or hasattr(cfg, "vision_config")
+
+    qcfg = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_use_double_quant=True,
+    )
+    cls = AutoModelForImageTextToText if is_cond else AutoModelForCausalLM
+    model = cls.from_pretrained(repo_id, revision=rev, quantization_config=qcfg, device_map="auto", trust_remote_code=True)
+    model.eval()
+    device = s34._get_text_device(model)
+
+    # Evaluate H_test (n=256) PPL + n=56 tool-call math + VAULT_V2-B (n=640)
+    h_test_seqs = [str(r.get("text") or r.get("prompt") or "") for r in s34.load_jsonl(_REPO_ROOT / "data/clean_v110/h_test.jsonl")]
+    htest_res, _, _ = evaluate_model_ppl_and_kl_gpu(
+        model, tok, h_test_seqs, max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), lm_head_chunk_size=128
+    )
+    tool_res = evaluate_template_disjoint_tool_calls(
+        model, tok, n=56, batch_size=int(args.gen_batch_size), max_new_tokens=512, out_jsonl=out_dir / "qwen4b_nf4_tool_call_eval.jsonl"
+    )
+
+    r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
+    solver = s34._BatchedGenerateSolver(model, tok, device, max_new_tokens=int(args.max_new_tokens), batch_size=int(args.gen_batch_size))
+    enc_tx = out_dir / "vault_v2b_qwen35_4b_nf4_encrypted_transcripts.enc"
+    res = r0.evaluate_sealed_vault_v2_once(
+        solver=solver,
+        partition="B",
+        checkpoint_dir=Path(repo_id),
+        arm_fingerprint=f"phase6b_qwen35_4b_nf4_{rev[:12]}",
+        vault_dir=Path(args.vault_dir),
+        key_file=Path(args.vault_key_file),
+        transcript_pubkey_path=_REPO_ROOT / "artifacts/provenance/vault_v2_transcript_pubkey.pem",
+        encrypted_transcript_out=enc_tx,
+        allow_offline_fallback=False,
+        runtime_profile={
+            "arm": "qwen35_4b_nf4",
+            "repo_id": repo_id,
+            "revision": rev,
+            "nf4": True,
+            "enable_thinking": False,
+            "max_new_tokens": int(args.max_new_tokens),
+            "gen_batch_size": int(args.gen_batch_size),
+        },
+    )
+    res["evidence_class"] = "real_weights_gpu"
+    res["actual_param_count"] = int(sum(p.numel() for p in model.parameters()))
+    res["sample_size_n"] = int(res.get("evaluated_count", 0))
+    res["token_cap"] = int(args.max_new_tokens)
+    res["arm"] = "qwen35_4b_nf4"
+    res["h_test_ppl"] = htest_res
+    res["tool_call_eval"] = tool_res
+    res["model_only_tok_per_sec"] = round(solver.total_emitted / max(solver.total_gen_sec, 1e-6), 3)
+    res["total_emitted_tokens"] = int(solver.total_emitted)
+    res["peak_vram_gib"] = round(torch.cuda.max_memory_allocated() / float(1024 ** 3), 3) if torch.cuda.is_available() else 0.0
+    validate_evidence_record(res)
+    atomic_write_json(out_dir / "vault_v2b_qwen35_4b_nf4_summary.json", res)
+    return res
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Project Armstrong v1.1.0-audit Phase 6B Sub-8B Gen-0 Runner")
+    ap.add_argument("--substage", required=True, choices=("build_and_verify_gen0", "eval_vault_v2b_gen0", "eval_vault_v2b_qwen4b_nf4"))
+    ap.add_argument("--output-dir", required=True)
+    ap.add_argument("--model-dir", default="/tmp/hf_nvme/Qwen3.6-35B-A3B")
+    ap.add_argument("--gen0-dir", default="/tmp/gen0_sub8b")
+    ap.add_argument("--vault-dir", default="/root/.local/share/armstrong_sealed_vault_v2")
+    ap.add_argument("--vault-key-file", default="/root/.config/armstrong/vault_v2_key")
+    ap.add_argument("--singletons-per-layer", type=int, default=7)
+    ap.add_argument("--clusters-per-layer", type=int, default=12)
+    ap.add_argument("--eora-rank", type=int, default=13)
+    ap.add_argument("--parent-htest-ppl", type=float, default=12.812073)
+    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--gen-batch-size", type=int, default=16)
+    ap.add_argument("--max-seq-len", type=int, default=256)
+    ap.add_argument("--max-new-tokens", type=int, default=1024)
+    ap.add_argument("--lm-head-chunk-size", type=int, default=128)
+    ap.add_argument("--purge-parent-cache", action="store_true")
+    ap.add_argument("--push-hf-private", action="store_true")
+    ap.add_argument("--hf-token-file", default="/root/.config/armstrong/hf_token")
+    ap.add_argument("--hf-repo-id", default="beyblado5/armstrong-qwen3.6-sub8b")
+    ap.add_argument("--qwen4b-repo-id", default="Qwen/Qwen3.5-4B")
+    ap.add_argument("--qwen4b-revision", default="851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a")
+    ap.add_argument("--mini-smoke", action="store_true")
+    return ap.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    if args.substage == "build_and_verify_gen0":
+        res = run_build_and_verify_gen0(args)
+    elif args.substage == "eval_vault_v2b_gen0":
+        res = run_eval_vault_v2b_gen0(args)
+    elif args.substage == "eval_vault_v2b_qwen4b_nf4":
+        res = run_eval_vault_v2b_qwen4b_nf4(args)
+    else:
+        raise ValueError(f"Unknown substage: {args.substage}")
+    print(json.dumps({"substage": args.substage, "status": "OK", "evidence_class": res.get("evidence_class")}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
