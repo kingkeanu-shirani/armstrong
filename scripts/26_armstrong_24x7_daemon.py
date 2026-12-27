@@ -19,13 +19,81 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import glob
 import signal
 import sys
 import time
 from typing import Any, Dict, List, Mapping, Optional
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+_SRC_DIR = _REPO_ROOT / "src"
+if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
 _STOP_REQUESTED = False
+
+RETIRED_PRE_V104_TASK_IDS = {
+    "SCOUT-SUB8B-REAP-SUBMOE-CSMOE-40L",
+    "SCOUT-DISAGREEMENT-OPD-CLIPPED-GSPO",
+    "SCOUT-GHOST-PREFILL-HIJACK-RECAL-40L",
+}
+
+
+def probe_wsl2_gpu_readiness() -> Dict[str, Any]:
+    """Local-only probe of /dev/nvidia*, CUDA 12.8 (sm_120), fla & causal_conv1d (zero cloud calls)."""
+    dev_nodes = sorted(glob.glob("/dev/nvidia*"))
+    try:
+        from armstrong.cortex.checkpoint_health_audit import probe_gdn_kernel_backend
+        import torch
+
+        gdn_probe = probe_gdn_kernel_backend()
+        torch_cuda = getattr(torch.version, "cuda", None)
+    except Exception as exc:
+        gdn_probe = {
+            "backend": "reference_pytorch_fallback",
+            "fused_gdn_ready": False,
+            "cuda_available": False,
+            "gpu_name": None,
+            "compute_capability": None,
+            "has_flash_linear_attention": False,
+            "has_causal_conv1d": False,
+            "has_triton": False,
+            "sm120_blackwell_profile": False,
+            "setup_script": "scripts/setup_flashqla_kernels.sh",
+            "probe_error": f"{type(exc).__name__}: {exc}",
+        }
+        torch_cuda = None
+
+    cuda_12_8_plus = False
+    if isinstance(torch_cuda, str) and "." in torch_cuda:
+        parts = torch_cuda.split(".")
+        try:
+            major, minor = int(parts[0]), int(parts[1])
+            cuda_12_8_plus = (major, minor) >= (12, 8)
+        except ValueError:
+            cuda_12_8_plus = False
+
+    return {
+        "dev_nvidia_nodes": dev_nodes,
+        "dev_nvidia_present": len(dev_nodes) > 0,
+        "cuda_available": bool(gdn_probe.get("cuda_available", False)),
+        "torch_cuda_version": torch_cuda,
+        "cuda_12_8_or_newer": cuda_12_8_plus,
+        "gpu_name": gdn_probe.get("gpu_name"),
+        "compute_capability": gdn_probe.get("compute_capability"),
+        "sm120_blackwell_ready": bool(
+            gdn_probe.get("sm120_blackwell_profile", False)
+            and cuda_12_8_plus
+            and gdn_probe.get("has_flash_linear_attention", False)
+            and gdn_probe.get("has_causal_conv1d", False)
+        ),
+        "has_flash_linear_attention": bool(gdn_probe.get("has_flash_linear_attention", False)),
+        "has_causal_conv1d": bool(gdn_probe.get("has_causal_conv1d", False)),
+        "has_triton": bool(gdn_probe.get("has_triton", False)),
+        "fused_gdn_ready": bool(gdn_probe.get("fused_gdn_ready", False)),
+        "backend": str(gdn_probe.get("backend", "reference_pytorch_fallback")),
+        "setup_script": str(gdn_probe.get("setup_script", "scripts/setup_flashqla_kernels.sh")),
+        "cloud_api_called": False,
+    }
 
 
 def _handle_stop(_signum: int, _frame: Any) -> None:
@@ -48,6 +116,15 @@ def evaluate_roi_gate(task_spec: Mapping[str, Any]) -> Dict[str, Any]:
     Explicitly rejects pre-saturated ``1.000`` proxy runs and non-autoregressive shortcuts.
     """
     title = str(task_spec.get("task_id") or task_spec.get("id") or "unnamed")
+    status_str = str(task_spec.get("status", "")).upper()
+    if status_str == "RETIRED" or title in RETIRED_PRE_V104_TASK_IDS:
+        return {
+            "task_id": title,
+            "accepted": False,
+            "reason": "rejected_retired_task",
+            "cuts_params": False,
+            "lifts_real_autoregressive": False,
+        }
     param_delta = float(task_spec.get("param_delta", 0.0))
     baseline_acc = float(task_spec.get("baseline_accuracy", 1.0))
     expected_gain = float(task_spec.get("expected_accuracy_gain", 0.0))
@@ -118,11 +195,15 @@ def run_plane1_cycle(
             rejected.append(verdict)
 
     selected = accepted[0] if accepted else None
+    gpu_readiness = probe_wsl2_gpu_readiness()
     snapshot = {
         "plane": "plane1_continuous_executor",
+        "supervisor_version": "v1.0.8",
         "timestamp_utc": utc_now_iso(),
         "pid": os.getpid(),
         "dry_run": bool(dry_run),
+        "cloud_api_called": False,
+        "gpu_readiness": gpu_readiness,
         "backlog_total": len(backlog),
         "accepted_count": len(accepted),
         "rejected_count": len(rejected),

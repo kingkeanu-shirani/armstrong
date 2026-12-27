@@ -38,6 +38,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask
+from armstrong.cortex.ream_meta_expert import (
+    align_cluster_swiglu_ream,
+    apply_swiglu_neuron_permutation,
+    compute_ream_neuron_permutation,
+    refit_rank_r_factors,
+    resolve_meta_expert_loop2_pools,
+    resolve_untied_prelude_coda_layers,
+    slice_non_centroid_gate_rows,
+)
 from armstrong.cortex.ridge_compensation import (
     _resolve_3d_down_proj_tensor,
     solve_ridge_delta_down_proj,
@@ -107,31 +116,12 @@ class Sub8BBudgetConfig:
     early_submoe_bases_per_layer: int = 20  # Stronger merging on L2-L11 early GDN triplets
     deep_submoe_delta_rank: int = 32
     enable_pre_router_depth_embedding: bool = True
-
-
-def resolve_untied_prelude_coda_layers(
-    num_layers: int,
-    *,
-    prelude_layers: int = 2,
-    coda_layers: int = 2,
-) -> Tuple[List[int], List[int]]:
-    """
-    Returns ``(prelude_ids, coda_ids)`` kept untied across layers (``2 + 2`` = ``L0-L1``
-    and ``L38-L39`` on 40L; ``first + last`` on miniature checkpoints < 8 layers).
-    """
-    n = max(1, int(num_layers))
-    if n >= 8:
-        p_n = min(int(prelude_layers), max(1, n // 4))
-        c_n = min(int(coda_layers), max(1, n // 4))
-    elif n >= 2:
-        p_n, c_n = 1, 1
-    else:
-        return [0], []
-    prelude = list(range(p_n))
-    coda = list(range(n - c_n, n))
-    # Avoid overlap
-    coda = [idx for idx in coda if idx not in set(prelude)]
-    return prelude, coda
+    # v1.0.8 REAM (arXiv:2604.04356) & Meta Expert MR75+Loop2+F2L2 (arXiv:2610.27598)
+    csmoe_topology: str = "mr75_loop2_f2l2"  # "mr75_loop2_f2l2" | "uniform_triplet_v101"
+    meta_ratio: float = 0.75
+    loop_pools: int = 2
+    enable_ream_alignment: bool = True
+    enable_non_centroid_gate_slicing: bool = True
 
 
 def compute_layer_merge_schedule(
@@ -253,19 +243,67 @@ def compute_sub8b_parameter_budget(cfg: Optional[Sub8BBudgetConfig] = None) -> D
         len(early_merged_layers) * min(int(c.submoe_bases_per_layer), int(c.early_submoe_bases_per_layer))
         + (Q35_40L_NUM_LAYERS - len(early_merged_layers)) * int(c.submoe_bases_per_layer)
     )
-    # Stage C: keep 2+2 untied prelude/coda (L0-L1, L38-L39); tie interior GDN triplets
+    # Stage C: keep 2+2 untied prelude/coda (L0-L1, L38-L39); tie interior GDN layers
     eligible_gdn_triplets = [
         [start, start + 1, start + 2]
         for start in range(0, Q35_40L_NUM_LAYERS - 2, 4)
         if not any(lid in untied_40 for lid in (start, start + 1, start + 2))
     ]
-    n_tied_triplets = len(eligible_gdn_triplets)
-    shared_meta_k = min(
-        int(c.csmoe_shared_meta_per_gdn_triplet),
-        int(c.submoe_bases_per_layer),
-        int(c.early_submoe_bases_per_layer),
-    )
-    bases_saved_csmoe = n_tied_triplets * 2 * shared_meta_k
+    topology = str(getattr(c, "csmoe_topology", "mr75_loop2_f2l2"))
+    meta_ratio = max(0.0, min(1.0, float(getattr(c, "meta_ratio", 0.75))))
+    loop_pools = max(1, int(getattr(c, "loop_pools", 2)))
+    mr75_meta: Dict[str, Any] = {}
+    if topology == "mr75_loop2_f2l2":
+        l2_info = resolve_meta_expert_loop2_pools(
+            Q35_40L_NUM_LAYERS,
+            prelude_layers=c.untied_prelude_layers,
+            coda_layers=c.untied_coda_layers,
+            loop_pools=loop_pools,
+            gdn_only=True,
+        )
+        early_set = set(early_merged_layers)
+        bases_by_layer = {
+            l: (
+                min(int(c.submoe_bases_per_layer), int(c.early_submoe_bases_per_layer))
+                if l in early_set
+                else int(c.submoe_bases_per_layer)
+            )
+            for l in range(Q35_40L_NUM_LAYERS)
+        }
+        bases_saved_csmoe = 0
+        csmoe_adapter_slots = 0
+        for ch in l2_info["chunks"]:
+            m_layers = ch["member_layers"]
+            m_min_bases = min(bases_by_layer[l] for l in m_layers)
+            shared_meta_ch = max(1, int(round(m_min_bases * meta_ratio))) if m_min_bases >= 2 else m_min_bases
+            bases_saved_csmoe += (len(m_layers) - 1) * shared_meta_ch
+            csmoe_adapter_slots += len(m_layers) * shared_meta_ch
+        n_tied_groups = len(l2_info["chunks"])
+        early_b = min(int(c.submoe_bases_per_layer), int(c.early_submoe_bases_per_layer))
+        std_b = int(c.submoe_bases_per_layer)
+        early_meta_b = max(1, int(round(early_b * meta_ratio)))
+        std_meta_b = max(1, int(round(std_b * meta_ratio)))
+        mr75_meta = {
+            "meta_ratio": round(meta_ratio, 4),
+            "local_ratio": round(1.0 - meta_ratio, 4),
+            "loop_pools": loop_pools,
+            "local_only_layers_f2l2": l2_info["local_only_layers_f2l2"],
+            "interior_gdn_layers_count": len(l2_info["interior_layers"]),
+            "meta_pool_layer_ids": l2_info["pools"],
+            "meta_expert_bases_per_layer_early": early_meta_b,
+            "local_expert_bases_per_layer_early": early_b - early_meta_b,
+            "meta_expert_bases_per_layer_std": std_meta_b,
+            "local_expert_bases_per_layer_std": std_b - std_meta_b,
+        }
+    else:
+        n_tied_groups = len(eligible_gdn_triplets)
+        shared_meta_k = min(
+            int(c.csmoe_shared_meta_per_gdn_triplet),
+            int(c.submoe_bases_per_layer),
+            int(c.early_submoe_bases_per_layer),
+        )
+        bases_saved_csmoe = n_tied_groups * 2 * shared_meta_k
+        csmoe_adapter_slots = n_tied_groups * 3 * shared_meta_k
     physical_bases = max(1, raw_bases - bases_saved_csmoe)
 
     routed_basis_p = physical_bases * p_exp
@@ -277,7 +315,6 @@ def compute_sub8b_parameter_budget(cfg: Optional[Sub8BBudgetConfig] = None) -> D
         round(int(c.active_experts_after_reap) * ((1.0 - deep_frac) * delta_p_base + deep_frac * delta_p_deep))
     )
     adapter_p_per_slot = lowrank_delta_params_per_expert(h, inter, c.csmoe_adapter_rank)
-    csmoe_adapter_slots = n_tied_triplets * 3 * shared_meta_k
     csmoe_adapter_p = csmoe_adapter_slots * adapter_p_per_slot
     depth_emb_p = (Q35_40L_NUM_LAYERS * h) if c.enable_pre_router_depth_embedding else 0
 
@@ -328,10 +365,14 @@ def compute_sub8b_parameter_budget(cfg: Optional[Sub8BBudgetConfig] = None) -> D
         "depth_embedding_params": depth_emb_p,
         "untied_prelude_layers": prelude_40,
         "untied_coda_layers": coda_40,
-        "csmoe_tied_gdn_triplets": len(eligible_gdn_triplets),
+        "csmoe_topology": topology,
+        "csmoe_tied_gdn_triplets": n_tied_groups,
         "early_gdn_triplet_target_experts": int(c.early_gdn_triplet_target_experts),
         "deep_submoe_delta_rank": int(max(c.submoe_delta_rank, c.deep_submoe_delta_rank)),
         "shared_basis_grad_scale_rule": "1/sqrt(g)",
+        "enable_ream_alignment": bool(getattr(c, "enable_ream_alignment", True)),
+        "enable_non_centroid_gate_slicing": bool(getattr(c, "enable_non_centroid_gate_slicing", True)),
+        **mr75_meta,
         "physical_shared_bases": physical_bases,
         "bases_saved_by_csmoe": bases_saved_csmoe,
         "logical_experts_represented": int(c.active_experts_after_reap),
@@ -695,12 +736,15 @@ def recalibrate_router_kl(
     orig_router_weight: torch.Tensor,
     clusters: Sequence[Sequence[int]],
     *,
+    centroid_ids: Optional[Sequence[int]] = None,
     steps: int = 80,
     lr: float = 0.05,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """
     Calibrates merged cluster router ``W_m [C, H]`` by minimizing
     ``E[KL(r_orig_merged(x) || softmax(x @ W_m^T))]`` (arXiv:2606.03391).
+    When ``centroid_ids`` are supplied, initializes from REAM non-centroid-sliced
+    centroid rows ``W_orig[centroid_ids[c]]`` instead of cluster-mean averaging.
     """
     xf = hidden_states.detach().float().reshape(-1, int(hidden_states.shape[-1]))
     w_orig = orig_router_weight.detach().float()
@@ -714,7 +758,10 @@ def recalibrate_router_kl(
         for c_idx, members in enumerate(clusters):
             idx_t = torch.tensor(list(members), dtype=torch.long, device=xf.device)
             target_mass[:, c_idx] = orig_probs.index_select(-1, idx_t).sum(dim=-1)
-            w_init[c_idx] = w_orig.index_select(0, idx_t).mean(dim=0)
+            if centroid_ids is not None and c_idx < len(centroid_ids):
+                w_init[c_idx] = w_orig[int(centroid_ids[c_idx])]
+            else:
+                w_init[c_idx] = w_orig.index_select(0, idx_t).mean(dim=0)
         target_mass = target_mass.clamp_min(1e-12)
         target_mass = target_mass / target_mass.sum(dim=-1, keepdim=True)
         init_logp = F.log_softmax(xf @ w_init.T, dim=-1)
@@ -807,6 +854,11 @@ class Sub8BStructuralMerger:
         submoe_rank: int = 24,
         csmoe_adapter_rank: int = 16,
         router_cal_steps: int = 60,
+        csmoe_topology: Optional[str] = None,
+        meta_ratio: Optional[float] = None,
+        loop_pools: Optional[int] = None,
+        enable_ream_alignment: Optional[bool] = None,
+        enable_non_centroid_gate_slicing: Optional[bool] = None,
     ) -> None:
         self.calibration_seed = validate_calibration_seed(int(calibration_seed))
         self.budget_cfg = budget_cfg if budget_cfg is not None else Sub8BBudgetConfig()
@@ -815,6 +867,17 @@ class Sub8BStructuralMerger:
         self.submoe_rank = int(submoe_rank)
         self.csmoe_adapter_rank = int(csmoe_adapter_rank)
         self.router_cal_steps = int(router_cal_steps)
+        self.csmoe_topology = str(csmoe_topology if csmoe_topology is not None else self.budget_cfg.csmoe_topology)
+        self.meta_ratio = float(meta_ratio if meta_ratio is not None else self.budget_cfg.meta_ratio)
+        self.loop_pools = int(loop_pools if loop_pools is not None else self.budget_cfg.loop_pools)
+        self.enable_ream_alignment = bool(
+            self.budget_cfg.enable_ream_alignment if enable_ream_alignment is None else enable_ream_alignment
+        )
+        self.enable_non_centroid_gate_slicing = bool(
+            self.budget_cfg.enable_non_centroid_gate_slicing
+            if enable_non_centroid_gate_slicing is None
+            else enable_non_centroid_gate_slicing
+        )
 
     @torch.no_grad()
     def merge_substrate(
@@ -854,9 +917,17 @@ class Sub8BStructuralMerger:
         hc_kls: List[float] = []
         r_kl_b: List[float] = []
         r_kl_a: List[float] = []
+        ream_cos_b: List[float] = []
+        ream_cos_a: List[float] = []
+        ream_inv_errs: List[float] = []
+        gate_mean_l2_list: List[float] = []
+        gate_sum_l2_list: List[float] = []
+        gate_centroid_drifts: List[float] = []
         ridge_healed = 0
         layer_reps: Dict[int, torch.Tensor] = {}
         layer_meta_vecs: Dict[int, torch.Tensor] = {}
+        layer_group_bases: Dict[int, List[torch.Tensor]] = {}
+        layer_group_gu_bases: Dict[int, List[torch.Tensor]] = {}
 
         for l_idx, mlp, gate in blocks:
             gw = getattr(gate, "weight", None)
@@ -866,6 +937,19 @@ class Sub8BStructuralMerger:
             w_dict = _extract_layer_down_weights(mlp, n_e)
             if len(w_dict) < 2:
                 continue
+            gu_dict: Dict[int, torch.Tensor] = {}
+            exp_mod = getattr(mlp, "experts", None)
+            if isinstance(exp_mod, nn.ModuleList):
+                for eid in range(min(n_e, len(exp_mod))):
+                    gp = getattr(exp_mod[eid], "gate_proj", None)
+                    up = getattr(exp_mod[eid], "up_proj", None)
+                    if isinstance(gp, nn.Module) and isinstance(up, nn.Module):
+                        gu_dict[eid] = torch.cat([gp.weight.detach().float(), up.weight.detach().float()], dim=0)
+            elif isinstance(exp_mod, nn.Module) and hasattr(exp_mod, "gate_up_proj"):
+                gu_t = getattr(exp_mod, "gate_up_proj").detach().float()
+                for eid in range(min(n_e, int(gu_t.shape[0]))):
+                    g_e = gu_t[eid]
+                    gu_dict[eid] = g_e.T.contiguous() if (int(g_e.shape[0]) == h_dim and int(g_e.shape[1]) != h_dim) else g_e.contiguous()
             inter_dim = int(next(iter(w_dict.values())).shape[1])
             # Count gate_up + down equivalent full expert params per layer
             per_full = 3 * h_dim * inter_dim
@@ -899,7 +983,7 @@ class Sub8BStructuralMerger:
                 if torch.isfinite(delta_w).all():
                     ridge_healed += 1
 
-            # Stage B: Sub-MoE clustering & activation-weighted SVD shared basis + rank-r deltas
+            # Stage B: Sub-MoE clustering, REAM neuron-permutation alignment & SVD shared basis + rank-r deltas
             kept_outs = exp_outs[kept_ids]
             n_clusters = max(1, min(len(kept_ids), int(round(len(kept_ids) * self.cluster_ratio))))
             if n_clusters == len(kept_ids) and len(kept_ids) >= 2:
@@ -917,14 +1001,34 @@ class Sub8BStructuralMerger:
             act_sqrt = (z_in.pow(2).mean(dim=0).clamp_min(1e-6)).sqrt()
             layer_phys = 0
             layer_rep_vecs: List[torch.Tensor] = []
+            layer_gu_vecs: List[torch.Tensor] = []
+            centroid_ids_for_layer: List[int] = []
 
             for cl in global_clusters:
                 cl_weights = {eid: w_dict[eid] for eid in cl}
                 cl_importance = {eid: float(saliency[eid].item()) for eid in cl}
+                c_eid = max(cl, key=lambda e: (float(cl_importance.get(e, 0.0)), -e))
+                eval_dn_weights = cl_weights
+                eval_z_in = z_in
+                if self.enable_ream_alignment and len(gu_dict) >= n_e and len(cl) >= 2:
+                    cl_gu = {eid: gu_dict[eid] for eid in cl}
+                    c_eid, al_gu, al_dn, r_info = align_cluster_swiglu_ream(
+                        cl_gu, cl_weights, cl_importance, h_in=x_h
+                    )
+                    ream_cos_b.append(r_info["ream_mean_cosine_before"])
+                    ream_cos_a.append(r_info["ream_mean_cosine_after"])
+                    ream_inv_errs.append(r_info["swiglu_invariance_max_abs_err"])
+                    eval_dn_weights = al_dn
+                    layer_gu_vecs.append(build_submoe_shared_basis(al_gu, expert_weights=cl_importance, rank=eff_rank).shared_base.float())
+                elif len(gu_dict) >= n_e:
+                    cl_gu = {eid: gu_dict[eid] for eid in cl}
+                    layer_gu_vecs.append(build_submoe_shared_basis(cl_gu, expert_weights=cl_importance, rank=eff_rank).shared_base.float())
+                centroid_ids_for_layer.append(int(c_eid))
+
                 sub_grp = build_submoe_shared_basis(
-                    cl_weights, expert_weights=cl_importance, act_gram_sqrt=act_sqrt, rank=eff_rank
+                    eval_dn_weights, expert_weights=cl_importance, act_gram_sqrt=act_sqrt, rank=eff_rank
                 )
-                hc_avg = naive_hcsmoe_weight_average(cl_weights, expert_weights=cl_importance)
+                hc_avg = naive_hcsmoe_weight_average(eval_dn_weights, expert_weights=cl_importance)
                 # Count down_proj + scaled gate_up_proj equivalent params
                 scale_3x = per_full / float(max(h_dim * inter_dim, 1))
                 layer_phys += int(round(sub_grp.physical_param_count() * scale_3x))
@@ -932,9 +1036,9 @@ class Sub8BStructuralMerger:
 
                 # Head-to-head output reconstruction MSE & softmax-logit KL vs naive HC-SMoE
                 for eid in cl:
-                    y_ref = z_in @ cl_weights[eid].T
-                    y_sub = sub_grp.forward_expert(z_in, eid)
-                    y_hc = z_in @ hc_avg.T
+                    y_ref = eval_z_in @ eval_dn_weights[eid].T
+                    y_sub = sub_grp.forward_expert(eval_z_in, eid)
+                    y_hc = eval_z_in @ hc_avg.T
                     ref_var = float(y_ref.pow(2).mean().item()) + 1e-12
                     sub_mses.append(float((y_ref - y_sub).pow(2).mean().item()) / ref_var)
                     hc_mses.append(float((y_ref - y_hc).pow(2).mean().item()) / ref_var)
@@ -949,32 +1053,108 @@ class Sub8BStructuralMerger:
             stacked_mean = torch.stack(layer_rep_vecs, dim=0).mean(dim=0)
             layer_reps[l_idx] = (z_in @ stacked_mean.T).detach()
             layer_meta_vecs[l_idx] = stacked_mean.detach()
+            layer_group_bases[l_idx] = layer_rep_vecs
+            if layer_gu_vecs:
+                layer_group_gu_bases[l_idx] = layer_gu_vecs
+
+            if self.enable_non_centroid_gate_slicing and centroid_ids_for_layer:
+                _w_sl, g_stats = slice_non_centroid_gate_rows(
+                    gw, global_clusters, centroid_ids_for_layer, hidden_states=x_h
+                )
+                gate_centroid_drifts.append(g_stats["centroid_gate_max_abs_drift"])
+                gate_mean_l2_list.append(g_stats["l2_mean_gate_distortion"])
+                gate_sum_l2_list.append(g_stats["l2_logit_sum_distortion"])
 
             # Stage C part 2: KL router recalibration on merged cluster routing mass (needs grad)
             with torch.enable_grad():
                 _wm, r_stats = recalibrate_router_kl(
-                    x_h, gw, global_clusters, steps=self.router_cal_steps, lr=0.05
+                    x_h,
+                    gw,
+                    global_clusters,
+                    centroid_ids=centroid_ids_for_layer if self.enable_non_centroid_gate_slicing else None,
+                    steps=self.router_cal_steps,
+                    lr=0.05,
                 )
             r_kl_b.append(r_stats["kl_before"])
             r_kl_a.append(r_stats["kl_after"])
 
-        # Stage C part 1: CS-MoE cross-layer Meta-Experts across adjacent 3-layer GDN blocks
+        # Stage C part 1: Meta Expert MR75+Loop2+F2L2 or legacy v1.0.1 uniform triplet CS-MoE
         sorted_lids = sorted(layer_reps.keys())
         ckas: List[float] = []
         csmoe_blocks = 0
         csmoe_saved_p = 0
-        for start in range(0, len(sorted_lids) - 2, 4):
-            triplet = sorted_lids[start : start + 3]
-            if len(triplet) < 3:
-                continue
-            c01 = compute_linear_cka(layer_reps[triplet[0]], layer_reps[triplet[1]])
-            c12 = compute_linear_cka(layer_reps[triplet[1]], layer_reps[triplet[2]])
-            ckas.extend([c01, c12])
-            lw = {lid: layer_meta_vecs[lid] for lid in triplet}
-            eff_ad_r = max(1, min(self.csmoe_adapter_rank, max(1, min(lw[triplet[0]].shape) // 4)))
-            meta_blk = build_csmoe_meta_expert(lw, adapter_rank=eff_ad_r)
-            csmoe_blocks += 1
-            csmoe_saved_p += max(0, meta_blk.full_equivalent_param_count() - meta_blk.physical_param_count())
+        csmoe_group_mses: List[float] = []
+        csmoe_group_kls: List[float] = []
+        if self.csmoe_topology == "mr75_loop2_f2l2":
+            l2_info = resolve_meta_expert_loop2_pools(
+                len(sorted_lids),
+                prelude_layers=self.budget_cfg.untied_prelude_layers,
+                coda_layers=self.budget_cfg.untied_coda_layers,
+                loop_pools=self.loop_pools,
+            )
+            for ch in l2_info["chunks"]:
+                g_lids = [sorted_lids[i] for i in ch["member_layers"] if i < len(sorted_lids)]
+                if len(g_lids) < 2:
+                    continue
+                for a_i in range(len(g_lids) - 1):
+                    ckas.append(compute_linear_cka(layer_reps[g_lids[a_i]], layer_reps[g_lids[a_i + 1]]))
+                min_g = min(len(layer_group_bases[l]) for l in g_lids)
+                meta_k = max(1, min(min_g - 1, int(round(min_g * self.meta_ratio)))) if min_g >= 2 else min_g
+                owner_l = g_lids[0]
+                scored_g: List[Tuple[float, int]] = []
+                for g_i in range(min_g):
+                    ref_v = F.normalize(layer_group_bases[owner_l][g_i].reshape(-1), p=2, dim=0, eps=1e-8)
+                    sim_sum = sum(
+                        float(torch.dot(ref_v, F.normalize(layer_group_bases[l][g_i].reshape(-1), p=2, dim=0, eps=1e-8)).item())
+                        for l in g_lids[1:]
+                    )
+                    scored_g.append((sim_sum / max(len(g_lids) - 1, 1), g_i))
+                scored_g.sort(key=lambda t: (-t[0], t[1]))
+                meta_g_ids = {g_i for _sc, g_i in scored_g[:meta_k]}
+                for g_i in range(min_g):
+                    lw = {lid: layer_group_bases[lid][g_i] for lid in g_lids}
+                    if g_i in meta_g_ids:
+                        eff_ad_r = max(1, min(self.csmoe_adapter_rank, max(1, min(lw[owner_l].shape) // 4)))
+                        meta_blk = build_csmoe_meta_expert(lw, adapter_rank=eff_ad_r)
+                        csmoe_blocks += 1
+                        csmoe_saved_p += max(0, meta_blk.full_equivalent_param_count() - meta_blk.physical_param_count())
+                        for lid in g_lids:
+                            mat_l = meta_blk.materialize_layer(lid)
+                            ref_l = lw[lid]
+                            csmoe_group_mses.append(float((ref_l - mat_l).pow(2).mean().item()) / (float(ref_l.pow(2).mean().item()) + 1e-12))
+                            pr = F.softmax(ref_l, dim=-1).clamp_min(1e-12)
+                            csmoe_group_kls.append(float((pr * (pr.log() - F.log_softmax(mat_l, dim=-1))).sum(dim=-1).mean().item()))
+                    else:
+                        # Local-only private expert: zero cross-layer tying error
+                        csmoe_group_mses.append(0.0)
+                        csmoe_group_kls.append(0.0)
+        else:
+            for start in range(0, len(sorted_lids) - 2, 4):
+                triplet = sorted_lids[start : start + 3]
+                if len(triplet) < 3:
+                    continue
+                c01 = compute_linear_cka(layer_reps[triplet[0]], layer_reps[triplet[1]])
+                c12 = compute_linear_cka(layer_reps[triplet[1]], layer_reps[triplet[2]])
+                ckas.extend([c01, c12])
+                min_g = min(len(layer_group_bases[l]) for l in triplet)
+                meta_k = max(1, min(min_g - 1, int(round(min_g * self.meta_ratio)))) if min_g >= 2 else min_g
+                owner_l = triplet[0]
+                eff_ad_r = max(1, min(self.csmoe_adapter_rank, max(1, min(layer_group_bases[owner_l][0].shape) // 4)))
+                for g_i in range(min_g):
+                    if g_i < meta_k:
+                        lw = {lid: layer_group_bases[lid][g_i] for lid in triplet}
+                        meta_blk = build_csmoe_meta_expert(lw, adapter_rank=eff_ad_r)
+                        csmoe_blocks += 1
+                        csmoe_saved_p += max(0, meta_blk.full_equivalent_param_count() - meta_blk.physical_param_count())
+                        for lid in triplet:
+                            mat_l = meta_blk.materialize_layer(lid)
+                            ref_l = lw[lid]
+                            csmoe_group_mses.append(float((ref_l - mat_l).pow(2).mean().item()) / (float(ref_l.pow(2).mean().item()) + 1e-12))
+                            pr = F.softmax(ref_l, dim=-1).clamp_min(1e-12)
+                            csmoe_group_kls.append(float((pr * (pr.log() - F.log_softmax(mat_l, dim=-1))).sum(dim=-1).mean().item()))
+                    else:
+                        csmoe_group_mses.append(0.0)
+                        csmoe_group_kls.append(0.0)
 
         ghost_ok = all(
             torch.equal(substrate.ghost_router_weights[k].detach().cpu(), v)
@@ -1037,6 +1217,23 @@ class Sub8BStructuralMerger:
                 "cluster_ratio": self.cluster_ratio,
                 "submoe_delta_rank": self.submoe_rank,
                 "csmoe_adapter_rank": self.csmoe_adapter_rank,
+                "csmoe_topology": self.csmoe_topology,
+                "meta_ratio": self.meta_ratio,
+                "loop_pools": self.loop_pools,
+                "csmoe_group_mean_rel_mse": round(sum(csmoe_group_mses) / max(len(csmoe_group_mses), 1), 6),
+                "csmoe_group_mean_kl": round(sum(csmoe_group_kls) / max(len(csmoe_group_kls), 1), 8),
+                "ream": {
+                    "enabled": self.enable_ream_alignment,
+                    "mean_cosine_before": round(sum(ream_cos_b) / max(len(ream_cos_b), 1), 6) if ream_cos_b else None,
+                    "mean_cosine_after": round(sum(ream_cos_a) / max(len(ream_cos_a), 1), 6) if ream_cos_a else None,
+                    "swiglu_invariance_max_abs_err": max(ream_inv_errs) if ream_inv_errs else 0.0,
+                },
+                "non_centroid_gate_slicing": {
+                    "enabled": self.enable_non_centroid_gate_slicing,
+                    "max_centroid_drift": max(gate_centroid_drifts) if gate_centroid_drifts else 0.0,
+                    "mean_l2_mean_gate_distortion": round(sum(gate_mean_l2_list) / max(len(gate_mean_l2_list), 1), 6) if gate_mean_l2_list else None,
+                    "mean_l2_logit_sum_distortion": round(sum(gate_sum_l2_list) / max(len(gate_sum_l2_list), 1), 6) if gate_sum_l2_list else None,
+                },
                 "structural_guards": {
                     "shared_basis_grad_scale_rule": "1/sqrt(g)",
                     "enable_pre_router_depth_embedding": self.budget_cfg.enable_pre_router_depth_embedding,
@@ -1173,18 +1370,39 @@ class Sub8BStructuralMerger:
             act_sqrt_dn = z_in.pow(2).mean(dim=0).clamp_min(1e-6).sqrt()
 
             cl_map: Dict[int, Dict[str, Any]] = {}
+            centroid_orig_ids: List[int] = []
+            non_centroid_sliced_ids: List[int] = []
+            layer_ream_cb: List[float] = []
+            layer_ream_ca: List[float] = []
+            layer_ream_inv_err = 0.0
             for c_idx, local_members in enumerate(local_clusters):
                 orig_members = [kept_ids[p] for p in local_members]
                 gu_w = {local_pos: gu_all[orig_e] for local_pos, orig_e in zip(local_members, orig_members)}
                 dn_w = {local_pos: dn_all[orig_e] for local_pos, orig_e in zip(local_members, orig_members)}
                 cl_imp = {local_pos: float(saliency[orig_e].item()) for local_pos, orig_e in zip(local_members, orig_members)}
+                centroid_local_pos = max(local_members, key=lambda p: (float(cl_imp.get(p, 0.0)), -p))
+                if self.enable_ream_alignment and len(local_members) >= 2:
+                    centroid_local_pos, gu_w, dn_w, r_stats = align_cluster_swiglu_ream(
+                        gu_w, dn_w, cl_imp, h_in=x_h
+                    )
+                    layer_ream_cb.append(r_stats["ream_mean_cosine_before"])
+                    layer_ream_ca.append(r_stats["ream_mean_cosine_after"])
+                    layer_ream_inv_err = max(layer_ream_inv_err, r_stats["swiglu_invariance_max_abs_err"])
+                centroid_orig_e = kept_ids[centroid_local_pos]
+                centroid_orig_ids.append(int(centroid_orig_e))
+                for orig_e in orig_members:
+                    if orig_e != centroid_orig_e:
+                        non_centroid_sliced_ids.append(int(orig_e))
                 cl_map[c_idx] = {
                     "expert_ids": [int(p) for p in local_members],
                     "orig_expert_ids": [int(e) for e in orig_members],
+                    "centroid_local_pos": int(centroid_local_pos),
+                    "centroid_orig_id": int(centroid_orig_e),
                     "sub_gu": build_submoe_shared_basis(gu_w, expert_weights=cl_imp, rank=eff_rank),
                     "sub_dn": build_submoe_shared_basis(dn_w, expert_weights=cl_imp, act_gram_sqrt=act_sqrt_dn, rank=eff_rank),
                     "rank": eff_rank,
                     "grad_scale_group_size": len(local_members),
+                    "group_role": "local_private",
                 }
             layer_clusters_data[l_idx] = cl_map
             layer_meta_for_csmoe[l_idx] = {
@@ -1208,6 +1426,12 @@ class Sub8BStructuralMerger:
                 "delta_rank": eff_rank,
                 "kept_orig_ids": [int(e) for e in kept_ids],
                 "pruned_orig_ids": [int(e) for e in pruned_ids],
+                "gate_row_slicing_mode": "ream_non_centroid_sliced" if self.enable_non_centroid_gate_slicing else "full_kept_rows",
+                "centroid_orig_ids": centroid_orig_ids,
+                "non_centroid_sliced_orig_ids": non_centroid_sliced_ids,
+                "ream_mean_cosine_before": round(sum(layer_ream_cb) / max(len(layer_ream_cb), 1), 6) if layer_ream_cb else None,
+                "ream_mean_cosine_after": round(sum(layer_ream_ca) / max(len(layer_ream_ca), 1), 6) if layer_ream_ca else None,
+                "ream_swiglu_invariance_max_abs_err": float(layer_ream_inv_err),
                 "groups": {},
             }
             new_sup = [kept_ids.index(e) for e in (orig_spec.super_experts if orig_spec is not None else [kept_ids[0]]) if e in kept_ids] or [0]
@@ -1234,15 +1458,141 @@ class Sub8BStructuralMerger:
             routed_params_before,
         )
 
+    @staticmethod
+    def _permute_submoe_group_neurons(cd: Dict[str, Any], perm: torch.Tensor) -> None:
+        """Applies exact SwiGLU intermediate-neuron permutation to a Sub-MoE cluster's basis & deltas."""
+        sub_gu: SubMoeSharedBasisMatrix = cd["sub_gu"]
+        sub_dn: SubMoeSharedBasisMatrix = cd["sub_dn"]
+        inter = int(sub_dn.shared_base.shape[1])
+        idx = perm.to(device=sub_gu.shared_base.device, dtype=torch.long)
+        gu_b = torch.cat([sub_gu.shared_base[:inter].index_select(0, idx), sub_gu.shared_base[inter : 2 * inter].index_select(0, idx)], dim=0).contiguous()
+        gu_da = torch.cat([sub_gu.deltas_a[:, :inter, :].index_select(1, idx), sub_gu.deltas_a[:, inter : 2 * inter, :].index_select(1, idx)], dim=1).contiguous()
+        dn_b = sub_dn.shared_base.index_select(1, idx.to(device=sub_dn.shared_base.device)).contiguous()
+        dn_db = sub_dn.deltas_b.index_select(1, idx.to(device=sub_dn.deltas_b.device)).contiguous()
+        sub_gu.shared_base.copy_(gu_b)
+        sub_gu.deltas_a.copy_(gu_da)
+        sub_dn.shared_base.copy_(dn_b)
+        sub_dn.deltas_b.copy_(dn_db)
+
     def _sub8b_build_csmoe_ties(
         self,
         layer_plans: Mapping[int, Mapping[str, Any]],
         layer_meta_for_csmoe: Mapping[int, Mapping[str, torch.Tensor]],
         untied_set: set[int],
-    ) -> Tuple[List[Dict[str, Any]], Dict[int, Dict[str, Any]]]:
-        eligible_lids = [l for l in sorted(layer_plans.keys()) if l not in untied_set]
+        *,
+        layer_clusters_data: Optional[Dict[int, Dict[int, Dict[str, Any]]]] = None,
+    ) -> Tuple[List[Dict[str, Any]], Dict[Tuple[int, int], Dict[str, Any]]]:
+        sorted_lids = sorted(layer_plans.keys())
         csmoe_tied_groups: List[Dict[str, Any]] = []
-        borrowed_basis_info: Dict[int, Dict[str, Any]] = {}
+        borrowed_basis_info: Dict[Tuple[int, int], Dict[str, Any]] = {}
+
+        if self.csmoe_topology == "mr75_loop2_f2l2" and layer_clusters_data is not None:
+            l2_info = resolve_meta_expert_loop2_pools(
+                len(sorted_lids),
+                prelude_layers=self.budget_cfg.untied_prelude_layers,
+                coda_layers=self.budget_cfg.untied_coda_layers,
+                loop_pools=self.loop_pools,
+            )
+            for ch in l2_info["chunks"]:
+                group_lids = [sorted_lids[i] for i in ch["member_layers"] if i < len(sorted_lids)]
+                if len(group_lids) < 2:
+                    continue
+                ref_h = layer_plans[group_lids[0]]["hidden_dim"]
+                ref_i = layer_plans[group_lids[0]]["intermediate_dim"]
+                if not all(
+                    layer_plans[l]["hidden_dim"] == ref_h and layer_plans[l]["intermediate_dim"] == ref_i
+                    for l in group_lids
+                ):
+                    continue
+                owner_l = group_lids[0]
+                min_c = min(len(layer_clusters_data[l]) for l in group_lids)
+                if min_c <= 0:
+                    continue
+                meta_k = max(1, min(min_c - 1, int(round(min_c * self.meta_ratio)))) if min_c >= 2 else min_c
+
+                # Cross-layer similarity ranking across candidate groups -> tie top MR75%, keep 25% Local!
+                scored_groups: List[Tuple[float, int]] = []
+                for c_idx in range(min_c):
+                    ref_gu = layer_clusters_data[owner_l][c_idx]["sub_gu"].shared_base.detach().float()
+                    ref_dn = layer_clusters_data[owner_l][c_idx]["sub_dn"].shared_base.detach().float()
+                    sim_vals: List[float] = []
+                    for lid in group_lids[1:]:
+                        c_gu = layer_clusters_data[lid][c_idx]["sub_gu"].shared_base.detach().float()
+                        c_dn = layer_clusters_data[lid][c_idx]["sub_dn"].shared_base.detach().float()
+                        if self.enable_ream_alignment:
+                            _perm, _cb, ca = compute_ream_neuron_permutation(ref_gu, ref_dn, c_gu, c_dn)
+                            sim_vals.append(ca)
+                        else:
+                            v0 = F.normalize(torch.cat([ref_gu.reshape(-1), ref_dn.reshape(-1)]), p=2, dim=0, eps=1e-8)
+                            v1 = F.normalize(torch.cat([c_gu.reshape(-1), c_dn.reshape(-1)]), p=2, dim=0, eps=1e-8)
+                            sim_vals.append(float(torch.dot(v0, v1).item()))
+                    scored_groups.append((sum(sim_vals) / max(len(sim_vals), 1), c_idx))
+                scored_groups.sort(key=lambda t: (-t[0], t[1]))
+                meta_orig_ids = [c_idx for _sc, c_idx in scored_groups[:meta_k]]
+                local_orig_ids = [c_idx for _sc, c_idx in scored_groups[meta_k:]]
+
+                # Re-index clusters in chunk layers so g0..g_{meta_k-1} are Meta-shared and rest Local-private
+                for lid in group_lids:
+                    old_map = layer_clusters_data[lid]
+                    rem_ids = sorted(k for k in old_map.keys() if k not in set(meta_orig_ids) and k not in set(local_orig_ids))
+                    order = meta_orig_ids + local_orig_ids + rem_ids
+                    layer_clusters_data[lid] = {new_idx: old_map[old_idx] for new_idx, old_idx in enumerate(order)}
+
+                eff_ad_r = max(1, min(self.csmoe_adapter_rank, max(1, min(ref_h, ref_i) // 16)))
+                for m_slot in range(meta_k):
+                    ref_gu = layer_clusters_data[owner_l][m_slot]["sub_gu"].shared_base.detach().float()
+                    ref_dn = layer_clusters_data[owner_l][m_slot]["sub_dn"].shared_base.detach().float()
+                    # REAM-align member layers' shared bases + deltas to owner before cross-layer Meta averaging
+                    if self.enable_ream_alignment:
+                        for lid in group_lids[1:]:
+                            cd_m = layer_clusters_data[lid][m_slot]
+                            perm_m, _cb, _ca = compute_ream_neuron_permutation(
+                                ref_gu,
+                                ref_dn,
+                                cd_m["sub_gu"].shared_base.detach().float(),
+                                cd_m["sub_dn"].shared_base.detach().float(),
+                            )
+                            self._permute_submoe_group_neurons(cd_m, perm_m)
+                    meta_gu = build_csmoe_meta_expert(
+                        {l: layer_clusters_data[l][m_slot]["sub_gu"].shared_base for l in group_lids}, adapter_rank=eff_ad_r
+                    )
+                    meta_dn = build_csmoe_meta_expert(
+                        {l: layer_clusters_data[l][m_slot]["sub_dn"].shared_base for l in group_lids}, adapter_rank=eff_ad_r
+                    )
+                    owner_base_key_prefix = f"{layer_plans[owner_l]['exp_prefix']}.submoe.g{m_slot}"
+                    for lid in group_lids:
+                        layer_clusters_data[lid][m_slot]["group_role"] = "meta_shared"
+                        pos = meta_gu._l_to_pos[lid]
+                        borrowed_basis_info[(lid, m_slot)] = {
+                            "owner_layer": owner_l,
+                            "owner_group": m_slot,
+                            "owner_key_prefix": owner_base_key_prefix,
+                            "is_owner": (lid == owner_l),
+                            "group_size": len(group_lids),
+                            "pool_id": ch["pool_id"],
+                            "adapter_rank": eff_ad_r,
+                            "gu_meta": meta_gu.meta_weight.detach().clone() if lid == owner_l else None,
+                            "dn_meta": meta_dn.meta_weight.detach().clone() if lid == owner_l else None,
+                            "gu_ad_a": meta_gu.adapters_a[pos].detach().clone(),
+                            "gu_ad_b": meta_gu.adapters_b[pos].detach().clone(),
+                            "dn_ad_a": meta_dn.adapters_a[pos].detach().clone(),
+                            "dn_ad_b": meta_dn.adapters_b[pos].detach().clone(),
+                        }
+                csmoe_tied_groups.append({
+                    "topology": "mr75_loop2_f2l2",
+                    "pool_id": ch["pool_id"],
+                    "owner_layer": owner_l,
+                    "member_layers": group_lids,
+                    "meta_group_indices": list(range(meta_k)),
+                    "local_private_group_count": len(local_orig_ids),
+                    "adapter_rank": eff_ad_r,
+                    "basis_stored_once_at": f"{layer_plans[owner_l]['exp_prefix']}.submoe.g0",
+                    "grad_scale_factor": round(1.0 / math.sqrt(float(len(group_lids))), 6),
+                })
+            return csmoe_tied_groups, borrowed_basis_info
+
+        # Legacy v1.0.1 uniform contiguous triplet CS-MoE path (kept for head-to-head benchmarking)
+        eligible_lids = [l for l in sorted_lids if l not in untied_set]
         for start in range(0, len(eligible_lids) - 1, 3):
             group_lids = eligible_lids[start : start + 3]
             if len(group_lids) < 2:
@@ -1264,13 +1614,16 @@ class Sub8BStructuralMerger:
             owner_l = group_lids[0]
             owner_base_key_prefix = f"{layer_plans[owner_l]['exp_prefix']}.submoe.g0"
             for lid in group_lids:
+                if layer_clusters_data is not None and lid in layer_clusters_data and 0 in layer_clusters_data[lid]:
+                    layer_clusters_data[lid][0]["group_role"] = "meta_shared"
                 pos = meta_gu._l_to_pos[lid]
-                borrowed_basis_info[lid] = {
+                borrowed_basis_info[(lid, 0)] = {
                     "owner_layer": owner_l,
                     "owner_group": 0,
                     "owner_key_prefix": owner_base_key_prefix,
                     "is_owner": (lid == owner_l),
                     "group_size": len(group_lids),
+                    "pool_id": "uniform_triplet",
                     "adapter_rank": eff_ad_r,
                     "gu_meta": meta_gu.meta_weight.detach().clone() if lid == owner_l else None,
                     "dn_meta": meta_dn.meta_weight.detach().clone() if lid == owner_l else None,
@@ -1280,8 +1633,11 @@ class Sub8BStructuralMerger:
                     "dn_ad_b": meta_dn.adapters_b[pos].detach().clone(),
                 }
             csmoe_tied_groups.append({
+                "topology": "uniform_triplet_v101",
+                "pool_id": "uniform_triplet",
                 "owner_layer": owner_l,
                 "member_layers": group_lids,
+                "meta_group_indices": [0],
                 "adapter_rank": eff_ad_r,
                 "basis_stored_once_at": owner_base_key_prefix,
                 "grad_scale_factor": round(1.0 / math.sqrt(float(len(group_lids))), 6),
@@ -1292,18 +1648,20 @@ class Sub8BStructuralMerger:
         self,
         layer_plans: Mapping[int, Mapping[str, Any]],
         layer_clusters_data: Mapping[int, Mapping[int, Mapping[str, Any]]],
-        borrowed_basis_info: Mapping[int, Mapping[str, Any]],
+        borrowed_basis_info: Mapping[Tuple[int, int], Mapping[str, Any]],
         new_routed_sd: Dict[str, torch.Tensor],
         *,
         use_bitpack: bool,
         pack_group_size: int,
         pack_use_hadamard: bool,
     ) -> Tuple[Dict[str, Any], int, int]:
-        from armstrong.cortex.compression_resilience import pack_tensor_by_codec
+        from armstrong.cortex.compression_resilience import pack_tensor_by_codec, unpack_tensor_by_codec
 
         sub8b_layers_meta: Dict[str, Any] = {}
         csmoe_bases_deduplicated = 0
         routed_logical_after = 0
+        # Track quantized owner bases so error-feedback residual SVD compensates ternary packing error
+        quant_base_cache: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
 
         def _store_mat(key_base: str, mat: torch.Tensor, codec: str, use_had: bool, seed_val: int) -> Dict[str, Any]:
             nonlocal routed_logical_after
@@ -1324,6 +1682,13 @@ class Sub8BStructuralMerger:
             new_routed_sd[key_base] = t_bf
             return {"packed": False, "orig_shape": list(t_bf.shape), "orig_numel": int(t_cpu.numel())}
 
+        def _store_base_and_dequant(key_base: str, mat: torch.Tensor, codec: str, use_had: bool, seed_val: int) -> Tuple[Dict[str, Any], torch.Tensor]:
+            info = _store_mat(key_base, mat, codec, use_had, seed_val)
+            if use_bitpack:
+                t_q = unpack_tensor_by_codec(new_routed_sd[f"{key_base}_packed"], new_routed_sd[f"{key_base}_scales"], info["meta"]).float()
+                return info, t_q
+            return info, mat.detach().cpu().float()
+
         for l_idx in sorted(layer_plans.keys()):
             lp = layer_plans[l_idx]
             exp_prefix = lp["exp_prefix"]
@@ -1338,10 +1703,12 @@ class Sub8BStructuralMerger:
                     "expert_ids": cd["expert_ids"],
                     "rank": cd["rank"],
                     "grad_scale_group_size": cd["grad_scale_group_size"],
+                    "group_role": cd.get("group_role", "local_private"),
+                    "centroid_orig_id": cd.get("centroid_orig_id"),
                     "shared_meta_ref": None,
                     "adapter": None,
                 }
-                b_info = borrowed_basis_info.get(l_idx) if c_idx == 0 else None
+                b_info = borrowed_basis_info.get((l_idx, c_idx))
                 if b_info is not None and not b_info["is_owner"]:
                     csmoe_bases_deduplicated += 1
                     g_entry["shared_meta_ref"] = {
@@ -1350,18 +1717,52 @@ class Sub8BStructuralMerger:
                         "owner_key_prefix": b_info["owner_key_prefix"],
                     }
                     g_entry["grad_scale_group_size"] = int(b_info["group_size"])
+                    gu_base_q, dn_base_q = quant_base_cache.get(
+                        (int(b_info["owner_layer"]), int(b_info["owner_group"])),
+                        (sub_gu.shared_base.detach().cpu().float(), sub_dn.shared_base.detach().cpu().float()),
+                    )
                 else:
                     gu_base_t = b_info["gu_meta"] if (b_info is not None and b_info["gu_meta"] is not None) else sub_gu.shared_base
                     dn_base_t = b_info["dn_meta"] if (b_info is not None and b_info["dn_meta"] is not None) else sub_dn.shared_base
                     if b_info is not None:
                         g_entry["grad_scale_group_size"] = int(b_info["group_size"])
-                    g_entry["gu_base"] = _store_mat(f"{g_prefix}.gu_base", gu_base_t, "ternary_5per_byte", pack_use_hadamard, seed_g + 1)
-                    g_entry["dn_base"] = _store_mat(f"{g_prefix}.dn_base", dn_base_t, "ternary_5per_byte", pack_use_hadamard, seed_g + 2)
+                    g_entry["gu_base"], gu_base_q = _store_base_and_dequant(f"{g_prefix}.gu_base", gu_base_t, "ternary_5per_byte", pack_use_hadamard, seed_g + 1)
+                    g_entry["dn_base"], dn_base_q = _store_base_and_dequant(f"{g_prefix}.dn_base", dn_base_t, "ternary_5per_byte", pack_use_hadamard, seed_g + 2)
+                    quant_base_cache[(l_idx, c_idx)] = (gu_base_q, dn_base_q)
 
-                g_entry["gu_da"] = _store_mat(f"{g_prefix}.gu_da", sub_gu.deltas_a, "int4_2per_byte", False, seed_g + 3)
-                g_entry["gu_db"] = _store_mat(f"{g_prefix}.gu_db", sub_gu.deltas_b, "int4_2per_byte", False, seed_g + 4)
-                g_entry["dn_da"] = _store_mat(f"{g_prefix}.dn_da", sub_dn.deltas_a, "int4_2per_byte", False, seed_g + 5)
-                g_entry["dn_db"] = _store_mat(f"{g_prefix}.dn_db", sub_dn.deltas_b, "int4_2per_byte", False, seed_g + 6)
+                gu_da_out, gu_db_out = sub_gu.deltas_a, sub_gu.deltas_b
+                dn_da_out, dn_db_out = sub_dn.deltas_a, sub_dn.deltas_b
+                # Error-feedback residual SVD: compensate ternary packing loss inside existing INT4 rank-r deltas (0 extra bytes!)
+                if use_bitpack and self.enable_ream_alignment:
+                    gu_da_list, gu_db_list = [], []
+                    dn_da_list, dn_db_list = [], []
+                    for pos_i, eid in enumerate(sub_gu.expert_ids):
+                        gu_full = sub_gu.materialize_expert(eid)
+                        dn_full = sub_dn.materialize_expert(eid)
+                        if b_info is not None:
+                            # Account for CS-MoE layer adapter contribution before residual refit
+                            gu_ad = b_info["gu_ad_a"].float() @ b_info["gu_ad_b"].float().T
+                            dn_ad = b_info["dn_ad_a"].float() @ b_info["dn_ad_b"].float().T
+                            gu_res = gu_full - (gu_base_q + gu_ad)
+                            dn_res = dn_full - (dn_base_q + dn_ad)
+                        else:
+                            gu_res = gu_full - gu_base_q
+                            dn_res = dn_full - dn_base_q
+                        ga, gb = refit_rank_r_factors(gu_res, sub_gu.rank)
+                        da, db = refit_rank_r_factors(dn_res, sub_dn.rank)
+                        gu_da_list.append(ga)
+                        gu_db_list.append(gb)
+                        dn_da_list.append(da)
+                        dn_db_list.append(db)
+                    gu_da_out = torch.stack(gu_da_list, dim=0)
+                    gu_db_out = torch.stack(gu_db_list, dim=0)
+                    dn_da_out = torch.stack(dn_da_list, dim=0)
+                    dn_db_out = torch.stack(dn_db_list, dim=0)
+
+                g_entry["gu_da"] = _store_mat(f"{g_prefix}.gu_da", gu_da_out, "int4_2per_byte", False, seed_g + 3)
+                g_entry["gu_db"] = _store_mat(f"{g_prefix}.gu_db", gu_db_out, "int4_2per_byte", False, seed_g + 4)
+                g_entry["dn_da"] = _store_mat(f"{g_prefix}.dn_da", dn_da_out, "int4_2per_byte", False, seed_g + 5)
+                g_entry["dn_db"] = _store_mat(f"{g_prefix}.dn_db", dn_db_out, "int4_2per_byte", False, seed_g + 6)
 
                 if b_info is not None:
                     a_prefix = f"{exp_prefix}.csmoe.{g_name}"
@@ -1390,6 +1791,11 @@ class Sub8BStructuralMerger:
                 "role": lp["role"],
                 "untied_guard": lp["untied_guard"],
                 "delta_rank": lp["delta_rank"],
+                "gate_row_slicing_mode": lp.get("gate_row_slicing_mode", "full_kept_rows"),
+                "centroid_orig_ids": lp.get("centroid_orig_ids", []),
+                "non_centroid_sliced_orig_ids": lp.get("non_centroid_sliced_orig_ids", []),
+                "ream_mean_cosine_before": lp.get("ream_mean_cosine_before"),
+                "ream_mean_cosine_after": lp.get("ream_mean_cosine_after"),
                 "groups": groups_meta,
             }
         return sub8b_layers_meta, csmoe_bases_deduplicated, routed_logical_after
@@ -1540,7 +1946,10 @@ class Sub8BStructuralMerger:
             routed_params_before,
         ) = self._sub8b_plan_layers(blocks, id_to_name, raw_sd, schedule, laminar_mask, gen, calibration_tokens, ghost_bank)
         csmoe_tied_groups, borrowed_basis_info = self._sub8b_build_csmoe_ties(
-            layer_plans, layer_meta_for_csmoe, set(prelude_ids) | set(coda_ids)
+            layer_plans,
+            layer_meta_for_csmoe,
+            set(prelude_ids) | set(coda_ids),
+            layer_clusters_data=layer_clusters_data,
         )
         use_bitpack = pack_format is not None
         sub8b_layers_meta, csmoe_bases_deduplicated, routed_logical_after = self._sub8b_serialize_routed_tensors(
@@ -1606,6 +2015,11 @@ class Sub8BStructuralMerger:
             "shared_basis_grad_scale_rule": "1/sqrt(g)",
             "untied_prelude_layers": prelude_ids,
             "untied_coda_layers": coda_ids,
+            "csmoe_topology": self.csmoe_topology,
+            "meta_ratio": self.meta_ratio,
+            "loop_pools": self.loop_pools,
+            "enable_ream_alignment": self.enable_ream_alignment,
+            "enable_non_centroid_gate_slicing": self.enable_non_centroid_gate_slicing,
             "csmoe_tied_groups": csmoe_tied_groups,
             "csmoe_bases_deduplicated": int(csmoe_bases_deduplicated),
             "logical_params_before": int(logical_params_before),
@@ -1689,6 +2103,11 @@ class Sub8BStructuralMerger:
             "csmoe_tied_groups_count": len(csmoe_tied_groups),
             "untied_prelude_layers": prelude_ids,
             "untied_coda_layers": coda_ids,
+            "csmoe_topology": self.csmoe_topology,
+            "meta_ratio": self.meta_ratio,
+            "loop_pools": self.loop_pools,
+            "enable_ream_alignment": self.enable_ream_alignment,
+            "enable_non_centroid_gate_slicing": self.enable_non_centroid_gate_slicing,
             "budget_40l": budget_40l,
             "bitpack_stats": bitpack_stats,
         }

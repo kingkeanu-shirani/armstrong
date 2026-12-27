@@ -40,10 +40,59 @@ _SRC_DIR = _REPO_ROOT / "src"
 if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+from armstrong.cortex.checkpoint_health_audit import probe_gdn_kernel_backend
 from armstrong.cortex.sub8b_merger import Sub8BBudgetConfig, compute_sub8b_parameter_budget
 
 DEFAULT_SCOUT_LOCK = Path("/tmp/armstrong_research_scout.lock")
+SCOUT_VERSION = "v1.0.8"
+SCOUT_MILESTONE_FLOOR = "v1.0.8-ream-centroid-mr75-loop2-merger-and-scout-autoqueue"
+RETIRED_PRE_V104_TASK_IDS: Dict[str, str] = {
+    "SCOUT-SUB8B-REAP-SUBMOE-CSMOE-40L": "completed_in_v1.0.1_c4e1263_and_upgraded_in_v1.0.8",
+    "SCOUT-DISAGREEMENT-OPD-CLIPPED-GSPO": "completed_in_v1.0.4_ab7611b_and_v1.0.6_16e332f",
+    "SCOUT-GHOST-PREFILL-HIJACK-RECAL-40L": "completed_in_v1.0.6_16e332f_far_0.0",
+}
 _STOP_REQUESTED = False
+
+
+def probe_wsl2_blackwell_sm120_readiness() -> Dict[str, Any]:
+    """Local-only probe of /dev/nvidia*, CUDA 12.8 (sm_120), fla & causal_conv1d (zero cloud API calls)."""
+    import shutil
+    import torch
+
+    dev_nodes = sorted(glob.glob("/dev/nvidia*"))
+    gdn_probe = probe_gdn_kernel_backend()
+    torch_cuda = getattr(torch.version, "cuda", None)
+    cuda_12_8_plus = False
+    if isinstance(torch_cuda, str) and "." in torch_cuda:
+        parts = torch_cuda.split(".")
+        try:
+            cuda_12_8_plus = (int(parts[0]), int(parts[1])) >= (12, 8)
+        except ValueError:
+            cuda_12_8_plus = False
+    sm120_ready = bool(
+        gdn_probe.get("sm120_blackwell_profile", False)
+        and cuda_12_8_plus
+        and gdn_probe.get("has_flash_linear_attention", False)
+        and gdn_probe.get("has_causal_conv1d", False)
+    )
+    return {
+        "dev_nvidia_nodes": dev_nodes,
+        "dev_nvidia_present": len(dev_nodes) > 0,
+        "nvidia_smi_path": shutil.which("nvidia-smi"),
+        "cuda_available": bool(gdn_probe.get("cuda_available", False)),
+        "torch_cuda_version": torch_cuda,
+        "cuda_12_8_or_newer": cuda_12_8_plus,
+        "gpu_name": gdn_probe.get("gpu_name"),
+        "compute_capability": gdn_probe.get("compute_capability"),
+        "sm120_blackwell_ready": sm120_ready,
+        "has_flash_linear_attention": bool(gdn_probe.get("has_flash_linear_attention", False)),
+        "has_causal_conv1d": bool(gdn_probe.get("has_causal_conv1d", False)),
+        "has_triton": bool(gdn_probe.get("has_triton", False)),
+        "fused_gdn_ready": bool(gdn_probe.get("fused_gdn_ready", False)),
+        "backend": str(gdn_probe.get("backend", "reference_pytorch_fallback")),
+        "setup_script": str(gdn_probe.get("setup_script", "scripts/setup_flashqla_kernels.sh")),
+        "cloud_api_called": False,
+    }
 
 
 def _handle_stop(_signum: int, _frame: Any) -> None:
@@ -153,73 +202,147 @@ def run_scout_sweep(
     mask_info = inspect_cached_v070_mask()
     failures = inspect_failure_clusters()
     budget = compute_sub8b_parameter_budget(Sub8BBudgetConfig())
+    gpu_readiness = probe_wsl2_blackwell_sm120_readiness()
     arxiv_hits = [] if offline else query_arxiv_titles(max_results=3)
 
-    # Emit ranked, high-ROI task specs (strictly param-cutting or real autoregressive gains)
+    # Retire completed pre-v1.0.4 items cleanly out of active backlog into sibling archive
+    retired_items: List[Dict[str, Any]] = []
+    active_existing: List[Dict[str, Any]] = []
+    if backlog_path.is_file():
+        for line in backlog_path.read_text(encoding="utf-8").splitlines():
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            tid = str(obj.get("task_id", ""))
+            if tid in RETIRED_PRE_V104_TASK_IDS or str(obj.get("status", "")).upper() == "RETIRED":
+                obj = dict(obj)
+                obj["status"] = "RETIRED"
+                obj["retired_reason"] = RETIRED_PRE_V104_TASK_IDS.get(tid, obj.get("retired_reason", "retired_by_scout_refresh"))
+                obj["retired_utc"] = obj.get("retired_utc", utc_now_iso())
+                retired_items.append(obj)
+            else:
+                active_existing.append(obj)
+
+    retired_archive_path = report_path.parent / "retired_backlog_archive.jsonl"
+    if retired_items:
+        retired_archive_path.parent.mkdir(parents=True, exist_ok=True)
+        prev_retired_ids = set()
+        if retired_archive_path.is_file():
+            for line in retired_archive_path.read_text(encoding="utf-8").splitlines():
+                try:
+                    prev_retired_ids.add(str(json.loads(line).get("task_id", "")))
+                except json.JSONDecodeError:
+                    continue
+        with retired_archive_path.open("a", encoding="utf-8") as rfh:
+            for item in retired_items:
+                if str(item.get("task_id", "")) not in prev_retired_ids:
+                    rfh.write(json.dumps(item) + "\n")
+
+    # Emit ranked, fresh post-v1.0.8 $0.00 local ROI task specs
+    now_iso = utc_now_iso()
     candidates: List[Dict[str, Any]] = [
         {
-            "task_id": "SCOUT-SUB8B-REAP-SUBMOE-CSMOE-40L",
-            "created_utc": utc_now_iso(),
-            "roi_score": 9.8,
+            "task_id": "SCOUT-V109-POST-PACK-TOOL-CALL-SFT-RECOVERY",
+            "created_utc": now_iso,
+            "status": "CANDIDATE",
+            "milestone_floor": SCOUT_MILESTONE_FLOOR,
+            "cloud_cost_usd": 0.0,
+            "roi_score": 9.7,
+            "param_delta": 0,
+            "baseline_accuracy": 0.25,
+            "expected_accuracy_gain": 0.50,
+            "real_autoregressive": True,
+            "is_proxy_saturated": False,
+            "notes": "Post-pack QAT/ROSD recovery SFT on BF16 low-rank Sub-MoE/CS-MoE deltas to restore <tool_call> emission after Option-A uint8 packing (fixes v1.0.6 4/4->0/4 drop).",
+        },
+        {
+            "task_id": "SCOUT-V109-MR75-LOOP2-40L-STREAMING-BENCH",
+            "created_utc": now_iso,
+            "status": "CANDIDATE",
+            "milestone_floor": SCOUT_MILESTONE_FLOOR,
+            "cloud_cost_usd": 0.0,
+            "roi_score": 9.4,
             "param_delta": int(budget["total_physical_params"]) - 22_050_207_088,
             "baseline_accuracy": 0.0,
-            "expected_accuracy_gain": 0.25,
+            "expected_accuracy_gain": 0.15,
             "real_autoregressive": True,
             "is_proxy_saturated": False,
             "projected_params_b": budget["total_physical_params_b"],
             "projected_option_a_gib": budget["projected_option_a_gib"],
-            "notes": "Execute REAP + Sub-MoE rank-24 deltas + CS-MoE rank-16 GDN-triplet sharing on real 40L clean anchor.",
+            "notes": "Validate combined REAM + MR75+Loop2+F2L2 + LeapQuant + DeltaS streaming stack toward sm_120 40L cutover once /dev/nvidia* attaches.",
         },
         {
-            "task_id": "SCOUT-DISAGREEMENT-OPD-CLIPPED-GSPO",
-            "created_utc": utc_now_iso(),
-            "roi_score": 9.5,
-            "param_delta": 0,
-            "baseline_accuracy": 0.0,
-            "expected_accuracy_gain": 0.20,
+            "task_id": "SCOUT-V109-REAM-SWIGLU-ACT-CORRELATION-DISTILL",
+            "created_utc": now_iso,
+            "status": "CANDIDATE",
+            "milestone_floor": SCOUT_MILESTONE_FLOOR,
+            "cloud_cost_usd": 0.0,
+            "roi_score": 9.2,
+            "param_delta": -64_000_000,
+            "baseline_accuracy": 0.125,
+            "expected_accuracy_gain": 0.125,
             "real_autoregressive": True,
             "is_proxy_saturated": False,
-            "notes": "Run reverse-KL ExOPD strictly on high-KL teacher-student pivot tokens + approx_kl <= 0.05 GSPO.",
+            "notes": "Extend REAM neuron alignment with real activation-correlation matching + CATS+MaskedFold bias folding on post-merge shared experts.",
         },
         {
-            "task_id": "SCOUT-GHOST-PREFILL-HIJACK-RECAL-40L",
-            "created_utc": utc_now_iso(),
-            "roi_score": 9.1,
+            "task_id": "SCOUT-V109-REAL-TOKEN-ARC-CODE-GSM-SELF-PLAY",
+            "created_utc": now_iso,
+            "status": "CANDIDATE",
+            "milestone_floor": SCOUT_MILESTONE_FLOOR,
+            "cloud_cost_usd": 0.0,
+            "roi_score": 8.9,
             "param_delta": 0,
             "baseline_accuracy": 0.0,
-            "expected_accuracy_gain": 0.33,
+            "expected_accuracy_gain": 0.18,
             "real_autoregressive": True,
             "is_proxy_saturated": False,
-            "notes": "Recalibrate 40L Ghost sentinels + GhostPrefillHijackGuard so D_reason FAR <= 0.05 (fix v0.7.0 1.0 FAR).",
+            "notes": "Zero-teacher-VRAM Wake-Sleep DemoPSD/u-OPSD on non-saturated External AGI Vault (256-512 tok budgets, blind seed=2029 held out).",
         },
     ]
 
     backlog_path.parent.mkdir(parents=True, exist_ok=True)
-    existing_ids = set()
-    if backlog_path.is_file():
-        for line in backlog_path.read_text(encoding="utf-8").splitlines():
-            try:
-                existing_ids.add(json.loads(line).get("task_id"))
-            except json.JSONDecodeError:
-                continue
+    existing_ids = {str(item.get("task_id", "")) for item in active_existing}
     appended = 0
-    with backlog_path.open("a", encoding="utf-8") as fh:
-        for item in candidates:
-            if item["task_id"] not in existing_ids:
-                fh.write(json.dumps(item) + "\n")
-                appended += 1
+    for item in candidates:
+        if item["task_id"] not in existing_ids:
+            active_existing.append(item)
+            existing_ids.add(item["task_id"])
+            appended += 1
+    active_existing.sort(key=lambda d: float(d.get("roi_score", 0.0)), reverse=True)
+    # Atomic rewrite when retiring stale pre-v1.0.4 items or appending new candidates
+    if retired_items or appended > 0 or not backlog_path.is_file():
+        tmp_path = backlog_path.with_suffix(".jsonl.tmp")
+        tmp_path.write_text(
+            "".join(json.dumps(item) + "\n" for item in active_existing),
+            encoding="utf-8",
+        )
+        tmp_path.replace(backlog_path)
 
     report = {
         "plane": "plane2_parallel_research_merge_scout",
-        "timestamp_utc": utc_now_iso(),
+        "scout_version": SCOUT_VERSION,
+        "milestone_floor": SCOUT_MILESTONE_FLOOR,
+        "timestamp_utc": now_iso,
         "pid": os.getpid(),
         "offline": bool(offline),
+        "cloud_api_called": False,
         "queue_lock_touched": False,
+        "gpu_readiness": gpu_readiness,
+        "retired_count": len(retired_items),
+        "retired_task_ids": sorted({str(x.get("task_id", "")) for x in retired_items}),
         "cached_v070_mask": mask_info,
         "failure_clusters": failures,
         "sub8b_40l_budget": budget,
         "arxiv_recent_hits": arxiv_hits,
         "backlog_appended": appended,
+        "active_backlog_count": len(active_existing),
         "ranked_candidates": candidates,
     }
     report_path.parent.mkdir(parents=True, exist_ok=True)
