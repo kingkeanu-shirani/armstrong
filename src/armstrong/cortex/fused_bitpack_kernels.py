@@ -39,6 +39,8 @@ from armstrong.cortex.compression_resilience import (
     unpack_tensor_by_codec,
 )
 
+from armstrong.cortex.ridge_compensation import validate_calibration_seed
+
 # ---------------------------------------------------------------------------
 # 1. Hardware / Kernel Backend Probe (CUDA sm_120 Triton / torch.compile / CPU LUT)
 # ---------------------------------------------------------------------------
@@ -802,13 +804,469 @@ class SharedExpertCatsMaskedFold(nn.Module):
         return out + self.folded_bias.to(device=out.device, dtype=out.dtype)
 
 
+# ---------------------------------------------------------------------------
+# 5. Minima (arXiv:2609.04098) Pre-Harmonized Fused-GEMM NVFP4 Scale Harmonizer
+# ---------------------------------------------------------------------------
+
+_FP4_E2M1_NVFP4_LEVELS: Tuple[float, ...] = (
+    -6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0,
+    0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+)
+_FP8_E4M3_MAX_FINITE: float = 448.0
+_E4M3_LUT_CACHE: Dict[str, torch.Tensor] = {}
+
+
+def _get_fp8_e4m3fn_lut(device: torch.device) -> torch.Tensor:
+    """Programmatically builds & caches IEEE FP8 E4M3FN 256-entry decode LUT (max finite 448.0)."""
+    key = str(device)
+    cached = _E4M3_LUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    vals: List[float] = []
+    for code in range(256):
+        sign = -1.0 if (code & 0x80) else 1.0
+        exp = (code >> 3) & 0x0F
+        mant = code & 0x07
+        if exp == 0:
+            v = sign * (2.0 ** -6) * (float(mant) / 8.0)
+        elif exp == 15 and mant == 7:
+            v = 0.0  # NaN slot mapped safely to 0 in scale decode table
+        else:
+            v = sign * (2.0 ** (exp - 7)) * (1.0 + float(mant) / 8.0)
+        vals.append(v)
+    lut = torch.tensor(vals, dtype=torch.float32, device=device)
+    if len(_E4M3_LUT_CACHE) < 16:
+        _E4M3_LUT_CACHE[key] = lut
+    return lut
+
+
+@torch.no_grad()
+def _quantize_positive_fp8_e4m3_u8(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Quantizes non-negative block scales into exact FP8 E4M3FN uint8 codes (0..126)."""
+    lut_pos = _get_fp8_e4m3fn_lut(x.device)[:127]  # positive finite codes 0x00..0x7E
+    x_clamped = torch.clamp(x.float(), 0.0, _FP8_E4M3_MAX_FINITE)
+    # Use searchsorted on strictly non-decreasing positive E4M3FN table
+    idx = torch.searchsorted(lut_pos, x_clamped.contiguous()).clamp(0, 126)
+    idx_lo = (idx - 1).clamp(0, 126)
+    d_hi = (lut_pos.index_select(0, idx.reshape(-1)).view_as(x_clamped) - x_clamped).abs()
+    d_lo = (lut_pos.index_select(0, idx_lo.reshape(-1)).view_as(x_clamped) - x_clamped).abs()
+    best = torch.where(d_lo <= d_hi, idx_lo, idx).to(torch.uint8)
+    deq = lut_pos.index_select(0, best.reshape(-1).to(torch.long)).view_as(x_clamped)
+    return best, deq
+
+
+@dataclass
+class Nvfp4PackedTensor:
+    """Physically packed NVFP4 (E2M1 nibbles + 16-elem FP8 E4M3FN block scales + FP32 global scale)."""
+
+    packed_q: torch.Tensor
+    block_scales_e4m3_u8: torch.Tensor
+    tensor_global_scale: float
+    orig_shape: Tuple[int, ...]
+    padded_cols: int
+    orig_cols: int
+    block_size: int = 16
+
+    def physical_bytes(self) -> int:
+        return int(
+            self.packed_q.numel() * self.packed_q.element_size()
+            + self.block_scales_e4m3_u8.numel() * self.block_scales_e4m3_u8.element_size()
+            + 4
+        )
+
+    def compression_ratio_vs_bf16(self) -> float:
+        orig_n = 1
+        for d in self.orig_shape:
+            orig_n *= int(d)
+        return float(orig_n * 2) / float(max(1, self.physical_bytes()))
+
+
+@torch.no_grad()
+def pack_nvfp4_e2m1_block16(
+    x: torch.Tensor,
+    *,
+    block_size: int = 16,
+    forced_global_scale: Optional[float] = None,
+) -> Nvfp4PackedTensor:
+    """Packs a 2D weight matrix into NVFP4 E2M1 nibbles (2/byte) with 16-elem FP8 E4M3FN block scales."""
+    if x.ndim != 2:
+        raise ValueError(f"pack_nvfp4_e2m1_block16 expects 2D tensor, got {tuple(x.shape)}.")
+    rows, orig_cols = int(x.shape[0]), int(x.shape[1])
+    bs = int(block_size)
+    if bs <= 0 or bs % 2 != 0:
+        raise ValueError(f"block_size must be positive even integer, got {bs}.")
+    pad = (bs - (orig_cols % bs)) % bs
+    xf = x.detach().float()
+    if pad > 0:
+        xf = F.pad(xf, (0, pad), value=0.0)
+    padded_cols = orig_cols + pad
+
+    blocks = xf.view(rows, padded_cols // bs, bs)
+    b_amax = blocks.abs().amax(dim=-1)
+    if forced_global_scale is not None:
+        s_global = max(1e-12, float(forced_global_scale))
+    else:
+        t_amax = float(xf.abs().amax().item())
+        s_global = max(1e-12, t_amax / (6.0 * _FP8_E4M3_MAX_FINITE))
+
+    raw_bscale = b_amax / (6.0 * s_global)
+    bscale_u8, bscale_deq = _quantize_positive_fp8_e4m3_u8(raw_bscale)
+    eff_scale = (bscale_deq * s_global).unsqueeze(-1).clamp_min(1e-12)
+    normed = torch.where(b_amax.unsqueeze(-1) > 0.0, blocks / eff_scale, torch.zeros_like(blocks))
+
+    levels = torch.tensor(_FP4_E2M1_NVFP4_LEVELS, device=xf.device, dtype=torch.float32)
+    idx = (normed.unsqueeze(-1) - levels).abs().argmin(dim=-1).to(torch.uint8).reshape(-1)
+    pairs = idx.view(-1, 2)
+    packed = (pairs[:, 0] | (pairs[:, 1] << 4)).contiguous()
+    return Nvfp4PackedTensor(
+        packed_q=packed,
+        block_scales_e4m3_u8=bscale_u8.contiguous(),
+        tensor_global_scale=float(s_global),
+        orig_shape=(rows, orig_cols),
+        padded_cols=padded_cols,
+        orig_cols=orig_cols,
+        block_size=bs,
+    )
+
+
+@torch.no_grad()
+def unpack_nvfp4_e2m1_block16(payload: Nvfp4PackedTensor, *, target_dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Dequantizes NVFP4 E2M1 + FP8 E4M3FN block-16 packed matrix back to floating point."""
+    rows = payload.orig_shape[0]
+    bs = payload.block_size
+    levels = torch.tensor((*_FP4_E2M1_NVFP4_LEVELS, 0.0), device=payload.packed_q.device, dtype=torch.float32)
+    e4m3_lut = _get_fp8_e4m3fn_lut(payload.packed_q.device)
+
+    p = payload.packed_q.to(torch.uint8)
+    lo = (p & 0x0F).to(torch.long)
+    hi = ((p >> 4) & 0x0F).to(torch.long)
+    idx = torch.stack([lo, hi], dim=-1).reshape(-1)[: rows * payload.padded_cols]
+    q_vals = levels.index_select(0, idx).view(rows, payload.padded_cols // bs, bs)
+    b_sc = e4m3_lut.index_select(0, payload.block_scales_e4m3_u8.reshape(-1).to(torch.long)).view(
+        rows, payload.padded_cols // bs, 1
+    )
+    out = (q_vals * b_sc * float(payload.tensor_global_scale)).view(rows, payload.padded_cols)[:, : payload.orig_cols]
+    return out.contiguous().to(dtype=target_dtype)
+
+
+@dataclass
+class MinimaHarmonizedFusedPair:
+    """
+    **Minima** (arXiv:2609.04098) pre-harmonized fused-GEMM NVFP4 projection pair
+    (e.g. ``in_proj_qkv + in_proj_z`` or ``in_proj_b + in_proj_a``), aligning dynamic
+    ranges before shared global-scale quantization and restoring exact inverse multipliers
+    in the post-GEMM epilogue at zero extra matmul cost.
+    """
+
+    primary_name: str
+    secondary_name: str
+    primary_out_features: int
+    secondary_out_features: int
+    alpha_primary: float
+    alpha_secondary: float
+    inv_scale_primary: float
+    inv_scale_secondary: float
+    packed: Nvfp4PackedTensor
+
+    @torch.no_grad()
+    def forward_fused(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        w_fused = unpack_nvfp4_e2m1_block16(self.packed, target_dtype=x.dtype)
+        y = F.linear(x, w_fused)
+        p_out = self.primary_out_features
+        y_p = y[..., :p_out] * float(self.inv_scale_primary)
+        y_s = y[..., p_out : p_out + self.secondary_out_features] * float(self.inv_scale_secondary)
+        return y_p, y_s
+
+    def to_metadata(self) -> Dict[str, Any]:
+        return {
+            "primary_name": self.primary_name,
+            "secondary_name": self.secondary_name,
+            "primary_out_features": self.primary_out_features,
+            "secondary_out_features": self.secondary_out_features,
+            "alpha_primary": round(self.alpha_primary, 6),
+            "alpha_secondary": round(self.alpha_secondary, 6),
+            "inv_scale_primary": round(self.inv_scale_primary, 6),
+            "inv_scale_secondary": round(self.inv_scale_secondary, 6),
+            "tensor_global_scale": float(self.packed.tensor_global_scale),
+            "block_size": self.packed.block_size,
+            "physical_bytes": self.packed.physical_bytes(),
+            "compression_ratio_vs_bf16": round(self.packed.compression_ratio_vs_bf16(), 4),
+        }
+
+
+@torch.no_grad()
+def harmonize_paired_gemm_nvfp4(
+    w_primary: torch.Tensor,
+    w_secondary: torch.Tensor,
+    *,
+    primary_name: str = "in_proj_qkv",
+    secondary_name: str = "in_proj_z",
+    block_size: int = 16,
+    calibration_seed: int = 1969,
+    max_harmonization_ratio: float = 64.0,
+) -> MinimaHarmonizedFusedPair:
+    """
+    Pre-harmonizes paired projection weights so neither sub-projection's outliers
+    corrupt the shared NVFP4 tensor global scale or E4M3FN block exponent floor.
+    """
+    validate_calibration_seed(int(calibration_seed))
+    wp = w_primary.detach().float()
+    ws = w_secondary.detach().float()
+    if wp.ndim != 2 or ws.ndim != 2 or wp.shape[1] != ws.shape[1]:
+        raise ValueError(f"Expected compatible 2D weights [O, I], got {tuple(wp.shape)} and {tuple(ws.shape)}.")
+
+    peak_p = max(1e-8, float(wp.abs().amax().item()))
+    peak_s = max(1e-8, float(ws.abs().amax().item()))
+    target_peak = max(peak_p, peak_s)
+    cap = max(1.0, float(max_harmonization_ratio))
+    alpha_p = min(cap, target_peak / peak_p)
+    alpha_s = min(cap, target_peak / peak_s)
+
+    w_fused_h = torch.cat([wp * alpha_p, ws * alpha_s], dim=0)
+    packed = pack_nvfp4_e2m1_block16(w_fused_h, block_size=block_size)
+    return MinimaHarmonizedFusedPair(
+        primary_name=str(primary_name),
+        secondary_name=str(secondary_name),
+        primary_out_features=int(wp.shape[0]),
+        secondary_out_features=int(ws.shape[0]),
+        alpha_primary=float(alpha_p),
+        alpha_secondary=float(alpha_s),
+        inv_scale_primary=1.0 / float(alpha_p),
+        inv_scale_secondary=1.0 / float(alpha_s),
+        packed=packed,
+    )
+
+
+@torch.no_grad()
+def export_calibrated_nvfp4_kv_scales(
+    k_calib: torch.Tensor,
+    v_calib: torch.Tensor,
+    *,
+    layer_name: str = "full_attn_0",
+    block_size: int = 16,
+    calibration_seed: int = 1969,
+) -> Dict[str, Any]:
+    """
+    Exports calibrated ``sm_120`` NVFP4 (E2M1 + block-16 E4M3FN) KV scale tables
+    computed strictly on a calibration seed (rejecting evaluation/vault seeds).
+    """
+    validate_calibration_seed(int(calibration_seed))
+    out: Dict[str, Any] = {
+        "schema": "armstrong_nvfp4_kv_scales_v1",
+        "layer_name": str(layer_name),
+        "block_size": int(block_size),
+        "calibration_seed": int(calibration_seed),
+    }
+    for key, ten in (("k", k_calib), ("v", v_calib)):
+        tf = ten.detach().float()
+        if tf.ndim < 2:
+            tf = tf.reshape(1, -1)
+        mat = tf.reshape(tf.shape[0], -1)
+        pk = pack_nvfp4_e2m1_block16(mat, block_size=block_size)
+        lut_pos = _get_fp8_e4m3fn_lut(mat.device)[:127]
+        b_deq = lut_pos.index_select(0, pk.block_scales_e4m3_u8.reshape(-1).to(torch.long))
+        rec = unpack_nvfp4_e2m1_block16(pk)
+        ref_n = float(mat.norm().item()) + 1e-12
+        rel_l2 = float((mat - rec).norm().item()) / ref_n
+        out[key] = {
+            "tensor_global_scale": float(pk.tensor_global_scale),
+            "p99_block_scale": round(float(torch.quantile(b_deq, 0.99).item()), 6),
+            "max_block_scale": round(float(b_deq.max().item()), 6),
+            "underflow_zero_block_frac": round(float((b_deq == 0.0).float().mean().item()), 6),
+            "roundtrip_rel_l2": round(rel_l2, 6),
+            "physical_bytes": pk.physical_bytes(),
+        }
+    return out
+
+
+@torch.no_grad()
+def _quantize_e2m1_shared_max_scale(x: torch.Tensor) -> torch.Tensor:
+    """Simulates naive fused-tile FP4 E2M1 quantization with one shared max-scale."""
+    xf = x.detach().float()
+    s = xf.abs().amax().clamp_min(1e-12) / 6.0
+    levels = torch.tensor(_FP4_E2M1_NVFP4_LEVELS, device=xf.device, dtype=torch.float32)
+    idx = ((xf / s).unsqueeze(-1) - levels).abs().argmin(dim=-1)
+    return levels.index_select(0, idx.reshape(-1)).view_as(xf) * s
+
+
+@torch.no_grad()
+def evaluate_minima_nvfp4_gate_parity(
+    *,
+    in_dim: int = 256,
+    qkv_dim: int = 256,
+    z_dim: int = 128,
+    b_dim: int = 16,
+    a_dim: int = 16,
+    seq_tokens: int = 32,
+    calib_seed: int = 1969,
+    eval_seed: int = 2027,
+) -> Dict[str, Any]:
+    """
+    Measures gate-activation drift (``silu(z)``, ``sigmoid(b)``, ``exp(-exp(A_log)*softplus(a+dt_bias))``)
+    comparing naive fused-GEMM NVFP4 against **Minima** pre-harmonized fused-GEMM NVFP4
+    across paired ``(in_proj_qkv, in_proj_z)`` and ``(in_proj_a, in_proj_b)`` projections
+    with realistic Gated DeltaNet dynamic-range asymmetry and channel outliers.
+
+    Evaluates BOTH regimes honestly:
+      1. **Shared-Max-Scale Fused-Tile NVFP4** (the exact ``max-scale gate corruption``
+         failure mode on fused ``sm_120`` ``in_proj_qkv/z`` and ``in_proj_a/b`` GEMMs).
+      2. **Block-16 FP8 E4M3FN + E2M1 NVFP4** (verifying zero accuracy regression at
+         moderate asymmetry AND eliminating ``E4M3FN`` subnormal/zero collapse under
+         extreme outlier spikes).
+    """
+    validate_calibration_seed(int(calib_seed))
+    g_w = torch.Generator(device="cpu").manual_seed(int(calib_seed) + 77)
+    g_x = torch.Generator(device="cpu").manual_seed(int(eval_seed))
+
+    # Realistic magnitude asymmetry + outlier spike on primary projections
+    w_qkv = torch.randn((qkv_dim, in_dim), generator=g_w) * 0.22
+    w_qkv[:4, :8] *= 22.0
+    w_z = torch.randn((z_dim, in_dim), generator=g_w) * 0.012
+    w_a = torch.randn((a_dim, in_dim), generator=g_w) * 0.48
+    w_a[:2, :8] *= 18.0
+    w_b = torch.randn((b_dim, in_dim), generator=g_w) * 0.018
+
+    x_ev = torch.randn((seq_tokens, in_dim), generator=g_x)
+    a_log = torch.full((a_dim,), -0.5)
+    dt_bias = torch.zeros((a_dim,))
+
+    ref_qkv = F.linear(x_ev, w_qkv)
+    ref_z = F.linear(x_ev, w_z)
+    ref_a = F.linear(x_ev, w_a)
+    ref_b = F.linear(x_ev, w_b)
+
+    # 1. Shared-max-scale fused-tile E2M1 (naive unharmonized vs Minima pre-harmonized)
+    wf_qz_naive_max = _quantize_e2m1_shared_max_scale(torch.cat([w_qkv, w_z], dim=0))
+    n_qkv = F.linear(x_ev, wf_qz_naive_max[:qkv_dim])
+    n_z = F.linear(x_ev, wf_qz_naive_max[qkv_dim:])
+
+    wf_ab_naive_max = _quantize_e2m1_shared_max_scale(torch.cat([w_a, w_b], dim=0))
+    n_a = F.linear(x_ev, wf_ab_naive_max[:a_dim])
+    n_b = F.linear(x_ev, wf_ab_naive_max[a_dim:])
+
+    pair_qkv_z = harmonize_paired_gemm_nvfp4(
+        w_qkv, w_z, primary_name="in_proj_qkv", secondary_name="in_proj_z", block_size=16, calibration_seed=calib_seed
+    )
+    pair_a_b = harmonize_paired_gemm_nvfp4(
+        w_a, w_b, primary_name="in_proj_a", secondary_name="in_proj_b", block_size=16, calibration_seed=calib_seed
+    )
+    wf_qz_minima_max = _quantize_e2m1_shared_max_scale(
+        torch.cat([w_qkv * pair_qkv_z.alpha_primary, w_z * pair_qkv_z.alpha_secondary], dim=0)
+    )
+    m_qkv = F.linear(x_ev, wf_qz_minima_max[:qkv_dim]) * pair_qkv_z.inv_scale_primary
+    m_z = F.linear(x_ev, wf_qz_minima_max[qkv_dim:]) * pair_qkv_z.inv_scale_secondary
+
+    wf_ab_minima_max = _quantize_e2m1_shared_max_scale(
+        torch.cat([w_a * pair_a_b.alpha_primary, w_b * pair_a_b.alpha_secondary], dim=0)
+    )
+    m_a = F.linear(x_ev, wf_ab_minima_max[:a_dim]) * pair_a_b.inv_scale_primary
+    m_b = F.linear(x_ev, wf_ab_minima_max[a_dim:]) * pair_a_b.inv_scale_secondary
+
+    # 2. Full NVFP4 block-16 (E2M1 + FP8 E4M3FN) moderate-asymmetry parity check
+    pk_qz_blk_n = pack_nvfp4_e2m1_block16(torch.cat([w_qkv, w_z], dim=0), block_size=16)
+    w_qz_blk_n = unpack_nvfp4_e2m1_block16(pk_qz_blk_n)
+    blk_n_z = F.linear(x_ev, w_qz_blk_n[qkv_dim:])
+    _blk_m_qkv, blk_m_z = pair_qkv_z.forward_fused(x_ev)
+    _blk_m_a, blk_m_b = pair_a_b.forward_fused(x_ev)
+
+    # 3. Full NVFP4 block-16 E4M3FN subnormal/zero-flush stress (extreme outlier spike)
+    w_qkv_ext = w_qkv.clone()
+    w_qkv_ext[0, 0] *= 20000.0
+    pk_ext_naive = pack_nvfp4_e2m1_block16(torch.cat([w_qkv_ext, w_z], dim=0), block_size=16)
+    naive_z_zero_frac = float((pk_ext_naive.block_scales_e4m3_u8[qkv_dim:] == 0).float().mean().item())
+    w_ext_naive = unpack_nvfp4_e2m1_block16(pk_ext_naive)
+    ext_n_z = F.linear(x_ev, w_ext_naive[qkv_dim:])
+    pair_ext = harmonize_paired_gemm_nvfp4(
+        w_qkv_ext, w_z, primary_name="in_proj_qkv", secondary_name="in_proj_z",
+        block_size=16, calibration_seed=calib_seed, max_harmonization_ratio=65536.0,
+    )
+    minima_z_zero_frac = float((pair_ext.packed.block_scales_e4m3_u8[qkv_dim:] == 0).float().mean().item())
+    _ext_m_qkv, ext_m_z = pair_ext.forward_fused(x_ev)
+
+    def _rel(ref: torch.Tensor, hat: torch.Tensor) -> float:
+        return float((ref - hat).norm().item()) / (float(ref.norm().item()) + 1e-12)
+
+    def _decay(a_t: torch.Tensor) -> torch.Tensor:
+        return torch.exp(-torch.exp(a_log) * F.softplus(a_t + dt_bias))
+
+    z_drift_naive = float((F.silu(ref_z) - F.silu(n_z)).abs().max().item())
+    z_drift_minima = float((F.silu(ref_z) - F.silu(m_z)).abs().max().item())
+    b_drift_naive = float((torch.sigmoid(ref_b) - torch.sigmoid(n_b)).abs().max().item())
+    b_drift_minima = float((torch.sigmoid(ref_b) - torch.sigmoid(m_b)).abs().max().item())
+    a_drift_naive = float((_decay(ref_a) - _decay(n_a)).abs().max().item())
+    a_drift_minima = float((_decay(ref_a) - _decay(m_a)).abs().max().item())
+
+    ext_naive_rel = _rel(ref_z, ext_n_z)
+    ext_minima_rel = _rel(ref_z, ext_m_z)
+    blk_naive_z_rel = _rel(ref_z, blk_n_z)
+    blk_minima_z_rel = _rel(ref_z, blk_m_z)
+    blk_minima_b_rel = _rel(ref_b, blk_m_b)
+
+    k_cal = torch.randn((4, 64, 64), generator=g_w) * 0.8
+    v_cal = torch.randn((4, 64, 64), generator=g_w) * 0.5
+    kv_scales = export_calibrated_nvfp4_kv_scales(k_cal, v_cal, layer_name="full_attn_0", calibration_seed=calib_seed)
+
+    passed = bool(
+        torch.isfinite(m_z).all()
+        and torch.isfinite(m_b).all()
+        and torch.isfinite(m_a).all()
+        and torch.isfinite(blk_m_z).all()
+        and torch.isfinite(blk_m_b).all()
+        and z_drift_minima < z_drift_naive
+        and b_drift_minima < b_drift_naive
+        and _rel(ref_z, m_z) < _rel(ref_z, n_z)
+        and _rel(ref_b, m_b) < _rel(ref_b, n_b)
+        and blk_minima_z_rel <= blk_naive_z_rel + 1e-4
+        and ext_minima_rel < ext_naive_rel
+        and kv_scales["k"]["roundtrip_rel_l2"] < 0.25
+        and kv_scales["v"]["roundtrip_rel_l2"] < 0.25
+    )
+
+    return {
+        "qkv_z_pair": pair_qkv_z.to_metadata(),
+        "a_b_pair": pair_a_b.to_metadata(),
+        "naive_z_rel_l2": round(_rel(ref_z, n_z), 6),
+        "minima_z_rel_l2": round(_rel(ref_z, m_z), 6),
+        "naive_b_rel_l2": round(_rel(ref_b, n_b), 6),
+        "minima_b_rel_l2": round(_rel(ref_b, m_b), 6),
+        "naive_qkv_rel_l2": round(_rel(ref_qkv, n_qkv), 6),
+        "minima_qkv_rel_l2": round(_rel(ref_qkv, m_qkv), 6),
+        "naive_a_rel_l2": round(_rel(ref_a, n_a), 6),
+        "minima_a_rel_l2": round(_rel(ref_a, m_a), 6),
+        "naive_z_silu_max_drift": round(z_drift_naive, 6),
+        "minima_z_silu_max_drift": round(z_drift_minima, 6),
+        "naive_b_sigmoid_max_drift": round(b_drift_naive, 6),
+        "minima_b_sigmoid_max_drift": round(b_drift_minima, 6),
+        "naive_a_decay_max_drift": round(a_drift_naive, 6),
+        "minima_a_decay_max_drift": round(a_drift_minima, 6),
+        "z_drift_reduction_pct": round(100.0 * (1.0 - z_drift_minima / max(z_drift_naive, 1e-12)), 3),
+        "b_drift_reduction_pct": round(100.0 * (1.0 - b_drift_minima / max(b_drift_naive, 1e-12)), 3),
+        "block16_e4m3_naive_z_rel_l2": round(blk_naive_z_rel, 6),
+        "block16_e4m3_minima_z_rel_l2": round(blk_minima_z_rel, 6),
+        "block16_e4m3_minima_b_rel_l2": round(blk_minima_b_rel, 6),
+        "block16_subnormal_stress_naive_z_rel_l2": round(ext_naive_rel, 6),
+        "block16_subnormal_stress_minima_z_rel_l2": round(ext_minima_rel, 6),
+        "block16_subnormal_stress_naive_zero_block_frac": round(naive_z_zero_frac, 6),
+        "block16_subnormal_stress_minima_zero_block_frac": round(minima_z_zero_frac, 6),
+        "calibrated_kv_scales": kv_scales,
+        "passed": passed,
+    }
+
+
 __all__ = [
     "FusedKernelBenchmarkReport",
     "FusedSubMoeKernelRuntime",
+    "MinimaHarmonizedFusedPair",
+    "Nvfp4PackedTensor",
     "SharedExpertCatsMaskedFold",
     "benchmark_fused_submoe_vs_naive",
     "build_synthetic_packed_submoe_runtime",
     "detect_fused_kernel_backend",
+    "evaluate_minima_nvfp4_gate_parity",
+    "export_calibrated_nvfp4_kv_scales",
+    "harmonize_paired_gemm_nvfp4",
+    "pack_nvfp4_e2m1_block16",
     "unpack_active_expert_slice_lut",
+    "unpack_nvfp4_e2m1_block16",
     "unpack_tensor_lut",
 ]
