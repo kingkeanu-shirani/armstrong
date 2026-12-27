@@ -3,7 +3,7 @@ from __future__ import annotations
 import importlib
 from typing import Any, Dict, Tuple
 
-_LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
+_LAZY_EXPORTS_CORE: Dict[str, Tuple[str, str]] = {
     "CorticalSubstrate": (".substrate", "CorticalSubstrate"),
     "SyntheticQwen36MoE": (".substrate", "SyntheticQwen36MoE"),
     "ChapSaliencyProfiler": (".chap_surgery", "ChapSaliencyProfiler"),
@@ -84,6 +84,9 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "PrefrontalWorldModel": (".prefrontal_world_model", "PrefrontalWorldModel"),
     "RolloutScore": (".prefrontal_world_model", "RolloutScore"),
     "TransitionStats": (".prefrontal_world_model", "TransitionStats"),
+}
+
+_LAZY_EXPORTS_KERNELS_AND_SUB8B: Dict[str, Tuple[str, str]] = {
     "FusedKernelBenchmarkReport": (".fused_bitpack_kernels", "FusedKernelBenchmarkReport"),
     "FusedSubMoeKernelRuntime": (".fused_bitpack_kernels", "FusedSubMoeKernelRuntime"),
     "MinimaHarmonizedFusedPair": (".fused_bitpack_kernels", "MinimaHarmonizedFusedPair"),
@@ -128,6 +131,17 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "probe_local_pretrained_anchors": (".local_anchor_loader", "probe_local_pretrained_anchors"),
     "run_wake_micro_bootstrap": (".local_anchor_loader", "run_wake_micro_bootstrap"),
     "verify_corpus_disjoint_from_eval_prompts": (".local_anchor_loader", "verify_corpus_disjoint_from_eval_prompts"),
+    "capture_teacher_logits_on_corpus": (".eora_compensation", "capture_teacher_logits_on_corpus"),
+    "collect_layer_calibration_activations": (".eora_compensation", "collect_layer_calibration_activations"),
+    "compute_eora_eigenspace": (".eora_compensation", "compute_eora_eigenspace"),
+    "compute_eora_lowrank_factors": (".eora_compensation", "compute_eora_lowrank_factors"),
+    "compute_eora_output_error": (".eora_compensation", "compute_eora_output_error"),
+    "run_quantized_trajectory_rosd_stabilization": (".eora_compensation", "run_quantized_trajectory_rosd_stabilization"),
+}
+
+_LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
+    **_LAZY_EXPORTS_CORE,
+    **_LAZY_EXPORTS_KERNELS_AND_SUB8B,
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())

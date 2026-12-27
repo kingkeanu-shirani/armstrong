@@ -61,10 +61,15 @@ DEFAULT_PREFERRED_DCS: Tuple[str, ...] = ("US-MD-1", "US-NE-1", "US-EAST-1", "US
 DEFAULT_RUNPOD_TEMPLATE_ID = "runpod-torch-v280"
 DEFAULT_RUNPOD_IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
 DEFAULT_RUNPOD_PORTS = "22/tcp"
-DEFAULT_WAIT_TIMEOUT = "4m"
-DEFAULT_RUNTIME_COST_CAP_USD = 6.00
-DEFAULT_REMAINING_COST_CAP_USD = 5.00
+DEFAULT_WAIT_TIMEOUT = "10m"
+DEFAULT_SSH_READY_TIMEOUT_SEC = 480
+DEFAULT_RUNTIME_COST_CAP_USD = 8.00
+DEFAULT_REMAINING_COST_CAP_USD = 8.00
 DEFAULT_MAX_CREATE_ATTEMPTS = 2
+DEFAULT_CREATE_SUB8B_NEXT_MODEL = False
+DEFAULT_TARGET_RSI_GAIN_MIN = 0.03
+DEFAULT_TARGET_RSI_GAIN_GOAL = 0.05
+DEFAULT_RSI_MAX_CYCLES = 24
 DEFAULT_MIN_CONTAINER_DISK_GB = 140
 DEFAULT_MAX_CHECKPOINT_GB = 5.30
 DEFAULT_MAX_CHECKPOINT_GB_DECIMAL = 5.00
@@ -579,7 +584,7 @@ def build_queue_continuity_plan(
 
     # FAILED_CLOUD_HALT with verified 0 remaining pods
     short_reason = re.sub(r"\s+", " ", (reason or "cloud_failure").strip())[:160]
-    allow_local_fallback = task_id == "TASK-20261225-02B"
+    allow_local_fallback = task_id in {"TASK-20261225-02B", "TASK-20261226-12"}
     return {
         "task_id": task_id,
         "task_status": f"FAILED_CLOUD_HALT ({short_reason}, pod_deleted=true, {ts})",
@@ -633,6 +638,10 @@ def diagnose_container_init_readiness(
         phase = "auth_or_api_error"
         is_transient = False
         action = "halt_and_delete_pod_immediately"
+    elif any(k in low for k in ("exited", "terminated", "dead", "pod_error", '"status":"error"', '"runtimestatus":"error"', "status=error", "status: error")):
+        phase = "pod_terminal_error"
+        is_transient = False
+        action = "abort_early_delete_and_retry_next_sku"
     elif blob.startswith("{") and ("\"ip\"" in low or "\"host\"" in low or "\"command\"" in low):
         phase = "ready"
         is_transient = False
@@ -796,6 +805,10 @@ def build_remote_execution_script(
     min_throughput_mb_s: float = DEFAULT_MIN_THROUGHPUT_MB_S,
     remote_token_file: str = "/root/.config/armstrong/hf_token",
     repo_dir: str = "/workspace/armstrong",
+    create_sub8b_next_model: bool = False,
+    target_rsi_gain_min: float = DEFAULT_TARGET_RSI_GAIN_MIN,
+    target_rsi_gain_goal: float = DEFAULT_TARGET_RSI_GAIN_GOAL,
+    rsi_max_cycles: int = DEFAULT_RSI_MAX_CYCLES,
 ) -> str:
     """
     Returns the unattended remote GPU execution command string (zero interactive prompts,
@@ -803,6 +816,18 @@ def build_remote_execution_script(
     """
     divisor_expr = "1e9" if use_decimal_gb else "(1024**3)"
     unit_lbl = "GB_DEC" if use_decimal_gb else "GIB"
+    next_model_flags = ""
+    commit_msg = f"Upload Armstrong v0.8.4 Option A bit-packed {pack_format} edge brain"
+    if create_sub8b_next_model:
+        next_model_flags = (
+            f"--create-sub8b-next-model "
+            f"--target-rsi-gain-min {float(target_rsi_gain_min):.4f} "
+            f"--target-rsi-gain-goal {float(target_rsi_gain_goal):.4f} "
+            f"--rsi-max-cycles {int(rsi_max_cycles)} "
+            f"--eora-compensation --eora-keep-bf16-deltas "
+            f"--eval-mode real_autoregressive "
+        )
+        commit_msg = f"Upload Armstrong v1.1.0-sub8b-rsi Option A bit-packed {pack_format} (<8.0B)"
     return "\n".join(
         [
             "set -euo pipefail",
@@ -845,6 +870,7 @@ def build_remote_execution_script(
             f"--pack-profile '{pack_profile}' "
             f"--structural-cut gen3 "
             f"--generations {int(generations)} "
+            f"{next_model_flags}"
             f"--output-dir /tmp/armstrong_v080_out 2>&1 | tee /tmp/armstrong_v080_out/run.log",
             # Enforce physical checkpoint byte guard before HF push
             f"python3 -c \"from pathlib import Path; b=sum(p.stat().st_size for p in Path('/tmp/armstrong_v080_out/final_checkpoint').rglob('*') if p.is_file()); "
@@ -855,7 +881,7 @@ def build_remote_execution_script(
             f"--checkpoint-dir /tmp/armstrong_v080_out/final_checkpoint "
             f"--repo-id '{target_repo}' "
             f"--private --enable-hf-transfer "
-            f"--commit-message 'Upload Armstrong v0.8.4 Option A bit-packed {pack_format} edge brain'",
+            f"--commit-message {shlex.quote(commit_msg)}",
         ]
     )
 
@@ -867,7 +893,7 @@ def build_live_ssh_remote_runner(
     hf_token: str,
     local_output_dir: Path,
     max_runtime_sec: int,
-    ssh_ready_timeout_sec: int = 240,
+    ssh_ready_timeout_sec: int = DEFAULT_SSH_READY_TIMEOUT_SEC,
     ssh_poll_interval_sec: float = 5.0,
     subprocess_run: Callable[..., Any] = subprocess.run,
     repo_root: Path = _REPO_ROOT,
@@ -1057,9 +1083,14 @@ def run_cloud_driver(
     ports: str = DEFAULT_RUNPOD_PORTS,
     container_disk_gb: int = DEFAULT_NVME_GB,
     wait_timeout: str = DEFAULT_WAIT_TIMEOUT,
+    ssh_ready_timeout_sec: int = DEFAULT_SSH_READY_TIMEOUT_SEC,
     cost_cap_usd: float = DEFAULT_RUNTIME_COST_CAP_USD,
     remaining_cost_cap_usd: float = DEFAULT_REMAINING_COST_CAP_USD,
     max_create_attempts: int = DEFAULT_MAX_CREATE_ATTEMPTS,
+    create_sub8b_next_model: bool = DEFAULT_CREATE_SUB8B_NEXT_MODEL,
+    target_rsi_gain_min: float = DEFAULT_TARGET_RSI_GAIN_MIN,
+    target_rsi_gain_goal: float = DEFAULT_TARGET_RSI_GAIN_GOAL,
+    rsi_max_cycles: int = DEFAULT_RSI_MAX_CYCLES,
     max_checkpoint_gb: float = DEFAULT_MAX_CHECKPOINT_GB,
     quota_gb: float = DEFAULT_HF_PRIVATE_QUOTA_GB,
     use_decimal_gb: bool = False,
@@ -1124,6 +1155,10 @@ def run_cloud_driver(
         generations=generations,
         max_checkpoint_gb=max_checkpoint_gb,
         use_decimal_gb=use_decimal_gb,
+        create_sub8b_next_model=bool(create_sub8b_next_model),
+        target_rsi_gain_min=float(target_rsi_gain_min),
+        target_rsi_gain_goal=float(target_rsi_gain_goal),
+        rsi_max_cycles=int(rsi_max_cycles),
     )
 
     if dry_run:
@@ -1136,13 +1171,17 @@ def run_cloud_driver(
             next_task_id=next_task_id,
         )
         report: Dict[str, Any] = {
-            "schema": "armstrong_v084_cloud_driver_v3",
+            "schema": "armstrong_v109_cloud_driver_v4",
             "timestamp_utc": utc_now_iso(),
             "mode": "dry_run",
             "source_repo": source_repo,
             "target_repo": target_repo,
             "pack_format": pack_format,
             "pack_profile": pack_profile,
+            "create_sub8b_next_model": bool(create_sub8b_next_model),
+            "target_rsi_gain_min": float(target_rsi_gain_min),
+            "target_rsi_gain_goal": float(target_rsi_gain_goal),
+            "rsi_max_cycles": int(rsi_max_cycles),
             "gpu_type": gpu_type,
             "gpu_cascade": [{"gpu_id": g, "secure_usd_hr": r} for g, r in eff_cascade],
             "template_id": (template_id or "").strip() or None,
@@ -1150,6 +1189,7 @@ def run_cloud_driver(
             "ports": ports,
             "container_disk_gb": int(container_disk_gb),
             "wait_timeout": wait_timeout,
+            "ssh_ready_timeout_sec": int(ssh_ready_timeout_sec),
             "cost_cap_usd": float(cost_cap_usd),
             "remaining_cost_cap_usd": round(eff_remaining_cap, 4),
             "max_create_attempts": eff_max_attempts,
@@ -1396,7 +1436,7 @@ def run_cloud_driver(
                 hf_token=creds["_hf_token"],
                 local_output_dir=output_dir,
                 max_runtime_sec=int(selected_candidate["max_runtime_sec"]),
-                ssh_ready_timeout_sec=max(wait_timeout_sec, 300),
+                ssh_ready_timeout_sec=max(int(ssh_ready_timeout_sec), wait_timeout_sec),
             )
         if remote_runner is None:
             raise RuntimeError(
@@ -1489,9 +1529,14 @@ def main() -> int:
     ap.add_argument("--ports", default=DEFAULT_RUNPOD_PORTS)
     ap.add_argument("--container-disk-gb", type=int, default=DEFAULT_NVME_GB)
     ap.add_argument("--wait-timeout", default=DEFAULT_WAIT_TIMEOUT)
+    ap.add_argument("--ssh-ready-timeout-sec", type=int, default=DEFAULT_SSH_READY_TIMEOUT_SEC)
     ap.add_argument("--cost-cap-usd", type=float, default=DEFAULT_RUNTIME_COST_CAP_USD)
     ap.add_argument("--remaining-cost-cap-usd", type=float, default=DEFAULT_REMAINING_COST_CAP_USD)
     ap.add_argument("--max-create-attempts", type=int, default=DEFAULT_MAX_CREATE_ATTEMPTS)
+    ap.add_argument("--create-sub8b-next-model", action="store_true", help="Run v1.1.0 40L <8.0B REAM+MR75+EoRA + Wake-Sleep RSI cloud pipeline")
+    ap.add_argument("--target-rsi-gain-min", type=float, default=DEFAULT_TARGET_RSI_GAIN_MIN)
+    ap.add_argument("--target-rsi-gain-goal", type=float, default=DEFAULT_TARGET_RSI_GAIN_GOAL)
+    ap.add_argument("--rsi-max-cycles", type=int, default=DEFAULT_RSI_MAX_CYCLES)
     ap.add_argument("--max-checkpoint-gb", type=float, default=DEFAULT_MAX_CHECKPOINT_GB_DECIMAL)
     ap.add_argument("--quota-gb", type=float, default=DEFAULT_HF_PRIVATE_QUOTA_GB)
     ap.add_argument("--task-id", default=DEFAULT_TASK_ID)
@@ -1515,9 +1560,14 @@ def main() -> int:
         ports=args.ports,
         container_disk_gb=args.container_disk_gb,
         wait_timeout=args.wait_timeout,
+        ssh_ready_timeout_sec=args.ssh_ready_timeout_sec,
         cost_cap_usd=args.cost_cap_usd,
         remaining_cost_cap_usd=args.remaining_cost_cap_usd,
         max_create_attempts=args.max_create_attempts,
+        create_sub8b_next_model=bool(args.create_sub8b_next_model),
+        target_rsi_gain_min=float(args.target_rsi_gain_min),
+        target_rsi_gain_goal=float(args.target_rsi_gain_goal),
+        rsi_max_cycles=int(args.rsi_max_cycles),
         max_checkpoint_gb=args.max_checkpoint_gb,
         quota_gb=args.quota_gb,
         use_decimal_gb=not bool(args.binary_gib),
@@ -1534,6 +1584,9 @@ def main() -> int:
         "template_id": rep.get("template_id"),
         "ports": rep.get("ports"),
         "wait_timeout": rep.get("wait_timeout"),
+        "ssh_ready_timeout_sec": rep.get("ssh_ready_timeout_sec"),
+        "create_sub8b_next_model": rep.get("create_sub8b_next_model", False),
+        "remaining_cost_cap_usd": rep.get("remaining_cost_cap_usd"),
         "credentials": rep["credentials"],
         "pod_deleted": rep["pod_deleted"],
         "secret_scan_clean": rep["secret_scan_clean"],

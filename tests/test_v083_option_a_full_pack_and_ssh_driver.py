@@ -508,8 +508,8 @@ class TestRunPodV32CascadeAndSshDriver(unittest.TestCase):
             home = self._make_fake_home(root)
             out = root / "out"
 
-            # 1. v0.8.4: High-stock A100-SXM4-80GB (US-MD-1 High) ranked above H100 80GB HBM3 (US-NE-1 Medium)
-            #    using --template-id runpod-torch-v280, --ports 22/tcp, --ssh, --wait-timeout 4m
+            # 1. v1.0.9: High-stock A100-SXM4-80GB (US-MD-1 High) ranked above H100 80GB HBM3 (US-NE-1 Medium)
+            #    using --template-id runpod-torch-v280, --ports 22/tcp, --ssh, --wait-timeout 10m
             state = {"pods": [], "calls": []}
 
             def rp_ok(args, env=None):
@@ -525,7 +525,7 @@ class TestRunPodV32CascadeAndSshDriver(unittest.TestCase):
                     self.assertIn("22/tcp", args)
                     self.assertIn("--wait", args)
                     self.assertIn("--wait-timeout", args)
-                    self.assertIn("4m", args)
+                    self.assertIn("10m", args)
                     self.assertIn("NVIDIA A100-SXM4-80GB", args)
                     state["pods"].append({"id": "pod_a100_sxm4_01"})
                     return SimpleNamespace(returncode=0, stdout=json.dumps({"id": "pod_a100_sxm4_01"}), stderr="")
@@ -547,7 +547,7 @@ class TestRunPodV32CascadeAndSshDriver(unittest.TestCase):
             )
             self.assertEqual(rep["status"], "COMPLETED")
             self.assertEqual(rep["selected_gpu"]["gpu_id"], "NVIDIA A100-SXM4-80GB")
-            self.assertLessEqual(rep["selected_gpu"]["max_runtime_sec"] * 2.19 / 3600.0, 5.00 + 1e-6)
+            self.assertLessEqual(rep["selected_gpu"]["max_runtime_sec"] * 2.19 / 3600.0, 8.00 + 1e-6)
             self.assertTrue(rep["pod_deleted"])
             self.assertEqual(state["pods"], [])
             self.assertTrue(rep["secret_scan_clean"])

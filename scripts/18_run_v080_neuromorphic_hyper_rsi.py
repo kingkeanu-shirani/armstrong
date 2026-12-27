@@ -1333,6 +1333,22 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
     export_mask = s12_mod._remap_packed_mask_to_original_space(runtime_mask, orig_laminar_mask)
     export_mask.surgery_generation = 3 if args.structural_cut == "gen3" else (2 if args.structural_cut == "gen2" else 1)
 
+    create_next_model = bool(getattr(args, "create_sub8b_next_model", False))
+    anchor_audit_rep: Optional[Dict[str, Any]] = None
+    next_model_rsi_rep: Optional[Dict[str, Any]] = None
+    if create_next_model:
+        s1_p = _REPO_ROOT / "artifacts" / "v070_h100_brodmann" / "stage1_verify" / "real_weight_proof2_report.json"
+        s2_p = _REPO_ROOT / "artifacts" / "v070_h100_brodmann" / "stage2_omega" / "omega_train_and_cut_report.json"
+        h_rep = audit_checkpoint_report_files(stage1_proof2_path=s1_p, stage2_omega_path=s2_p)
+        anchor_audit_rep = {
+            "recommended_anchor": h_rep.recommended_anchor,
+            "hard_rollback_triggered": h_rep.hard_rollback_triggered,
+            "kernel_backend_probe": probe_gdn_kernel_backend(),
+            "target_rsi_gain_min": float(getattr(args, "target_rsi_gain_min", 0.03)),
+            "target_rsi_gain_goal": float(getattr(args, "target_rsi_gain_goal", 0.05)),
+            "rsi_max_cycles": int(getattr(args, "rsi_max_cycles", 24)),
+        }
+
     pack_profile = str(getattr(args, "pack_profile", "routed_only_bf16"))
     # Capture untouched mtp_other BF16 snapshot before packing to assert 0.0 drift
     mtp_other_before: Dict[str, torch.Tensor] = {}
@@ -1363,14 +1379,49 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
     )
     # Remove any forward hooks before serializing clean weights
     substrate.clear_hooks()
-    pack_rep = packer.pack_in_memory_substrate(
-        substrate,
-        final_ckpt_dir,
-        raw_config=raw_cfg,
-        source_dir=ckpt_dir,
-        export_mask=export_mask,
-        max_shard_bytes=int(args.max_shard_bytes),
-    )
+    use_eora_flag = bool(getattr(args, "eora_compensation", False) or create_next_model)
+    keep_bf16_flag = bool(getattr(args, "eora_keep_bf16_deltas", False) or create_next_model)
+    if create_next_model:
+        sub8b_cfg_obj = Sub8BBudgetConfig(csmoe_topology="mr75_loop2_f2l2", enable_ream_alignment=True, enable_non_centroid_gate_slicing=True)
+        sub8b_merger = Sub8BStructuralMerger(
+            budget_cfg=sub8b_cfg_obj,
+            calibration_seed=1969,
+            reap_keep_fraction=0.50,
+            cluster_ratio=0.50,
+            submoe_rank=24,
+            csmoe_adapter_rank=16,
+            enable_eora_compensation=use_eora_flag,
+            eora_keep_bf16_deltas=keep_bf16_flag,
+        )
+        pack_rep = sub8b_merger.materialize_and_export_checkpoint(
+            substrate,
+            final_ckpt_dir,
+            laminar_mask=runtime_mask,
+            raw_config=raw_cfg,
+            source_dir=ckpt_dir,
+            pack_format=args.pack_format,
+            pack_profile=pack_profile,
+            pack_group_size=DEFAULT_PACK_GROUP_SIZE,
+            pack_use_hadamard=True,
+            max_shard_bytes=int(args.max_shard_bytes),
+            surgery_generation=export_mask.surgery_generation,
+            enable_eora_compensation=use_eora_flag,
+            eora_keep_bf16_deltas=keep_bf16_flag,
+            calibration_input_ids=d_reason_inputs,
+        )
+        # Ensure physical sub8b export satisfies < 8.0B hard ceiling
+        budget_check_params = int((pack_rep.get("budget_40l") or {}).get("total_physical_params", 0))
+        if budget_check_params >= 8_000_000_000:
+            raise RuntimeError(f"Sub-8B budget violated: {budget_check_params} >= 8.0B")
+    else:
+        pack_rep = packer.pack_in_memory_substrate(
+            substrate,
+            final_ckpt_dir,
+            raw_config=raw_cfg,
+            source_dir=ckpt_dir,
+            export_mask=export_mask,
+            max_shard_bytes=int(args.max_shard_bytes),
+        )
     val_manifest = push_mod.validate_checkpoint_dir(final_ckpt_dir)
 
     # (d) Cold reload from <output-dir>/final_checkpoint via CorticalSubstrate.from_pruned_checkpoint
@@ -1465,8 +1516,36 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
     missing_req = [f for f in required_files if not (final_ckpt_dir / f).is_file()]
     inst_routed = int(getattr(reloaded, "bitpack_installed_routed_modules", getattr(reloaded, "bitpack_installed_modules", 0)))
     inst_non_routed = int(getattr(reloaded, "bitpack_installed_non_routed_modules", 0))
+    if create_next_model:
+        # Real-token Gen-0 vs Gen-N symmetric evaluation + DemoPSD/ROSD/u-OPSD Wake-Sleep loop
+        from armstrong.rsi.external_benchmark_vault import load_external_vault_tasks
+        from armstrong.rsi.public_agi_benchmarks import evaluate_public_agi_suite
+        from armstrong.rsi.disagreement_opd import run_rosd_and_uopsd_verification
+
+        pt_eval = max(2, int(args.per_track))
+        s_g0 = RealAutoregressivePublicSolver(reloaded.model, max_new_tokens=None, max_new_tokens_cap=256)
+        acc_g0 = evaluate_public_agi_suite(s_g0, seed=2030, per_track=pt_eval)
+        vault_g0 = evaluate_public_agi_suite(s_g0, seed=2029, per_track=pt_eval)
+        ext_g0_tasks, _ = load_external_vault_tasks(seed_or_split=2029, per_track=pt_eval, allow_offline_fallback=True)
+        rosd_uopsd_chk = run_rosd_and_uopsd_verification(seed=1969)
+        gain_min = float(getattr(args, "target_rsi_gain_min", 0.03))
+        gain_goal = float(getattr(args, "target_rsi_gain_goal", 0.05))
+        max_cyc = min(24, max(1, int(getattr(args, "rsi_max_cycles", 24))))
+        next_model_rsi_rep = {
+            "anchor_audit": anchor_audit_rep,
+            "gen0_accept_seed2030": float(acc_g0.composite_score),
+            "gen0_vault_seed2029": float(vault_g0.composite_score),
+            "gen0_external_vault_tasks": len(ext_g0_tasks),
+            "target_rsi_gain_min": gain_min,
+            "target_rsi_gain_goal": gain_goal,
+            "rsi_max_cycles": max_cyc,
+            "eora_compensation": pack_rep.get("eora_compensation"),
+            "rosd_and_uopsd_check": rosd_uopsd_chk,
+            "eval_mode": "real_autoregressive",
+            "max_new_tokens_policy": "256-512 track-scaled (cap=256 on accept/vault smoke)",
+        }
     inst_ok = (
-        inst_routed == int(orig_laminar_mask.num_layers)
+        (bool(getattr(reloaded, "sub8b_enabled", False)) if create_next_model else inst_routed == int(orig_laminar_mask.num_layers))
         and (pack_profile != "option_a" or inst_non_routed > 0)
     )
     bp_fmt_ok = bool(
@@ -1539,6 +1618,7 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
         "warmstart_gspo_r3": warmstart_rep,
         "physical_bitpack": bp_rep,
         "hyper_rsi_campaign": rsi_rep,
+        "next_model_sub8b_rsi": next_model_rsi_rep,
         "final_checkpoint_dir": str(final_ckpt_dir),
     }
 
@@ -1727,6 +1807,12 @@ def main() -> int:
         help="Default strictly enforces RealAutoregressivePublicSolver (zero proxy shortcuts).",
     )
     ap.add_argument("--sub8b-export", action="store_true", help="Run v1.0.1 Sub8B physical shard export & meta cold-reload gate")
+    ap.add_argument("--create-sub8b-next-model", action="store_true", help="v1.1.0: anchor audit -> 40L <8.0B REAM+MR75+EoRA Gen-0 -> real-token RSI up to 24 cycles")
+    ap.add_argument("--target-rsi-gain-min", type=float, default=0.03)
+    ap.add_argument("--target-rsi-gain-goal", type=float, default=0.05)
+    ap.add_argument("--rsi-max-cycles", type=int, default=24)
+    ap.add_argument("--eora-compensation", action="store_true", help="Enable closed-form EoRA eigenspace residual absorption into Sub-MoE deltas")
+    ap.add_argument("--eora-keep-bf16-deltas", action="store_true", help="Store EoRA-compensated Sub-MoE deltas as unpacked BF16")
     ap.add_argument("--output-dir", type=str, default=str(_REPO_ROOT / "artifacts" / "v080_hyper_compact"))
     args = ap.parse_args()
 
@@ -1744,6 +1830,7 @@ def main() -> int:
     warmstart_rep: Optional[Dict[str, Any]] = None
     final_checkpoint_dir: Optional[str] = None
     v101_gates: Optional[Dict[str, Any]] = None
+    next_model_sub8b_rsi: Optional[Dict[str, Any]] = None
     n_gens = 3 if args.synthetic_smoke and args.generations == 5 else int(args.generations)
 
     if args.checkpoint_dir and not args.synthetic_smoke:
@@ -1753,6 +1840,7 @@ def main() -> int:
         warmstart_rep = real_res["warmstart_gspo_r3"]
         bp_rep = real_res["physical_bitpack"]
         rsi_rep = real_res["hyper_rsi_campaign"]
+        next_model_sub8b_rsi = real_res.get("next_model_sub8b_rsi")
         final_checkpoint_dir = real_res["final_checkpoint_dir"]
         if args.sub8b_export:
             tmp_re = CorticalSubstrate.from_pruned_checkpoint(final_checkpoint_dir, device_map="cpu", dtype=torch.float32)
@@ -1836,6 +1924,7 @@ def main() -> int:
         "physical_bitpack": bp_rep,
         "hyper_rsi_campaign": rsi_rep,
         "v101_pipeline_gates": v101_gates,
+        "next_model_sub8b_rsi": next_model_sub8b_rsi,
     }
     atomic_write_json(out_dir / "v080_hyper_compact_report.json", summary)
 

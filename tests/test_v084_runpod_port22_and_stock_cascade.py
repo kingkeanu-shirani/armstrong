@@ -72,7 +72,7 @@ class TestV084RunPodPort22AndStockCascade(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--cloud-type") + 1], "SECURE")
         self.assertIn("--ssh", cmd)
         self.assertIn("--wait", cmd)
-        self.assertEqual(cmd[cmd.index("--wait-timeout") + 1], "4m")
+        self.assertEqual(cmd[cmd.index("--wait-timeout") + 1], "10m")
         self.assertGreaterEqual(int(cmd[cmd.index("--container-disk-in-gb") + 1]), 140)
         self.assertEqual(cmd[cmd.index("--data-center-ids") + 1], "US-MD-1")
 
@@ -186,7 +186,7 @@ class TestV084RunPodPort22AndStockCascade(unittest.TestCase):
                 gpu = args[args.index("--gpu-id") + 1]
                 self.assertEqual(args[args.index("--template-id") + 1], "runpod-torch-v280")
                 self.assertEqual(args[args.index("--ports") + 1], "22/tcp")
-                self.assertEqual(args[args.index("--wait-timeout") + 1], "4m")
+                self.assertEqual(args[args.index("--wait-timeout") + 1], "10m")
                 if state["create_n"] == 1:
                     self.assertEqual(gpu, "NVIDIA A100-SXM4-80GB")
                     state["pods"].append({"id": "pod_stall_01"})
@@ -381,9 +381,9 @@ class TestV084RunPodPort22AndStockCascade(unittest.TestCase):
             rep = json.loads((Path(td) / "v080_cloud_driver_report.json").read_text(encoding="utf-8"))
             self.assertEqual(rep["template_id"], "runpod-torch-v280")
             self.assertEqual(rep["ports"], "22/tcp")
-            self.assertEqual(rep["wait_timeout"], "4m")
+            self.assertEqual(rep["wait_timeout"], "10m")
             self.assertGreaterEqual(rep["container_disk_gb"], 140)
-            self.assertEqual(rep["remaining_cost_cap_usd"], 5.0)
+            self.assertEqual(rep["remaining_cost_cap_usd"], 8.0)
             self.assertEqual(rep["max_create_attempts"], 2)
             self.assertEqual(rep["pods_provisioned"], 0)
             self.assertTrue(rep["pod_deleted"])

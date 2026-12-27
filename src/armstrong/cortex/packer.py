@@ -62,6 +62,7 @@ class CheckpointSurgicalPacker:
         pack_group_size: int = 128,
         pack_use_hadamard: bool = True,
         pack_hadamard_seed: int = 1969,
+        eora_metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.mask = mask
         self.surgery_generation: int = (
@@ -77,6 +78,7 @@ class CheckpointSurgicalPacker:
         self.pack_group_size: int = int(pack_group_size)
         self.pack_use_hadamard: bool = bool(pack_use_hadamard)
         self.pack_hadamard_seed: int = int(pack_hadamard_seed)
+        self.eora_metadata: Optional[Dict[str, Any]] = dict(eora_metadata) if eora_metadata is not None else None
         self._last_bitpack_meta: Optional[Dict[str, Any]] = None
         self._last_bitpack_stats: Optional[Dict[str, Any]] = None
 
@@ -245,6 +247,8 @@ class CheckpointSurgicalPacker:
             )
         if self._last_bitpack_meta is not None:
             surgery_meta["bitpack"] = self._last_bitpack_meta
+        if self.eora_metadata is not None:
+            surgery_meta["eora_compensation"] = self.eora_metadata
         cfg["armstrong_surgery"] = surgery_meta
         return cfg
 
@@ -432,6 +436,7 @@ class CheckpointSurgicalPacker:
             "physical_ghost_safetensors_bytes": ghost_bytes,
             "physical_total_safetensors_bytes": physical_model_bytes + ghost_bytes,
             "bitpack_stats": bitpack_stats,
+            "eora_compensation": self.eora_metadata,
         }
         (dst / "armstrong_pack_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         return report

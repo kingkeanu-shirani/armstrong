@@ -38,6 +38,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask
+from armstrong.cortex.eora_compensation import (
+    collect_layer_calibration_activations,
+    compute_eora_eigenspace,
+    compute_eora_lowrank_factors,
+    compute_eora_output_error,
+)
 from armstrong.cortex.ream_meta_expert import (
     align_cluster_swiglu_ream,
     apply_swiglu_neuron_permutation,
@@ -859,6 +865,9 @@ class Sub8BStructuralMerger:
         loop_pools: Optional[int] = None,
         enable_ream_alignment: Optional[bool] = None,
         enable_non_centroid_gate_slicing: Optional[bool] = None,
+        enable_eora_compensation: bool = False,
+        eora_keep_bf16_deltas: bool = True,
+        eora_damping: float = 1e-4,
     ) -> None:
         self.calibration_seed = validate_calibration_seed(int(calibration_seed))
         self.budget_cfg = budget_cfg if budget_cfg is not None else Sub8BBudgetConfig()
@@ -878,6 +887,9 @@ class Sub8BStructuralMerger:
             if enable_non_centroid_gate_slicing is None
             else enable_non_centroid_gate_slicing
         )
+        self.enable_eora_compensation = bool(enable_eora_compensation)
+        self.eora_keep_bf16_deltas = bool(eora_keep_bf16_deltas)
+        self.eora_damping = float(eora_damping)
 
     @torch.no_grad()
     def merge_substrate(
@@ -1256,6 +1268,7 @@ class Sub8BStructuralMerger:
         gen: torch.Generator,
         calibration_tokens: int,
         ghost_bank: Dict[str, torch.Tensor],
+        x_calib_by_layer: Optional[Mapping[int, torch.Tensor]] = None,
     ) -> Tuple[
         Dict[int, Dict[str, Any]],
         Dict[int, Dict[int, Dict[str, Any]]],
@@ -1337,8 +1350,16 @@ class Sub8BStructuralMerger:
             if g_key not in ghost_bank or int(gw_cpu.shape[0]) > int(ghost_bank[g_key].shape[0]):
                 ghost_bank[g_key] = gw.detach().cpu().contiguous()
 
-            x_h = torch.randn((calibration_tokens, h_dim), generator=gen, dtype=torch.float32)
-            z_in = torch.randn((calibration_tokens, inter_dim), generator=gen, dtype=torch.float32)
+            if x_calib_by_layer is not None and l_idx in x_calib_by_layer and int(x_calib_by_layer[l_idx].shape[0]) >= 2:
+                x_h = x_calib_by_layer[l_idx].detach().cpu().float()
+                gu_mean = gu_all.mean(dim=0)
+                mid_g = F.silu(x_h @ gu_mean[:inter_dim].T) * (x_h @ gu_mean[inter_dim : 2 * inter_dim].T)
+                z_in = mid_g.contiguous()
+                calib_source = "real_layer_prehook"
+            else:
+                x_h = torch.randn((calibration_tokens, h_dim), generator=gen, dtype=torch.float32)
+                z_in = torch.randn((calibration_tokens, inter_dim), generator=gen, dtype=torch.float32)
+                calib_source = "seed_gaussian_fallback"
             r_probs = F.softmax(x_h @ gw_cpu.T, dim=-1)
             exp_outs = torch.stack([z_in @ dn_all[e].T for e in range(n_e)], dim=0)
             saliency = compute_reap_saliency(r_probs, exp_outs.norm(dim=-1).T)
@@ -1432,6 +1453,9 @@ class Sub8BStructuralMerger:
                 "ream_mean_cosine_before": round(sum(layer_ream_cb) / max(len(layer_ream_cb), 1), 6) if layer_ream_cb else None,
                 "ream_mean_cosine_after": round(sum(layer_ream_ca) / max(len(layer_ream_ca), 1), 6) if layer_ream_ca else None,
                 "ream_swiglu_invariance_max_abs_err": float(layer_ream_inv_err),
+                "eora_x_h": x_h,
+                "eora_z_in": z_in,
+                "eora_calib_source": calib_source,
                 "groups": {},
             }
             new_sup = [kept_ids.index(e) for e in (orig_spec.super_experts if orig_spec is not None else [kept_ids[0]]) if e in kept_ids] or [0]
@@ -1654,7 +1678,9 @@ class Sub8BStructuralMerger:
         use_bitpack: bool,
         pack_group_size: int,
         pack_use_hadamard: bool,
-    ) -> Tuple[Dict[str, Any], int, int]:
+        use_eora: bool = False,
+        eora_keep_bf16_deltas: bool = True,
+    ) -> Tuple[Dict[str, Any], int, int, Dict[str, Any]]:
         from armstrong.cortex.compression_resilience import pack_tensor_by_codec, unpack_tensor_by_codec
 
         sub8b_layers_meta: Dict[str, Any] = {}
@@ -1662,12 +1688,16 @@ class Sub8BStructuralMerger:
         routed_logical_after = 0
         # Track quantized owner bases so error-feedback residual SVD compensates ternary packing error
         quant_base_cache: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
+        eora_euclid_errs: List[float] = []
+        eora_proj_errs: List[float] = []
+        eora_factors_updated = 0
+        eora_real_hook_layers = 0
 
-        def _store_mat(key_base: str, mat: torch.Tensor, codec: str, use_had: bool, seed_val: int) -> Dict[str, Any]:
+        def _store_mat(key_base: str, mat: torch.Tensor, codec: str, use_had: bool, seed_val: int, *, force_bf16: bool = False) -> Dict[str, Any]:
             nonlocal routed_logical_after
             t_cpu = mat.detach().cpu().contiguous()
             routed_logical_after += int(t_cpu.numel())
-            if use_bitpack:
+            if use_bitpack and (not force_bf16):
                 pk, sc, meta = pack_tensor_by_codec(
                     t_cpu,
                     codec,
@@ -1693,6 +1723,15 @@ class Sub8BStructuralMerger:
             lp = layer_plans[l_idx]
             exp_prefix = lp["exp_prefix"]
             groups_meta: Dict[str, Any] = {}
+            eora_h_basis: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+            eora_z_basis: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+            x_h_lp = lp.get("eora_x_h")
+            z_in_lp = lp.get("eora_z_in")
+            if use_bitpack and use_eora and isinstance(x_h_lp, torch.Tensor) and isinstance(z_in_lp, torch.Tensor):
+                eora_h_basis = compute_eora_eigenspace(x_h_lp, damping=self.eora_damping)
+                eora_z_basis = compute_eora_eigenspace(z_in_lp, damping=self.eora_damping)
+                if lp.get("eora_calib_source") == "real_layer_prehook":
+                    eora_real_hook_layers += 1
             for c_idx, cd in sorted(layer_clusters_data[l_idx].items()):
                 g_name = f"g{c_idx}"
                 g_prefix = f"{exp_prefix}.submoe.{g_name}"
@@ -1732,8 +1771,8 @@ class Sub8BStructuralMerger:
 
                 gu_da_out, gu_db_out = sub_gu.deltas_a, sub_gu.deltas_b
                 dn_da_out, dn_db_out = sub_dn.deltas_a, sub_dn.deltas_b
-                # Error-feedback residual SVD: compensate ternary packing loss inside existing INT4 rank-r deltas (0 extra bytes!)
-                if use_bitpack and self.enable_ream_alignment:
+                # EoRA eigenspace compensation or Euclidean error-feedback residual SVD
+                if use_bitpack and (use_eora or self.enable_ream_alignment):
                     gu_da_list, gu_db_list = [], []
                     dn_da_list, dn_db_list = [], []
                     for pos_i, eid in enumerate(sub_gu.expert_ids):
@@ -1748,8 +1787,31 @@ class Sub8BStructuralMerger:
                         else:
                             gu_res = gu_full - gu_base_q
                             dn_res = dn_full - dn_base_q
-                        ga, gb = refit_rank_r_factors(gu_res, sub_gu.rank)
-                        da, db = refit_rank_r_factors(dn_res, sub_dn.rank)
+                        if use_eora and eora_h_basis is not None and eora_z_basis is not None:
+                            ea_g, eb_g = refit_rank_r_factors(gu_res, sub_gu.rank)
+                            ea_d, eb_d = refit_rank_r_factors(dn_res, sub_dn.rank)
+                            ga, gb = compute_eora_lowrank_factors(
+                                gu_res,
+                                sub_gu.rank,
+                                q_vecs=eora_h_basis[0],
+                                sqrt_lam=eora_h_basis[1],
+                                inv_sqrt_lam=eora_h_basis[2],
+                            )
+                            da, db = compute_eora_lowrank_factors(
+                                dn_res,
+                                sub_dn.rank,
+                                q_vecs=eora_z_basis[0],
+                                sqrt_lam=eora_z_basis[1],
+                                inv_sqrt_lam=eora_z_basis[2],
+                            )
+                            eora_euclid_errs.append(compute_eora_output_error(gu_res, ea_g, eb_g, x_h_lp))
+                            eora_euclid_errs.append(compute_eora_output_error(dn_res, ea_d, eb_d, z_in_lp))
+                            eora_proj_errs.append(compute_eora_output_error(gu_res, ga, gb, x_h_lp))
+                            eora_proj_errs.append(compute_eora_output_error(dn_res, da, db, z_in_lp))
+                            eora_factors_updated += 2
+                        else:
+                            ga, gb = refit_rank_r_factors(gu_res, sub_gu.rank)
+                            da, db = refit_rank_r_factors(dn_res, sub_dn.rank)
                         gu_da_list.append(ga)
                         gu_db_list.append(gb)
                         dn_da_list.append(da)
@@ -1759,20 +1821,21 @@ class Sub8BStructuralMerger:
                     dn_da_out = torch.stack(dn_da_list, dim=0)
                     dn_db_out = torch.stack(dn_db_list, dim=0)
 
-                g_entry["gu_da"] = _store_mat(f"{g_prefix}.gu_da", gu_da_out, "int4_2per_byte", False, seed_g + 3)
-                g_entry["gu_db"] = _store_mat(f"{g_prefix}.gu_db", gu_db_out, "int4_2per_byte", False, seed_g + 4)
-                g_entry["dn_da"] = _store_mat(f"{g_prefix}.dn_da", dn_da_out, "int4_2per_byte", False, seed_g + 5)
-                g_entry["dn_db"] = _store_mat(f"{g_prefix}.dn_db", dn_db_out, "int4_2per_byte", False, seed_g + 6)
+                keep_bf16_d = bool(use_eora and eora_keep_bf16_deltas)
+                g_entry["gu_da"] = _store_mat(f"{g_prefix}.gu_da", gu_da_out, "int4_2per_byte", False, seed_g + 3, force_bf16=keep_bf16_d)
+                g_entry["gu_db"] = _store_mat(f"{g_prefix}.gu_db", gu_db_out, "int4_2per_byte", False, seed_g + 4, force_bf16=keep_bf16_d)
+                g_entry["dn_da"] = _store_mat(f"{g_prefix}.dn_da", dn_da_out, "int4_2per_byte", False, seed_g + 5, force_bf16=keep_bf16_d)
+                g_entry["dn_db"] = _store_mat(f"{g_prefix}.dn_db", dn_db_out, "int4_2per_byte", False, seed_g + 6, force_bf16=keep_bf16_d)
 
                 if b_info is not None:
                     a_prefix = f"{exp_prefix}.csmoe.{g_name}"
                     g_entry["adapter"] = {
                         "key_prefix": a_prefix,
                         "rank": int(b_info["adapter_rank"]),
-                        "gu_ad_a": _store_mat(f"{a_prefix}.gu_ad_a", b_info["gu_ad_a"], "int4_2per_byte", False, seed_g + 7),
-                        "gu_ad_b": _store_mat(f"{a_prefix}.gu_ad_b", b_info["gu_ad_b"], "int4_2per_byte", False, seed_g + 8),
-                        "dn_ad_a": _store_mat(f"{a_prefix}.dn_ad_a", b_info["dn_ad_a"], "int4_2per_byte", False, seed_g + 9),
-                        "dn_ad_b": _store_mat(f"{a_prefix}.dn_ad_b", b_info["dn_ad_b"], "int4_2per_byte", False, seed_g + 10),
+                        "gu_ad_a": _store_mat(f"{a_prefix}.gu_ad_a", b_info["gu_ad_a"], "int4_2per_byte", False, seed_g + 7, force_bf16=keep_bf16_d),
+                        "gu_ad_b": _store_mat(f"{a_prefix}.gu_ad_b", b_info["gu_ad_b"], "int4_2per_byte", False, seed_g + 8, force_bf16=keep_bf16_d),
+                        "dn_ad_a": _store_mat(f"{a_prefix}.dn_ad_a", b_info["dn_ad_a"], "int4_2per_byte", False, seed_g + 9, force_bf16=keep_bf16_d),
+                        "dn_ad_b": _store_mat(f"{a_prefix}.dn_ad_b", b_info["dn_ad_b"], "int4_2per_byte", False, seed_g + 10, force_bf16=keep_bf16_d),
                     }
                 groups_meta[g_name] = g_entry
 
@@ -1798,7 +1861,20 @@ class Sub8BStructuralMerger:
                 "ream_mean_cosine_after": lp.get("ream_mean_cosine_after"),
                 "groups": groups_meta,
             }
-        return sub8b_layers_meta, csmoe_bases_deduplicated, routed_logical_after
+        mean_euc = sum(eora_euclid_errs) / max(len(eora_euclid_errs), 1)
+        mean_eora = sum(eora_proj_errs) / max(len(eora_proj_errs), 1)
+        eora_stats: Dict[str, Any] = {
+            "enabled": bool(use_eora and use_bitpack),
+            "keep_bf16_deltas": bool(use_eora and eora_keep_bf16_deltas),
+            "damping": float(self.eora_damping),
+            "calibration_seed": int(self.calibration_seed),
+            "real_hook_layers": int(eora_real_hook_layers),
+            "factors_updated": int(eora_factors_updated),
+            "mean_euclid_output_err": round(mean_euc, 6),
+            "mean_eora_output_err": round(mean_eora, 6),
+            "output_err_reduction_pct": round(((mean_euc - mean_eora) / max(mean_euc, 1e-12)) * 100.0, 4) if eora_euclid_errs else 0.0,
+        }
+        return sub8b_layers_meta, csmoe_bases_deduplicated, routed_logical_after, eora_stats
 
     @staticmethod
     def _sub8b_write_sharded_files(
@@ -1883,6 +1959,9 @@ class Sub8BStructuralMerger:
         max_shard_bytes: int = 4_500_000_000,
         calibration_tokens: int = 24,
         surgery_generation: int = 3,
+        enable_eora_compensation: Optional[bool] = None,
+        eora_keep_bf16_deltas: Optional[bool] = None,
+        calibration_input_ids: Optional[Sequence[torch.Tensor]] = None,
     ) -> Dict[str, Any]:
         """
         Physically serializes a ``< 8.0B`` Sub-MoE + CS-MoE checkpoint onto disk,
@@ -1934,6 +2013,17 @@ class Sub8BStructuralMerger:
             for l_k, gw_t in sorted(substrate.ghost_router_weights.items()):
                 ghost_bank[f"layer_{int(l_k)}.full_router_weight"] = gw_t.detach().cpu().contiguous()
 
+        use_eora = self.enable_eora_compensation if enable_eora_compensation is None else bool(enable_eora_compensation)
+        keep_bf16_deltas = self.eora_keep_bf16_deltas if eora_keep_bf16_deltas is None else bool(eora_keep_bf16_deltas)
+        x_calib_by_layer: Optional[Dict[int, torch.Tensor]] = None
+        if use_eora and calibration_input_ids:
+            x_calib_by_layer = collect_layer_calibration_activations(
+                substrate.model,
+                blocks,
+                calibration_input_ids,
+                max_tokens_per_layer=max(32, int(calibration_tokens) * 16),
+            )
+
         gen = torch.Generator(device="cpu").manual_seed(self.calibration_seed)
         (
             layer_plans,
@@ -1944,7 +2034,9 @@ class Sub8BStructuralMerger:
             removed_keys,
             new_routed_sd,
             routed_params_before,
-        ) = self._sub8b_plan_layers(blocks, id_to_name, raw_sd, schedule, laminar_mask, gen, calibration_tokens, ghost_bank)
+        ) = self._sub8b_plan_layers(
+            blocks, id_to_name, raw_sd, schedule, laminar_mask, gen, calibration_tokens, ghost_bank, x_calib_by_layer=x_calib_by_layer
+        )
         csmoe_tied_groups, borrowed_basis_info = self._sub8b_build_csmoe_ties(
             layer_plans,
             layer_meta_for_csmoe,
@@ -1952,7 +2044,7 @@ class Sub8BStructuralMerger:
             layer_clusters_data=layer_clusters_data,
         )
         use_bitpack = pack_format is not None
-        sub8b_layers_meta, csmoe_bases_deduplicated, routed_logical_after = self._sub8b_serialize_routed_tensors(
+        sub8b_layers_meta, csmoe_bases_deduplicated, routed_logical_after, eora_stats = self._sub8b_serialize_routed_tensors(
             layer_plans,
             layer_clusters_data,
             borrowed_basis_info,
@@ -1960,6 +2052,8 @@ class Sub8BStructuralMerger:
             use_bitpack=use_bitpack,
             pack_group_size=pack_group_size,
             pack_use_hadamard=pack_use_hadamard,
+            use_eora=use_eora,
+            eora_keep_bf16_deltas=keep_bf16_deltas,
         )
 
         non_routed_sd = {k: v for k, v in raw_sd.items() if k not in removed_keys}
@@ -2020,6 +2114,7 @@ class Sub8BStructuralMerger:
             "loop_pools": self.loop_pools,
             "enable_ream_alignment": self.enable_ream_alignment,
             "enable_non_centroid_gate_slicing": self.enable_non_centroid_gate_slicing,
+            "eora_compensation": eora_stats,
             "csmoe_tied_groups": csmoe_tied_groups,
             "csmoe_bases_deduplicated": int(csmoe_bases_deduplicated),
             "logical_params_before": int(logical_params_before),
@@ -2108,6 +2203,7 @@ class Sub8BStructuralMerger:
             "loop_pools": self.loop_pools,
             "enable_ream_alignment": self.enable_ream_alignment,
             "enable_non_centroid_gate_slicing": self.enable_non_centroid_gate_slicing,
+            "eora_compensation": eora_stats,
             "budget_40l": budget_40l,
             "bitpack_stats": bitpack_stats,
         }
