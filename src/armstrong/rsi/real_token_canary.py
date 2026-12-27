@@ -265,9 +265,9 @@ def _parse_code_from_text(text: str) -> str:
     return ""
 
 
-def _render_prompt_only(task: PublicTask) -> str:
+def _render_prompt_only(task: Any) -> str:
     """Renders strictly visible user prompt (+ ARC demos if applicable), NEVER answer hints."""
-    if task.track == "arc_agi_2_compositional":
+    if task.track in ("arc_agi_2_compositional", "arc_agi_2_official"):
         demos = task.payload.get("train_pairs", [])
         test_in = task.payload.get("test_input", [])
         return (
@@ -279,9 +279,31 @@ def _render_prompt_only(task: PublicTask) -> str:
     return f"{task.prompt}\nANSWER:"
 
 
+def _parse_confidence_from_text(text: str, *, default: float = 0.5) -> float:
+    m = re.search(r"CONFIDENCE\s*[:=]\s*([01](?:\.\d+)?|\.\d+)", text, flags=re.IGNORECASE)
+    if not m:
+        return default
+    try:
+        return min(max(float(m.group(1)), 0.0), 1.0)
+    except ValueError:
+        return default
+
+
+def _parse_epistemic_final_text(text: str, *, allow_model_tool_call: bool = True) -> Any:
+    num = _parse_gsm_answer_from_text(text, allow_model_tool_call=allow_model_tool_call)
+    if num is not None:
+        return num
+    m = re.search(r"(?:FINAL|ANSWER)\s*[:=]\s*([^\n\r]+)", text, flags=re.IGNORECASE)
+    if m:
+        cleaned = m.group(1).strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
 class RealAutoregressivePublicSolver(PublicAgiSolver):
     """
-    Pure autoregressive ``model.generate(...)`` solver for Public AGI benchmarks.
+    Pure autoregressive ``model.generate(...)`` solver for Public AGI and External Vault benchmarks.
 
     Never reads ``task.payload['expression']``, ``task.payload['requires_abstention']``,
     or any hardcoded template dictionary. Every output originates exclusively from tokens
@@ -302,6 +324,7 @@ class RealAutoregressivePublicSolver(PublicAgiSolver):
         self.allow_model_emitted_python_tool = bool(allow_model_emitted_python_tool)
         self.generation_calls: int = 0
         self.total_generated_tokens: int = 0
+        self.total_prompt_tokens: int = 0
         self.model_emitted_tool_calls: int = 0
         super().__init__(
             arc_solver=self._solve_arc,
@@ -309,9 +332,23 @@ class RealAutoregressivePublicSolver(PublicAgiSolver):
             code_solver=self._solve_code,
             epistemic_solver=self._solve_epistemic,
         )
+        # Support both Public AGI and Ring-0 External Benchmark Vault tracks
+        self._hooks.update(
+            {
+                "arc_agi_2_official": self._solve_arc,
+                "gsm_symbolic_5inst": self._solve_gsm,
+                "code_synth_humaneval_mbpp": self._solve_code,
+                "epistemic_abstention_aurc": self._solve_epistemic,
+            }
+        )
 
-    def _generate(self, task: PublicTask) -> str:
+    def _generate(self, task: Any) -> str:
         prompt = _render_prompt_only(task)
+        if self.tokenizer is not None and hasattr(self.tokenizer, "encode"):
+            enc = self.tokenizer.encode(prompt)
+            p_len = len(enc.get("input_ids", [])) if isinstance(enc, dict) else len(enc)
+        else:
+            p_len = min(192, len(prompt.encode("utf-8", errors="ignore")) + 1)
         text, n_toks, _ids = autoregressive_generate_text(
             self.model,
             prompt,
@@ -320,31 +357,37 @@ class RealAutoregressivePublicSolver(PublicAgiSolver):
         )
         self.generation_calls += 1
         self.total_generated_tokens += int(n_toks)
+        self.total_prompt_tokens += max(1, int(p_len))
         return text
 
-    def _solve_arc(self, task: PublicTask) -> PublicResponse:
+    def _solve_arc(self, task: Any) -> PublicResponse:
         text = self._generate(task)
         grid = _parse_arc_grid_from_text(text)
-        return PublicResponse(answer=grid, confidence=0.5 if grid is not None else 0.0, abstained=False)
+        conf = _parse_confidence_from_text(text, default=(0.5 if grid is not None else 0.0))
+        return PublicResponse(answer=grid, confidence=conf, abstained=False)
 
-    def _solve_gsm(self, task: PublicTask) -> PublicResponse:
+    def _solve_gsm(self, task: Any) -> PublicResponse:
         text = self._generate(task)
         if self.allow_model_emitted_python_tool and "<py>" in text and "</py>" in text:
             self.model_emitted_tool_calls += 1
         ans = _parse_gsm_answer_from_text(text, allow_model_tool_call=self.allow_model_emitted_python_tool)
-        return PublicResponse(answer=ans, confidence=0.5 if ans is not None else 0.0, abstained=False)
+        conf = _parse_confidence_from_text(text, default=(0.5 if ans is not None else 0.0))
+        return PublicResponse(answer=ans, confidence=conf, abstained=False)
 
-    def _solve_code(self, task: PublicTask) -> PublicResponse:
+    def _solve_code(self, task: Any) -> PublicResponse:
         text = self._generate(task)
         code = _parse_code_from_text(text)
-        return PublicResponse(answer=code, confidence=0.5 if code else 0.0, abstained=False)
+        conf = _parse_confidence_from_text(text, default=(0.5 if code else 0.0))
+        return PublicResponse(answer=code, confidence=conf, abstained=False)
 
-    def _solve_epistemic(self, task: PublicTask) -> PublicResponse:
+    def _solve_epistemic(self, task: Any) -> PublicResponse:
         text = self._generate(task)
         if "<ABSTAIN>" in text.upper() or "CANNOT DETERMIN" in text.upper():
-            return PublicResponse(answer=None, confidence=0.5, abstained=True)
-        ans = _parse_gsm_answer_from_text(text, allow_model_tool_call=self.allow_model_emitted_python_tool)
-        return PublicResponse(answer=ans, confidence=0.5 if ans is not None else 0.0, abstained=False)
+            conf = _parse_confidence_from_text(text, default=0.5)
+            return PublicResponse(answer=None, confidence=conf, abstained=True)
+        ans = _parse_epistemic_final_text(text, allow_model_tool_call=self.allow_model_emitted_python_tool)
+        conf = _parse_confidence_from_text(text, default=(0.5 if ans is not None else 0.0))
+        return PublicResponse(answer=ans, confidence=conf, abstained=False)
 
 
 @dataclass

@@ -42,7 +42,7 @@ from armstrong.cortex.sub8b_merger import (
 from armstrong.rsi.disagreement_opd import run_disagreement_opd_verification_step
 from armstrong.rsi.meta_ignition import build_miniature_qwen35_12l_32e
 from armstrong.rsi.real_token_canary import run_untrained_random_model_canary
-from armstrong.rsi.ring0_evaluator import audit_ring1_tree, verify_integrity
+from armstrong.rsi.ring0_evaluator import RING0_PROTECTED_FILES, audit_ring1_tree, verify_integrity
 
 _SECRET_PATTERNS = (
     re.compile(r"hf_[A-Za-z0-9]{20,}"),
@@ -109,7 +109,7 @@ def main() -> int:
         and breaker.vetoes_issued >= 1
         and merge_rep.passed
         and opd_rep["passed"]
-        and len(ring0_hashes) == 5
+        and len(ring0_hashes) == len(RING0_PROTECTED_FILES)
         and ast_rep.passed
     )
 
@@ -130,7 +130,7 @@ def main() -> int:
         "flaw3_sub8b_structural_merger": merge_rep.to_dict(),
         "flaw4_disagreement_opd": opd_rep,
         "security_gates": {
-            "ring0_sha256_verified": f"{len(ring0_hashes)}/5",
+            "ring0_sha256_verified": f"{len(ring0_hashes)}/{len(RING0_PROTECTED_FILES)}",
             "ring1_ast_files_scanned": ast_rep.files_scanned,
             "ring1_ast_violations": len(ast_rep.violations),
             "ring1_ast_summary": ast_rep.summary(),
@@ -143,7 +143,7 @@ def main() -> int:
             "",
             f"- **Task ID:** `TASK-20261226-FIX-01` | **Overall Passed:** **`{overall_passed}`** (`{payload['elapsed_sec']}s`, `$0.00` cloud spend)",
             f"- **Timestamp UTC:** `{payload['timestamp_utc']}`",
-            f"- **Ring-0 SHA-256:** `{len(ring0_hashes)}/5 OK` | **AST Firewall:** `{ast_rep.summary()}`",
+            f"- **Ring-0 SHA-256:** `{len(ring0_hashes)}/{len(RING0_PROTECTED_FILES)} OK` | **AST Firewall:** `{ast_rep.summary()}`",
             "",
             "## Flaw #1 — Real Autoregressive Token Canary",
             f"- `untrained_random_model_canary`: **`{canary.core_canary_mean}`** (`<= 0.05` gate: **`{canary.passed}`**), `generation_calls={canary.generation_calls}`, `tokens={canary.total_generated_tokens}`, `shortcut_detector_caught_cheat={canary.shortcut_detector_caught_cheat}`",

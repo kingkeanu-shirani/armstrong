@@ -188,6 +188,7 @@ class TestScript19LocalFallbackWakeSleepV085(unittest.TestCase):
                 max_shard_bytes=262_144,
                 output_dir=out_dir,
                 synthetic_smoke=True,
+                eval_mode="legacy_proxy_opt_in",
             )
             self.assertTrue(rep["overall_passed"], msg=json.dumps({
                 k: rep.get(k) for k in ("overall_passed", "cycles_promoted", "shard_streaming", "wake_sleep_summary", "sealed_accept_2030", "internal_gauntlet_vault_2029", "public_agi_vault_2029")

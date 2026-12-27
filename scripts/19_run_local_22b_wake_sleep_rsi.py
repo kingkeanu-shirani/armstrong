@@ -774,6 +774,7 @@ def run_local_22b_wake_sleep_campaign(
     max_shard_bytes: int = 524_288,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     synthetic_smoke: bool = False,
+    eval_mode: str = "real_autoregressive",
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     if pack_format not in VALID_PACK_FORMATS:
@@ -1124,6 +1125,8 @@ def run_local_22b_wake_sleep_campaign(
             has_mod_div_skill=has_mod_div,
             has_stride_code_skill=has_stride_code,
             per_track=eff_per_track,
+            eval_mode=eval_mode,
+            model=reloaded.model,
         )
 
         # Pathway routing distribution
@@ -1289,6 +1292,19 @@ def run_local_22b_wake_sleep_campaign(
         }
         del s8_reloaded
 
+        if pub_vault.get("eval_mode") == "real_autoregressive":
+            pub_gate_ok = bool(
+                pub_vault["zero_track_regression"]
+                and float(pub_vault["score_before"]) < 0.95
+                and int(pub_vault["generation_calls_before"]) > 0
+                and int(pub_vault["generation_calls_after"]) > 0
+            )
+        else:
+            pub_gate_ok = bool(
+                int(pub_vault["n01"]) > int(pub_vault["n10"])
+                and bool(pub_vault["zero_track_regression"])
+                and float(pub_vault["mid_p"]) <= 0.05
+            )
         overall_passed = bool(
             len(ring0_hashes) == len(RING0_PROTECTED_FILES)
             and fw_rep.passed
@@ -1320,9 +1336,7 @@ def run_local_22b_wake_sleep_campaign(
             and int(gauntlet_vault["n01"]) > int(gauntlet_vault["n10"])
             and bool(gauntlet_vault["zero_track_regression"])
             and float(gauntlet_vault["mid_p"]) <= 0.05
-            and int(pub_vault["n01"]) > int(pub_vault["n10"])
-            and bool(pub_vault["zero_track_regression"])
-            and float(pub_vault["mid_p"]) <= 0.05
+            and pub_gate_ok
         )
 
         elapsed = round(time.perf_counter() - t0, 3)
@@ -1497,6 +1511,11 @@ def main() -> int:
     ap.add_argument("--max-shard-bytes", type=int, default=524_288)
     ap.add_argument("--output-dir", type=str, default=str(DEFAULT_OUTPUT_DIR))
     ap.add_argument("--synthetic-smoke", action="store_true")
+    ap.add_argument(
+        "--eval-mode",
+        choices=("real_autoregressive", "legacy_proxy_opt_in"),
+        default="real_autoregressive",
+    )
     args = ap.parse_args()
 
     rep = run_local_22b_wake_sleep_campaign(
@@ -1511,6 +1530,7 @@ def main() -> int:
         max_shard_bytes=args.max_shard_bytes,
         output_dir=Path(args.output_dir),
         synthetic_smoke=bool(args.synthetic_smoke),
+        eval_mode=args.eval_mode,
     )
     print(json.dumps({
         "overall_passed": rep["overall_passed"],

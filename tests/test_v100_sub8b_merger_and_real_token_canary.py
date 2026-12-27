@@ -52,7 +52,7 @@ from armstrong.rsi.real_token_canary import (
     run_untrained_random_model_canary,
     safe_eval_model_emitted_arith,
 )
-from armstrong.rsi.ring0_evaluator import audit_ring1_tree, verify_integrity
+from armstrong.rsi.ring0_evaluator import RING0_PROTECTED_FILES, audit_ring1_tree, verify_integrity
 
 
 def _load_script_module(name: str, rel_path: str):
@@ -241,6 +241,6 @@ def test_flaw4_disagreement_opd_and_dual_plane_concurrency() -> None:
 
 def test_ring0_and_ring1_ast_firewall_intact() -> None:
     hashes = verify_integrity(REPO_ROOT / "artifacts/ring0_sha256_manifest.json", repo_root=REPO_ROOT)
-    assert len(hashes) == 5
+    assert len(hashes) == len(RING0_PROTECTED_FILES)
     ast_rep = audit_ring1_tree(REPO_ROOT / "src/armstrong")
     assert ast_rep.passed, ast_rep.summary()

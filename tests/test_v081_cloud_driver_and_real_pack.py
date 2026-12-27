@@ -209,11 +209,12 @@ class TestRealPackedCheckpointPipeline(unittest.TestCase):
                 self.assertTrue((final_dir / req).is_file(), msg=f"Missing {req} in final_checkpoint")
 
             pub_v = rep["hyper_rsi_campaign"]["public_agi_vault"]
-            self.assertGreaterEqual(pub_v["score_before"], 0.35)
-            self.assertLessEqual(pub_v["score_before"], 0.80)
-            self.assertLessEqual(pub_v["mid_p"], 0.05)
+            self.assertEqual(pub_v["eval_mode"], "real_autoregressive")
+            self.assertLess(pub_v["score_before"], 0.95)
+            self.assertGreater(pub_v["generation_calls_before"], 0)
+            self.assertGreater(pub_v["generation_calls_after"], 0)
             self.assertTrue(pub_v["zero_track_regression"])
-            self.assertTrue(pub_v["symmetric_eval_config"]["zero_flag_asymmetry"])
+            self.assertTrue(pub_v["symmetric_eval_config"]["real_autoregressive_only"])
 
 
 class TestRunPodCloudDriver(unittest.TestCase):

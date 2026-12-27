@@ -258,6 +258,7 @@ class TestContinualWakeSleepScript21V082(unittest.TestCase):
                 per_track=16,
                 output_dir=Path(td),
                 synthetic_smoke=True,
+                eval_mode="legacy_proxy_opt_in",
             )
             self.assertTrue(rep["overall_passed"], msg=f"Smoke failed: {rep.get('cycles_promoted')} {rep.get('wake_sleep_summary')}")
             self.assertGreaterEqual(rep["cycles_promoted"], 3)

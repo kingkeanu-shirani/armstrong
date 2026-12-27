@@ -8,6 +8,7 @@ build/
 venv/
 artifacts/
 checkpoints/
+data/external_benchmarks_v1/
 masks/*.safetensors
 probes/*.jsonl
 .pytest_cache/

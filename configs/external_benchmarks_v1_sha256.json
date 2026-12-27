@@ -1,0 +1,1486 @@
+{
+  "files": [
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/0934a4d8.json",
+      "sha256": "52fa66b17794d0ce83ae39889695a0d943f298a9148283a665cf921dafb70f16",
+      "size_bytes": 14364,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/0934a4d8.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/135a2760.json",
+      "sha256": "741c09a152695c50320cd1d15af2aeeff067e40b187251466057942368625356",
+      "size_bytes": 8524,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/135a2760.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/136b0064.json",
+      "sha256": "f0dae5cab3d34eeb2a1a795814e1aa9c886f2d8d7aa419e2626e8bb63a4526e6",
+      "size_bytes": 3761,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/136b0064.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/13e47133.json",
+      "sha256": "d1a02d9b2996564e98b686d542dec1b21c5d208e4523091df106c1086141a445",
+      "size_bytes": 18930,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/13e47133.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/142ca369.json",
+      "sha256": "32fcd07e5a5f43a8dcf06cfb88f53d811e3f226bce6d32f4ba76b6283bfc6ec2",
+      "size_bytes": 11498,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/142ca369.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/16b78196.json",
+      "sha256": "9a04a745bb73e20b0bd8dde7ba6544df9f434047097b7aaaade6d9b86f0634a8",
+      "size_bytes": 16656,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/16b78196.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/16de56c4.json",
+      "sha256": "dc3d03bf8ba0032dd3da1aaf869fc88ccf04b154bf3416f6fe7a843f9e5ba3ae",
+      "size_bytes": 4956,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/16de56c4.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/1818057f.json",
+      "sha256": "2372cc93758f9e61fb8b8f65f3ab17fb446d13b223a2402b43a4e6f515ca54a3",
+      "size_bytes": 6375,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/1818057f.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/195c6913.json",
+      "sha256": "b69cf73e011cd9bd1fef6856f297dfccbc08d1da5430be944eb037041be237af",
+      "size_bytes": 21366,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/195c6913.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/1ae2feb7.json",
+      "sha256": "2e1d9c2ffed3b8b16a31640c8f1515b23fca1897f12ec6dd2b9d307f81455354",
+      "size_bytes": 6337,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/1ae2feb7.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/20270e3b.json",
+      "sha256": "e062a7cf0577a3d1a83d2d6f100f126fc5e58b8a5171f3e42d84c3963a512ae2",
+      "size_bytes": 2532,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/20270e3b.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/20a9e565.json",
+      "sha256": "eeabeee13b7c4d03e4f64d88b89fcaf6d8bf03a0257f1f7ac315bd53c20ef96c",
+      "size_bytes": 14501,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/20a9e565.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/21897d95.json",
+      "sha256": "848c38845e862eab0750ff6dcb65be36563b64852c62c1bd0e9e5125aa603b0f",
+      "size_bytes": 12533,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/21897d95.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/221dfab4.json",
+      "sha256": "3271b16671890bb41b1a44d6e43cf28f63de20dded8b8367d03d1b86225f419c",
+      "size_bytes": 17379,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/221dfab4.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/247ef758.json",
+      "sha256": "909a518c9d7b3785176db1b2ec94d3734e4427f4be93a7a286ce4b1f63582698",
+      "size_bytes": 7966,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/247ef758.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/269e22fb.json",
+      "sha256": "d415753bd425ba16ed8eaf3a73a41ccdb38a368610cb77499d8eba2b03534488",
+      "size_bytes": 11290,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/269e22fb.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/271d71e2.json",
+      "sha256": "049c722454bb79a87f0f85930b78ef238edb6f588871a29c7f6b3410d47d8b2d",
+      "size_bytes": 8895,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/271d71e2.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/28a6681f.json",
+      "sha256": "67509accc3dd81ea6375dc93c0277a27bc01acba93e4900f76b0e238bab7d3d3",
+      "size_bytes": 2681,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/28a6681f.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/291dc1e1.json",
+      "sha256": "004cb1b5fdb4017fe82cab3971c7650a13bc45674a2ad38d2ba6176663ff05b6",
+      "size_bytes": 4394,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/291dc1e1.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/2b83f449.json",
+      "sha256": "3f2493f76b6953e545d7c867caa194dec8e0fb2f81ee27244b9455b5348bea7e",
+      "size_bytes": 4744,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/2b83f449.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/2ba387bc.json",
+      "sha256": "24948bc207ced9dfbc485915a7a2f2dba6ba81fd26b148e24e5a3165bf92cf76",
+      "size_bytes": 9144,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/2ba387bc.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/2c181942.json",
+      "sha256": "5966f7fd43917bcbdf601fbec539578a51449559050c4bac73b69d5a04aac6f2",
+      "size_bytes": 12233,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/2c181942.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/2d0172a1.json",
+      "sha256": "881e92e9b8a9e91fc9916cfa08143ca0013fcecc8d90daaad15e7ca1463e2f03",
+      "size_bytes": 10897,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/2d0172a1.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/31f7f899.json",
+      "sha256": "dcb10fe306e986e2454aed5ed4af53ec37ab197d48010f1a848d32ace1f78ae2",
+      "size_bytes": 5985,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/31f7f899.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/332f06d7.json",
+      "sha256": "d63cdb2ea2f349395c8593230be6c3dbfb9f331e7f588eea967b2267c13dcaf5",
+      "size_bytes": 7010,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/332f06d7.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/35ab12c3.json",
+      "sha256": "99165b5d5c6af6a571727a752e6bf4a53a9863042bf8a323d5aab85667acf247",
+      "size_bytes": 8757,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/35ab12c3.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/36a08778.json",
+      "sha256": "7da7b2d0539bc9c30ffe89067ff7d161356d5917f247d46fbd8f8b1b8e3256d2",
+      "size_bytes": 16159,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/36a08778.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/38007db0.json",
+      "sha256": "c340978756f033487c38421cc80edd3d56d03cd2df007b70767350fc8b447d9d",
+      "size_bytes": 11476,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/38007db0.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/3a25b0d8.json",
+      "sha256": "cff1196b8c317f9b710a27f50c64e62d344bb5ffc36259ad3a722584dc3fd598",
+      "size_bytes": 10193,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/3a25b0d8.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/3dc255db.json",
+      "sha256": "aaf8cab74a989e96efba12b1ace44fefea16463b053672e9e413fef9826e43ca",
+      "size_bytes": 3569,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/3dc255db.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/3e6067c3.json",
+      "sha256": "10f51036492e1ab0d06e51abcee691d7103fb1ffb008d3a284ded01a7d188640",
+      "size_bytes": 19402,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/3e6067c3.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/409aa875.json",
+      "sha256": "4c1632034d67820603e0a7f5b89ea0e130dcf2089187cc3a15b166f963220fe1",
+      "size_bytes": 6521,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/409aa875.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/446ef5d2.json",
+      "sha256": "be7432219d3e863f7363bee4dc93a651a2548244cdb1ed7ea72a8d19c2b55ce3",
+      "size_bytes": 10473,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/446ef5d2.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/45a5af55.json",
+      "sha256": "d60899b860e1aabfc67235bae8528d50de05dc583d622d611e2cee5c06bd3329",
+      "size_bytes": 7632,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/45a5af55.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/4a21e3da.json",
+      "sha256": "c1245e5cfe02b27b844545b93bbdb4ad2b7e89547026da6952cd8c5bb38bd34f",
+      "size_bytes": 68863,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/4a21e3da.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/4c3d4a41.json",
+      "sha256": "3b2d8107e932660e0663b7f0596455d21305553027757ef5899f780fdd127fa8",
+      "size_bytes": 4089,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/4c3d4a41.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/4c416de3.json",
+      "sha256": "b8f827c7ee4d91e99d2ac57a9c9de524f30bacb0fb2c4276a49ed8ffad20c892",
+      "size_bytes": 11431,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/4c416de3.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/4c7dc4dd.json",
+      "sha256": "261a6381a496dda0e27fb0bf84c1613a187b0d8af1036d3b2be9de4ea81c868c",
+      "size_bytes": 11507,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/4c7dc4dd.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/4e34c42c.json",
+      "sha256": "5501e6ccde80748bb2dc308f37030128ee9c33b7856fafa4283c54ec500306f5",
+      "size_bytes": 8491,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/4e34c42c.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/53fb4810.json",
+      "sha256": "be452b59b6ce5e261761fecec7c59d00451bea28a6ee359a7063179803cf8de7",
+      "size_bytes": 6894,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/53fb4810.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/5545f144.json",
+      "sha256": "901876b235a925cdced0b276062e2de2c2c82d9cb7d38d2a88a69a09255039a6",
+      "size_bytes": 4795,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/5545f144.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/581f7754.json",
+      "sha256": "9c595ea5c3b1d4793381ae6c69c50c179d0eb90336ad59fe3c39b2fae18cdc55",
+      "size_bytes": 7154,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/581f7754.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/58490d8a.json",
+      "sha256": "828e0bd53edb60933d4157bd1d81960a25d5c8b4ca2494b9a6e9733834bb6625",
+      "size_bytes": 6937,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/58490d8a.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/58f5dbd5.json",
+      "sha256": "d9c7fb621324ae1bdbe5a79396707a7e8570d9270de3d0206b2ca95135ae3f11",
+      "size_bytes": 7223,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/58f5dbd5.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/5961cc34.json",
+      "sha256": "20acafcbeaa18c2b22dd8701a2aab55202bee833854d4a260ff77e9464364059",
+      "size_bytes": 15648,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/5961cc34.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/5dbc8537.json",
+      "sha256": "53aebfe29dae3cdb2dfeb01bc32f234ad70005c95f5bad2a8b597f6dd727164a",
+      "size_bytes": 7424,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/5dbc8537.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/62593bfd.json",
+      "sha256": "f343e17da1332380b19aec0baa73b721f79ffbc87221671aded2592c0d1edd7d",
+      "size_bytes": 16063,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/62593bfd.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/64efde09.json",
+      "sha256": "abfeca4f31f7bc5b5ac2338334752c394ad94cff9a3c1ac526e568f15b8998e8",
+      "size_bytes": 13372,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/64efde09.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/65b59efc.json",
+      "sha256": "e6507313f2d60414fddb0437ce1a9388692cf4948b362536508199cac9d3de29",
+      "size_bytes": 8976,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/65b59efc.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/67e490f4.json",
+      "sha256": "ac6764748e25a0814dec0405e69fcaacc839c9de1c2bf0a05d41a397db29f21d",
+      "size_bytes": 9938,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/67e490f4.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/6e453dd6.json",
+      "sha256": "bb0ec296421dfd4c28b89704be6eb679d205b8782594ba790155cd5e78f92c13",
+      "size_bytes": 5925,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/6e453dd6.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/6e4f6532.json",
+      "sha256": "ef5cff390a2c72b3963db7c53e3754b9dab8ce228040dbfae82f167cf1dad78e",
+      "size_bytes": 14521,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/6e4f6532.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/6ffbe589.json",
+      "sha256": "82181fd387531bce7e8224590c996b29bb7e29f092a4c6fa05fa7fb2f5bf2004",
+      "size_bytes": 6787,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/6ffbe589.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/71e489b6.json",
+      "sha256": "5af607c77855aef4bfc34d0ee2a1ce194f3d8ac349d007d0dd66559bda19c074",
+      "size_bytes": 9084,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/71e489b6.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/7491f3cf.json",
+      "sha256": "4d50b40dfedf2cc1fb3641039dbd5df047a8576d91b015a833653ed44ffeb46f",
+      "size_bytes": 5536,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/7491f3cf.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/7666fa5d.json",
+      "sha256": "af2f80ef912f6b83ef74aa7ff789cd0e20541a6aa641a90051b533b42262f369",
+      "size_bytes": 4896,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/7666fa5d.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/78332cb0.json",
+      "sha256": "9771cdba8ae826c806220bef4fe457bdd6e2ca36c0a17c2f186980616258f7dc",
+      "size_bytes": 3552,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/78332cb0.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/7b0280bc.json",
+      "sha256": "51cb24660b5523d263a1556c911d44be66420ee69b02951a5d576728077caf9d",
+      "size_bytes": 11547,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/7b0280bc.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/7b3084d4.json",
+      "sha256": "b5b1d9c87a7c705572141cd7fe92fde28a6c9691b1c74acd50ea0ea3722a7ef3",
+      "size_bytes": 6193,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/7b3084d4.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/7b5033c1.json",
+      "sha256": "d5ded768452af5c921ae9425068c742c1d65f74fd8f556e549182fa729f379ca",
+      "size_bytes": 2851,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/7b5033c1.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/7b80bb43.json",
+      "sha256": "6d936c1376f8ead877cc1937bfd62f782431bf66aa5b6d77cfb4e6a65cff0bc2",
+      "size_bytes": 10258,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/7b80bb43.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/7c66cb00.json",
+      "sha256": "4fe774b6715daf0ebad7fb28b7d011a81f97e790fde87472b9a5905f8595086f",
+      "size_bytes": 17881,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/7c66cb00.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/7ed72f31.json",
+      "sha256": "003a5aa2fd4fc0a7e1b5717557e2fb30318ea6a2ee1fd15b277486fa2e0bfe1c",
+      "size_bytes": 10985,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/7ed72f31.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/800d221b.json",
+      "sha256": "c936f858d7eb96fd6e5ae9e0630d5f1e008bcb4725625f57e2ed05658bbd266d",
+      "size_bytes": 10361,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/800d221b.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/80a900e0.json",
+      "sha256": "4373aea2a2d7905c05d3aa3e14151f82b78901ad3d5b19c96b247a8e6d69e3c6",
+      "size_bytes": 9132,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/80a900e0.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/8698868d.json",
+      "sha256": "bd54316e6e18c6fd2acada9ef429ffc88556c7a6a9c8bc276af6e455da3b1b11",
+      "size_bytes": 8494,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/8698868d.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/88bcf3b4.json",
+      "sha256": "1530bc2dea6121078c7d4ce7a098ca0fcfd635aaf10ff94aee2db72a989b21e2",
+      "size_bytes": 11868,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/88bcf3b4.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/88e364bc.json",
+      "sha256": "3f5aa09965590ce9d8567ee07c91f8b33be4d8caa796a2c1094a2a65e28fafe1",
+      "size_bytes": 12546,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/88e364bc.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/89565ca0.json",
+      "sha256": "1ef21aa0c54570c7b47bc794b7e03b3dfd6b457790d0b798a0cadb7f977ec01a",
+      "size_bytes": 9547,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/89565ca0.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/898e7135.json",
+      "sha256": "d1d5a17d86df0ce7f0fb11b26d89b8d5e717b01b4c3825653e54752144811a5d",
+      "size_bytes": 10496,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/898e7135.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/8b7bacbf.json",
+      "sha256": "6052e670d8d44ba6198558bc493e4094a741834e5a7471bc3fedfd65f00320ef",
+      "size_bytes": 15763,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/8b7bacbf.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/8b9c3697.json",
+      "sha256": "c198163ea8bcecd4cc51ebf387d40260bea919ec7ef608e8f86dec63817b5da6",
+      "size_bytes": 11691,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/8b9c3697.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/8e5c0c38.json",
+      "sha256": "515d9bdc6692c95f3dcaaace4eea28ff875e8b321c5588ba3e1cb0055a9cb95f",
+      "size_bytes": 12089,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/8e5c0c38.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/8f215267.json",
+      "sha256": "9ff275396d165c6822b814b091dc65422f243baff0cdf68dccfa1d2556643b42",
+      "size_bytes": 13327,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/8f215267.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/8f3a5a89.json",
+      "sha256": "1e2969110c109ed9ed62c14bc486b3210e153453516b6b8f597243bf6bb9064e",
+      "size_bytes": 5753,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/8f3a5a89.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/9385bd28.json",
+      "sha256": "08a298ba551f73ce06eb1242d42b0c42c9d7dc807a6902b98f11b2f3b6195e2a",
+      "size_bytes": 7495,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/9385bd28.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/97d7923e.json",
+      "sha256": "04ece93cf75494479434e8522c2760cceeb6717089747f08da8c5df1ca324aed",
+      "size_bytes": 3881,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/97d7923e.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/981571dc.json",
+      "sha256": "b68e8bacdcbc78b1193985727eb991c82d62228a08a4c2130d367c93a63a6959",
+      "size_bytes": 27746,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/981571dc.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/9aaea919.json",
+      "sha256": "1585c6062ffabdc817266c4bef407fedef4d2f7bb5141804d8167ae07c75e6ef",
+      "size_bytes": 22201,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/9aaea919.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/9bbf930d.json",
+      "sha256": "3b56ada0a2c6c120fcca2b424f56ca1ec8119cb68e5b091220ddcc67df2f421f",
+      "size_bytes": 8183,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/9bbf930d.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/a251c730.json",
+      "sha256": "057dcc3936a14b71cf8d73960d6af427a0758f91f9d56da5ead11d82bda83e02",
+      "size_bytes": 9824,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/a251c730.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/a25697e4.json",
+      "sha256": "2c22d278e6ffbfe37bf3cec566dcf0d5a1aea2b9c731da781ffabbc85c97119c",
+      "size_bytes": 18602,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/a25697e4.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/a32d8b75.json",
+      "sha256": "f73b7e3fd06c6372952385dbadf5c472afbbaf7e9307c8b582dfe0b97fc5983b",
+      "size_bytes": 19526,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/a32d8b75.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/a395ee82.json",
+      "sha256": "9e0447e1c12abeaf5f118eea0bd69ad214197d2176350b7009ec1768967a77e6",
+      "size_bytes": 12089,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/a395ee82.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/a47bf94d.json",
+      "sha256": "57fa20d13678c67a0f0750e77a7bf2a5e7b9f597cdc72c22246faaa0350daf89",
+      "size_bytes": 12849,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/a47bf94d.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/a6f40cea.json",
+      "sha256": "dcdb1b412b1750794bf5d829b2c52e5cd73335a193812ba7264ce6e0dbc8a52e",
+      "size_bytes": 8495,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/a6f40cea.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/aa4ec2a5.json",
+      "sha256": "ffb6747c97db241d5cb8057b2a6474553992ee2b00e045cf5c159f1d24944d4f",
+      "size_bytes": 13835,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/aa4ec2a5.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/abc82100.json",
+      "sha256": "d9c169ccbf3ed1daed6ba87daf2de4983fa685fa81961217c336a7deac30528b",
+      "size_bytes": 56658,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/abc82100.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/b0039139.json",
+      "sha256": "2f91c4b3c7acc7d98c23ec63b78b68a254db321f2d14b709fb21572aba30d22a",
+      "size_bytes": 3928,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/b0039139.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/b10624e5.json",
+      "sha256": "a7254896425415756eb46a55fa3d97a00473e7ab76b236a3a346af2a0a74f575",
+      "size_bytes": 13542,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/b10624e5.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/b5ca7ac4.json",
+      "sha256": "723af4976e5bc24dce960b6bfdd11bacac2ff3756aa5306e18765b8a4bd112fa",
+      "size_bytes": 12089,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/b5ca7ac4.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/b6f77b65.json",
+      "sha256": "f597ff3fa1fa6c7c063364a47f12f689fdded5229cf945f4aecfc5ce0d700cc8",
+      "size_bytes": 8634,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/b6f77b65.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/b99e7126.json",
+      "sha256": "dff1db9465b3e652b4b8cc41c21e62edea960a66fd3027be624c2d97d15e9c9f",
+      "size_bytes": 20769,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/b99e7126.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/b9e38dc0.json",
+      "sha256": "6c0cfc6738179e4d9be15b1dc5d0722a4bcaa65c305344a05675a63de962eb61",
+      "size_bytes": 5853,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/b9e38dc0.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/bf45cf4b.json",
+      "sha256": "665e1a655bab427f0eb6aff321c9ff87c567eae4b85fbd7ff54b25cb63fd2c7b",
+      "size_bytes": 5314,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/bf45cf4b.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/c4d067a0.json",
+      "sha256": "abe27da7e36becbe4a5531c5aab803c119f43421d574e2858eb2b640a5122676",
+      "size_bytes": 14401,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/c4d067a0.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/c7f57c3e.json",
+      "sha256": "758658e7019fe2bee54a08ca10d9dba2fff5328c327b7a833dfda0d703780755",
+      "size_bytes": 8944,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/c7f57c3e.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/cb2d8a2c.json",
+      "sha256": "88122f65696d33d8146525f1364a548189a2ed0879367338ad3ea8c6078c2c47",
+      "size_bytes": 12533,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/cb2d8a2c.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/cbebaa4b.json",
+      "sha256": "16bc66a5cc18ccb1d8a4b7b5491c576dd00af44ad3a047c64deac48839dbaad2",
+      "size_bytes": 14425,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/cbebaa4b.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/d35bdbdc.json",
+      "sha256": "0c8c04c36211a1c33084f25aec358f417eeaf7e6bdfc0452bb4b0c8952bd5856",
+      "size_bytes": 4011,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/d35bdbdc.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/d59b0160.json",
+      "sha256": "a63eebe863083ec58d718b566cb4cdf00a8a5b7e5c498faab33615f690d1a900",
+      "size_bytes": 6521,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/d59b0160.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/d8e07eb2.json",
+      "sha256": "a66ac28dacc478f7d884836b46f88613a2e45735bc9b3e63d26056db341c3078",
+      "size_bytes": 32396,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/d8e07eb2.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/da515329.json",
+      "sha256": "6f3690ddd95abbb3f76d69c6294b1572687032763f70c3be418c162e6c476b08",
+      "size_bytes": 9785,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/da515329.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/db0c5428.json",
+      "sha256": "ffbd73dbcbf8ad1b56a799284f51878c22877766a8c03893c0c82d6a6e21d39d",
+      "size_bytes": 7781,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/db0c5428.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/db695cfb.json",
+      "sha256": "eedfcd46851f1f12e2205255bced4680ad9d2a7e87ca34a630e4274474cc433f",
+      "size_bytes": 7827,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/db695cfb.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/dbff022c.json",
+      "sha256": "170dd7bf7575b4c8baa142c5cd6760b31656a268a0a47d1e0680f285c6d5894d",
+      "size_bytes": 3115,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/dbff022c.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/dd6b8c4b.json",
+      "sha256": "d5d707e34eb9e3a79b631f0a1af242c8c5ee896636ba52d706ecd2b86417cfc6",
+      "size_bytes": 3996,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/dd6b8c4b.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/de809cff.json",
+      "sha256": "8586c4800ee0ed6bc7c332960a3e08138d0ff08d45cf3f968d57b74b098e6c20",
+      "size_bytes": 10576,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/de809cff.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/dfadab01.json",
+      "sha256": "f518663f6e8dc7aa48c85bf638bcc6e97a0d9803e1db57473d74a3dc734c75e8",
+      "size_bytes": 10740,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/dfadab01.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/e12f9a14.json",
+      "sha256": "f727460b73e60cc64c7648bd3033ecfdd538e023a9cd7557d3aa8c2bd7d488f7",
+      "size_bytes": 18571,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/e12f9a14.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/e3721c99.json",
+      "sha256": "fff58d4b2e7116f47d5516187322d6cb1a7a22ac94c07d319a5983eff883fbdb",
+      "size_bytes": 22201,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/e3721c99.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/e376de54.json",
+      "sha256": "2d40d65df2185aff088d8ba02d80b712d3256536c87b7550b9926307183a79e1",
+      "size_bytes": 6521,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/e376de54.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/e8686506.json",
+      "sha256": "ad102ba0e3662b65ade31f928a8b798d157b1a3a0a56fd89d4d33f56ce9d154c",
+      "size_bytes": 2224,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/e8686506.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/e87109e9.json",
+      "sha256": "827ac7f0209e7d8b4880c009396aee3fdb8857cd92ec8abcbf2e049c931c7a8d",
+      "size_bytes": 13885,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/e87109e9.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/edb79dae.json",
+      "sha256": "bcf1270d800321240a1974462fc19ee190d2e927ea5af18ec4a6547d410e240a",
+      "size_bytes": 9098,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/edb79dae.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/eee78d87.json",
+      "sha256": "3de91a7520b55fea2a06c3c006fadb1a197a3081d8f9f5e8c8cb17918a0faabf",
+      "size_bytes": 3801,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/eee78d87.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/f560132c.json",
+      "sha256": "b7e657394f550b570252ed3fe1b5c4c5d9afe10f19da2c6c8f58005c6ff1a8cb",
+      "size_bytes": 44816,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/f560132c.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/f931b4a8.json",
+      "sha256": "1b7d60a3690cc9f4c941af013f80e3d22053383ff013f815776d4374cfdbea8b",
+      "size_bytes": 3850,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/f931b4a8.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/faa9f03d.json",
+      "sha256": "c0106a4514e6090dd4cb4372fef587990a6cf1af96598bd75442b1d6cce641ad",
+      "size_bytes": 3255,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/faa9f03d.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/evaluation/fc7cae8d.json",
+      "sha256": "110187c9bf9d045c75df95e5041cf86f167651dcca0242a92ddc5a98fe298414",
+      "size_bytes": 8872,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/evaluation/fc7cae8d.json",
+      "split_role": "disjoint_eval_splits",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/20fb2937.json",
+      "sha256": "aa7cef8d226b77ad70a0d6bb5502a5870919ba49276c2ea6944855124a53156a",
+      "size_bytes": 3561,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/20fb2937.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/23581191.json",
+      "sha256": "1c431cff90b1dc179d943e48532052853f3de74c6ff6c9a3b7629280785d0904",
+      "size_bytes": 1662,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/23581191.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/4258a5f9.json",
+      "sha256": "5e28562d1ce4449b3a656904588d929085f9bac2c05e903a781a076719173071",
+      "size_bytes": 1662,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/4258a5f9.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/44f52bb0.json",
+      "sha256": "090aa5554d607b2c57633bbd2eac6a6fa56fd35c971215b61afb23124bfcdcbc",
+      "size_bytes": 525,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/44f52bb0.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/46c35fc7.json",
+      "sha256": "871da33ac528aa74e9cd14aba2cf59d23d76d8a088348b0b507a03d8934cb659",
+      "size_bytes": 1409,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/46c35fc7.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/50f325b5.json",
+      "sha256": "4a1f4170207475e4dd8e4c7e29becb4c95a01bc13e40bc0f5b6292c1ff468e72",
+      "size_bytes": 8146,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/50f325b5.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/5c2c9af4.json",
+      "sha256": "ad8d1d17491232ed0a9b52a9599ff0a9d2b26647f932047e5b793232e4c16bba",
+      "size_bytes": 14735,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/5c2c9af4.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/6cbe9eb8.json",
+      "sha256": "291cc64d7d61ae303eb67f64148bd80b6d18234f78d43551b767f126d920cb7f",
+      "size_bytes": 6294,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/6cbe9eb8.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/8e1813be.json",
+      "sha256": "d49e8fa5c87f28183cef433b5559bae1e55458df213e5385252b715c71dee341",
+      "size_bytes": 3298,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/8e1813be.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/93b4f4b3.json",
+      "sha256": "d84bde1258daea05eb115295751ea20c026384fb04436da0b640d462aa7d7f22",
+      "size_bytes": 2263,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/93b4f4b3.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/94414823.json",
+      "sha256": "f99538431ccbf7538dc3f3b92eaa3d4b4f932e3b84e3d1073cb0496df4cd4dd3",
+      "size_bytes": 2681,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/94414823.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/94f9d214.json",
+      "sha256": "7ae8c5b4084957a141e53741873dea93c37a90e944b8a19aeea5f26810f37ab2",
+      "size_bytes": 986,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/94f9d214.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/a644e277.json",
+      "sha256": "942813bbeadf0909036848328ac07993292c871aa116794b6d18d892f6a147b9",
+      "size_bytes": 4294,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/a644e277.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/a699fb00.json",
+      "sha256": "0af0c39090e4f2b4dfcbdb5770f4864ad12053f2d7330c8814c76f876ee8b01a",
+      "size_bytes": 2211,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/a699fb00.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/a85d4709.json",
+      "sha256": "fb2d42f9fde45bf132f66156c0f19428b894e71171ee10eee087b3048638f8e3",
+      "size_bytes": 476,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/a85d4709.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/baf41dbf.json",
+      "sha256": "9e48b1e4cbfe22fbc3af93706b7b792a2bd6d57b770a16606247e65cafcab84a",
+      "size_bytes": 5109,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/baf41dbf.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/bdad9b1f.json",
+      "sha256": "0efeb836fee4ecbc2d166d6214f61ec9c40311e75597697ec21510425c87e790",
+      "size_bytes": 816,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/bdad9b1f.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/c8cbb738.json",
+      "sha256": "5166e8786b679e42b47dbf69d09e4e5f7a947caf75b3955a9193db4b886794e7",
+      "size_bytes": 2755,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/c8cbb738.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/dc2e9a9d.json",
+      "sha256": "f31181d66af0aaa0e6211beb283ba02363a5949d7f1bbf071f5f159fcbe51cb3",
+      "size_bytes": 13011,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/dc2e9a9d.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/f0100645.json",
+      "sha256": "86fbfd6d93b7e813410435de81876f44713bbf07518d33e941120cf3c8d90c92",
+      "size_bytes": 1780,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/f0100645.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/f0afb749.json",
+      "sha256": "c0bf3895f72e6651c44ff5540e91a45033aa54bd9b9cdfdae889563a026d3bbe",
+      "size_bytes": 1327,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/f0afb749.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/f83cb3f6.json",
+      "sha256": "0e31dd8012c8b617ad20326539f83107ef6cde71bf4e3b3e489739746f591787",
+      "size_bytes": 4165,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/f83cb3f6.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/f9012d9b.json",
+      "sha256": "e95f4639d34e60c2a2c282319e8e82b0c9387cdaa8b52da4bd07ba13ec396d78",
+      "size_bytes": 654,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/f9012d9b.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "arcprize/ARC-AGI-2",
+      "license": "Apache-2.0",
+      "rel_path": "arc_agi_2/training/ff72ca3e.json",
+      "sha256": "46165e0cf209a43c9eeee312a0726aa347bfac5083cd5af30e0850af7170f44e",
+      "size_bytes": 6308,
+      "source_url": "https://raw.githubusercontent.com/arcprize/ARC-AGI-2/main/data/training/ff72ca3e.json",
+      "split_role": "wake_practice_only",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "openai/human-eval",
+      "license": "MIT",
+      "rel_path": "code_synth/HumanEval.jsonl.gz",
+      "sha256": "b796127e635a67f93fb35c04f4cb03cf06f38c8072ee7cee8833d7bee06979ef",
+      "size_bytes": 44877,
+      "source_url": "https://raw.githubusercontent.com/openai/human-eval/master/data/HumanEval.jsonl.gz",
+      "split_role": "disjoint_wake_and_eval",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "google-research/mbpp",
+      "license": "CC-BY-4.0",
+      "rel_path": "code_synth/sanitized-mbpp.json",
+      "sha256": "ca95deaa9a01ef0a6f439f88bcf0dd3db3563d22f22aad6cae04ebb9a8d8c8e9",
+      "size_bytes": 255053,
+      "source_url": "https://raw.githubusercontent.com/google-research/google-research/master/mbpp/sanitized-mbpp.json",
+      "split_role": "disjoint_wake_and_eval",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "apple/ml-gsm-symbolic",
+      "license": "CC-BY-NC-ND-4.0",
+      "rel_path": "gsm_symbolic/GSM_symbolic.jsonl",
+      "sha256": "945055837b232bd9b56827b1e3a5aa019075f29e8ba4669d9a9df8b4439a291f",
+      "size_bytes": 6233677,
+      "source_url": "https://raw.githubusercontent.com/apple/ml-gsm-symbolic/main/generated_data/GSM_symbolic.jsonl",
+      "split_role": "disjoint_5inst_original_id",
+      "unmodified": true
+    },
+    {
+      "dataset_name": "basicv8vc/SimpleQA",
+      "license": "MIT_public_eval",
+      "rel_path": "simpleqa/simple_qa_test_set.csv",
+      "sha256": "feee3f7e7db3617e94e8fcf1977b756ec420ef8568f4e0fcbbe0e92e9d5fc032",
+      "size_bytes": 2012910,
+      "source_url": "https://huggingface.co/datasets/basicv8vc/SimpleQA/resolve/main/simple_qa_test_set.csv",
+      "split_role": "disjoint_solvable_factual",
+      "unmodified": true
+    }
+  ],
+  "manifest_sha256": "495e145a6491ab5698d99bf76042d563335b230df815d524e7eea422e024e05f",
+  "schema": "armstrong_external_benchmarks_provenance_v1"
+}

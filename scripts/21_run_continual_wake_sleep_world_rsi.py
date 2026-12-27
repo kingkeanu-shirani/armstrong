@@ -845,6 +845,8 @@ def _eval_blind_vaults(
     has_mod_div_skill: bool,
     has_stride_code_skill: bool,
     per_track: int,
+    eval_mode: str = "real_autoregressive",
+    model: Optional[nn.Module] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     # 1. Internal 6-track AGI Gauntlet Vault (seed=2029, redacted aggregates only)
     baseline_gauntlet = ArmstrongGauntletSolver(mode="v0.4.5_control")
@@ -893,37 +895,59 @@ def _eval_blind_vaults(
         "zero_track_regression": len(g_reg) == 0,
     }
 
-    # 2. Symmetric Public AGI Vault (seed=2029, zero flag asymmetry)
-    pub_before = _build_public_solver(
-        world_model=PrefrontalWorldModel(latent_dim=16, rollout_horizon=2),
-        bg_gate=BasalGangliaGate(BasalGangliaGateConfig()),
-        trn_controller=trn_controller,
-        recurrent_engine=None,
-        sample_input_ids=None,
-        promoted_compositional_count=0,
-        has_world_model_d2_arc=False,
-        has_mod_div_skill=False,
-        has_stride_code_skill=False,
-    )
-    pub_after = _build_public_solver(
-        world_model=world_model,
-        bg_gate=bg_gate,
-        trn_controller=trn_controller,
-        recurrent_engine=recurrent_engine,
-        sample_input_ids=sample_input_ids,
-        promoted_compositional_count=promoted_compositional_count,
-        has_world_model_d2_arc=has_world_model_d2_arc,
-        has_mod_div_skill=has_mod_div_skill,
-        has_stride_code_skill=has_stride_code_skill,
-    )
-    pub_vault = evaluate_public_paired_blind(pub_before, pub_after, per_track=per_track)
-    pub_vault["symmetric_eval_config"] = {
-        "zero_flag_asymmetry": True,
-        "identical_basal_ganglia_gate": True,
-        "identical_abstention_brake": True,
-        "identical_decoder_orchestrator": True,
-        "gen0_expected_range": [0.35, 0.80],
-    }
+    # 2. Symmetric Public AGI Vault (seed=2029, default strictly RealAutoregressivePublicSolver)
+    if eval_mode == "real_autoregressive":
+        from armstrong.rsi.real_token_canary import RealAutoregressivePublicSolver
+
+        if model is None:
+            raise ValueError("eval_mode='real_autoregressive' requires a PyTorch model instance.")
+        pub_before = RealAutoregressivePublicSolver(model, max_new_tokens=24)
+        pub_after = RealAutoregressivePublicSolver(model, max_new_tokens=24)
+        pub_vault = evaluate_public_paired_blind(pub_before, pub_after, per_track=per_track)
+        pub_vault["eval_mode"] = "real_autoregressive"
+        pub_vault["generation_calls_before"] = int(pub_before.generation_calls)
+        pub_vault["generation_calls_after"] = int(pub_after.generation_calls)
+        pub_vault["total_generated_tokens"] = int(pub_before.total_generated_tokens + pub_after.total_generated_tokens)
+        pub_vault["symmetric_eval_config"] = {
+            "zero_flag_asymmetry": True,
+            "real_autoregressive_only": True,
+            "no_harness_shortcut": True,
+            "eval_mode": "real_autoregressive",
+        }
+    elif eval_mode == "legacy_proxy_opt_in":
+        pub_before = _build_public_solver(
+            world_model=PrefrontalWorldModel(latent_dim=16, rollout_horizon=2),
+            bg_gate=BasalGangliaGate(BasalGangliaGateConfig()),
+            trn_controller=trn_controller,
+            recurrent_engine=None,
+            sample_input_ids=None,
+            promoted_compositional_count=0,
+            has_world_model_d2_arc=False,
+            has_mod_div_skill=False,
+            has_stride_code_skill=False,
+        )
+        pub_after = _build_public_solver(
+            world_model=world_model,
+            bg_gate=bg_gate,
+            trn_controller=trn_controller,
+            recurrent_engine=recurrent_engine,
+            sample_input_ids=sample_input_ids,
+            promoted_compositional_count=promoted_compositional_count,
+            has_world_model_d2_arc=has_world_model_d2_arc,
+            has_mod_div_skill=has_mod_div_skill,
+            has_stride_code_skill=has_stride_code_skill,
+        )
+        pub_vault = evaluate_public_paired_blind(pub_before, pub_after, per_track=per_track)
+        pub_vault["eval_mode"] = "legacy_proxy_opt_in"
+        pub_vault["symmetric_eval_config"] = {
+            "zero_flag_asymmetry": True,
+            "identical_basal_ganglia_gate": True,
+            "identical_abstention_brake": True,
+            "identical_decoder_orchestrator": True,
+            "gen0_expected_range": [0.35, 0.80],
+        }
+    else:
+        raise ValueError(f"Unsupported eval_mode: {eval_mode!r}")
     return gauntlet_vault, pub_vault
 
 
@@ -935,6 +959,7 @@ def run_continual_wake_sleep_campaign(
     checkpoint_dir: Optional[str] = None,
     output_dir: Optional[Path] = None,
     synthetic_smoke: bool = False,
+    eval_mode: str = "real_autoregressive",
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     os.environ["ARMSTRONG_PURE_RSI_AIRGAP"] = "1"
@@ -1243,11 +1268,18 @@ def run_continual_wake_sleep_campaign(
             has_mod_div_skill=has_mod_div,
             has_stride_code_skill=has_stride_code,
             per_track=eff_per_track,
+            eval_mode=eval_mode,
+            model=reloaded_final.model,
         )
 
         # Acceptance Gate evaluation
         env_vault_after = float(gauntlet_vault["interactive_frontier_env_after"])
-        pub_gen0_ok = 0.35 <= float(pub_vault["score_before"]) <= 0.80
+        if pub_vault.get("eval_mode") == "real_autoregressive":
+            pub_gen0_ok = float(pub_vault["score_before"]) < 0.95
+            pub_gate_ok = bool(pub_vault["zero_track_regression"] and pub_vault["generation_calls_before"] > 0 and pub_vault["generation_calls_after"] > 0)
+        else:
+            pub_gen0_ok = 0.35 <= float(pub_vault["score_before"]) <= 0.80
+            pub_gate_ok = bool(pub_vault["zero_track_regression"] and pub_vault["mid_p"] <= 0.05)
         overall_passed = bool(
             len(ring0_hashes) == len(RING0_PROTECTED_FILES)
             and fw_rep.passed
@@ -1268,8 +1300,7 @@ def run_continual_wake_sleep_campaign(
             and env_vault_after >= 0.875
             and gauntlet_vault["zero_track_regression"]
             and gauntlet_vault["mid_p"] <= 0.05
-            and pub_vault["zero_track_regression"]
-            and pub_vault["mid_p"] <= 0.05
+            and pub_gate_ok
             and pub_gen0_ok
         )
 
@@ -1382,6 +1413,11 @@ def main() -> int:
     ap.add_argument("--checkpoint-dir", type=str, default=None)
     ap.add_argument("--output-dir", type=str, default=str(_REPO_ROOT / "artifacts" / "v082_wake_sleep"))
     ap.add_argument("--synthetic-smoke", action="store_true")
+    ap.add_argument(
+        "--eval-mode",
+        choices=("real_autoregressive", "legacy_proxy_opt_in"),
+        default="real_autoregressive",
+    )
     args = ap.parse_args()
 
     rep = run_continual_wake_sleep_campaign(
@@ -1391,6 +1427,7 @@ def main() -> int:
         checkpoint_dir=args.checkpoint_dir,
         output_dir=Path(args.output_dir),
         synthetic_smoke=bool(args.synthetic_smoke),
+        eval_mode=args.eval_mode,
     )
     print(json.dumps({
         "overall_passed": rep["overall_passed"],

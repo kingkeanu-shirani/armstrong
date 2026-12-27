@@ -364,7 +364,7 @@ class TestHyperArchiveAndPublicBenchmarks(unittest.TestCase):
         # Ring-0 manifest includes public_agi_benchmarks.py and AST firewall passes
         self.assertIn("src/armstrong/rsi/public_agi_benchmarks.py", RING0_PROTECTED_FILES)
         digests = verify_integrity(REPO_ROOT / "artifacts" / "ring0_sha256_manifest.json", repo_root=REPO_ROOT)
-        self.assertEqual(len(digests), 5)
+        self.assertEqual(len(digests), len(RING0_PROTECTED_FILES))
         fw = audit_ring1_tree(REPO_ROOT / "src" / "armstrong")
         self.assertTrue(fw.passed, msg=fw.summary())
 
