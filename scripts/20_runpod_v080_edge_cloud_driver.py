@@ -1,26 +1,33 @@
 #!/usr/bin/env python3
 """
-Project Armstrong — Unattended RunPod v3.2 Edge Cloud Lifecycle Driver (v0.8.3).
+Project Armstrong — Unattended RunPod v3.2 Edge Cloud Lifecycle Driver (v0.8.4).
 
 Provides:
   1. Unified non-leaking credential resolution checking env vars,
      `~/.config/armstrong/cloud_secrets.env` (chmod 0600, strictly outside git),
      `~/.runpod/config.toml`, and `~/.cache/huggingface/token` (never logging secrets).
-  2. Live 80 GB Secure Cloud GPU fallback cascade (querying `runpodctl gpu list -o json`):
-       1st: "NVIDIA H100 PCIe" ($2.89/hr)
-       2nd: "NVIDIA H100 80GB HBM3" ($4.39/hr)
-       3rd: "NVIDIA A100-SXM4-80GB" ($2.19/hr; prefers US-MD-1 / US DCs)
-     enforcing a hard `< $6.00` runtime cost watchdog (`max_runtime_sec`).
+  2. Live 80 GB Secure Cloud GPU fallback cascade ranked by LIVE STOCK TIER FIRST
+     (`High` > `Medium` > `Low`, DC stock tier second, then cascade cost/locality order):
+       - "NVIDIA A100-SXM4-80GB" ($2.19/hr; prefers US-MD-1 near HF us-east-1)
+       - "NVIDIA H100 PCIe" ($2.89/hr)
+       - "NVIDIA H100 80GB HBM3" ($4.39/hr)
+     enforcing a hard `< $5.00` remaining runtime cost watchdog inside the `$6.00` ceiling.
   3. Hard `<= 1` GPU pod guard (`runpodctl pod list --all -o json == []` before create),
-     explicit `--image runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404` + `--wait --wait-timeout 10m`,
-     `wait_timeout`/`wait_interrupted` pod ID extraction from JSON error payloads, and
-     unconditional `try/finally` + `SIGTERM`/`SIGINT` `runpodctl pod delete` teardown.
-  4. Live OpenSSH/SCP `remote_runner` (`StrictHostKeyChecking=accept-new`, `BatchMode=yes`,
+     explicit `--template-id runpod-torch-v280` (with verified image fallback
+     `runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404`), `--ports 22/tcp`, `--ssh`,
+     `--cloud-type SECURE`, `--container-disk-in-gb 150` (`>= 140` GB), and
+     `--wait --wait-timeout 4m`, with multi-SKU retry (up to 2 distinct High/Medium-stock
+     80 GB attempts) that extracts & immediately deletes any stalled pod and verifies
+     `runpodctl pod list --all -o json == []` before retrying.
+  4. Overnight continuity fallback hook generating atomic Docs queue transitions:
+     if `TASK-20261225-02B` hits `FAILED_CLOUD_HALT` with `pod_deleted=true` and `0` active
+     pods, it still promotes `TASK-20261225-03` to `Status: PENDING` (`LOCAL_FALLBACK_MODE: true`).
+  5. Live OpenSSH/SCP `remote_runner` (`StrictHostKeyChecking=accept-new`, `BatchMode=yes`,
      `ServerAliveInterval=30`): uploads `git bundle`, pipes `HF_TOKEN` strictly via SSH stdin
      into a remote `chmod 0600` file outside logs/argv, executes Option A `scripts/18`,
      verifies `final_checkpoint <= 5.0 GB` decimal + HF private quota + `07_push_hf_checkpoint.py`
      + `list_repo_tree` physical byte verification, pulls `< 5 MB` reports, and deletes the pod.
-  5. Secret-leak scanner guaranteeing `SECRET_SCAN_CLEAN` on emitted logs and JSON reports.
+  6. Secret-leak scanner guaranteeing `SECRET_SCAN_CLEAN` on emitted logs and JSON reports.
 """
 
 from __future__ import annotations
@@ -44,16 +51,21 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SOURCE_REPO = "beyblado5/armstrong-18b-a3b-brodmann-v070-rsi"
 DEFAULT_TARGET_REPO = "beyblado5/armstrong-18b-a3b-brodmann-v080-edge-2p5b"
-DEFAULT_GPU_TYPE = "NVIDIA H100 PCIe"
+DEFAULT_GPU_TYPE = "NVIDIA A100-SXM4-80GB"
 DEFAULT_GPU_CASCADE: Tuple[Tuple[str, float], ...] = (
+    ("NVIDIA A100-SXM4-80GB", 2.19),
     ("NVIDIA H100 PCIe", 2.89),
     ("NVIDIA H100 80GB HBM3", 4.39),
-    ("NVIDIA A100-SXM4-80GB", 2.19),
 )
 DEFAULT_PREFERRED_DCS: Tuple[str, ...] = ("US-MD-1", "US-NE-1", "US-EAST-1", "US-KS-2", "US-MO-1", "US-WA-1", "US-GA-2")
+DEFAULT_RUNPOD_TEMPLATE_ID = "runpod-torch-v280"
 DEFAULT_RUNPOD_IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
-DEFAULT_WAIT_TIMEOUT = "10m"
+DEFAULT_RUNPOD_PORTS = "22/tcp"
+DEFAULT_WAIT_TIMEOUT = "4m"
 DEFAULT_RUNTIME_COST_CAP_USD = 6.00
+DEFAULT_REMAINING_COST_CAP_USD = 5.00
+DEFAULT_MAX_CREATE_ATTEMPTS = 2
+DEFAULT_MIN_CONTAINER_DISK_GB = 140
 DEFAULT_MAX_CHECKPOINT_GB = 5.30
 DEFAULT_MAX_CHECKPOINT_GB_DECIMAL = 5.00
 DEFAULT_HF_PRIVATE_QUOTA_GB = 100.0
@@ -61,6 +73,8 @@ DEFAULT_NVME_CACHE_DIR = "/tmp/hf_nvme"
 DEFAULT_NVME_GB = 150
 DEFAULT_MIN_THROUGHPUT_MB_S = 45.0
 DEFAULT_MAX_REPORT_BYTES = 5 * 1024 * 1024  # 5 MB strict bus hygiene
+DEFAULT_TASK_ID = "TASK-20261225-02B"
+DEFAULT_NEXT_TASK_ID = "TASK-20261225-03"
 
 _GIB = float(1024 ** 3)
 _GB_DEC = 1_000_000_000.0
@@ -428,6 +442,159 @@ def extract_pod_id_from_payload(stdout: str, stderr: str = "") -> str:
     return ""
 
 
+def parse_duration_sec(duration_str: str) -> int:
+    """Parses Go-style duration strings (e.g. '4m', '90s', '1h', '4m30s') into integer seconds."""
+    txt = str(duration_str or "").strip().lower()
+    if not txt:
+        return 240
+    if txt.isdigit():
+        return max(1, int(txt))
+    matches = re.findall(r"(\d+)\s*([hms])", txt)
+    if not matches:
+        raise ValueError(f"Unsupported wait-timeout duration string: {duration_str!r}")
+    mult = {"h": 3600, "m": 60, "s": 1}
+    total = sum(int(val) * mult[unit] for val, unit in matches)
+    return max(1, total)
+
+
+def is_retryable_pod_create_failure(stdout: str, stderr: str = "") -> bool:
+    """Returns True when a failed pod create indicates a transient host/port/wait_timeout stall."""
+    blob = f"{stderr or ''}\n{stdout or ''}".lower()
+    if "wait_interrupted" in blob:
+        return False
+    retry_markers = (
+        "wait_timeout",
+        "ssh port not allocated",
+        "waiting for ssh",
+        "port allocation",
+        "port-allocation",
+        "no longer available",
+        "not enough free",
+        "insufficient",
+        "supply",
+        "out of capacity",
+    )
+    return any(m in blob for m in retry_markers)
+
+
+def build_pod_create_cmd(
+    *,
+    gpu_id: str,
+    template_id: Optional[str] = DEFAULT_RUNPOD_TEMPLATE_ID,
+    image: str = DEFAULT_RUNPOD_IMAGE,
+    ports: str = DEFAULT_RUNPOD_PORTS,
+    container_disk_gb: int = DEFAULT_NVME_GB,
+    wait_timeout: str = DEFAULT_WAIT_TIMEOUT,
+    preferred_dc: Optional[str] = None,
+    pod_name: str = "armstrong-v080-edge",
+) -> List[str]:
+    """
+    Constructs a verified `runpodctl` v3.2 `pod create` argv guaranteed to expose
+    TCP port 22 on Secure Cloud with >= 140 GB NVMe container disk and fast `--wait-timeout`.
+    Uses `--template-id` (e.g. `runpod-torch-v280`) when supplied, falling back to `--image`.
+    """
+    disk_gb = int(container_disk_gb)
+    if disk_gb < DEFAULT_MIN_CONTAINER_DISK_GB:
+        raise ValueError(
+            f"container_disk_gb={disk_gb} is below minimum {DEFAULT_MIN_CONTAINER_DISK_GB} GB "
+            "required for 42.7 GiB v070-rsi pull + 4.5 GB packed export + cache."
+        )
+    eff_ports = (ports or DEFAULT_RUNPOD_PORTS).strip()
+    if "22/tcp" not in {p.strip().lower() for p in eff_ports.split(",") if p.strip()}:
+        raise ValueError(f"ports={eff_ports!r} must include '22/tcp' for guaranteed public SSH allocation.")
+    # Validate duration format eagerly
+    parse_duration_sec(wait_timeout)
+
+    cmd = [
+        "pod", "create",
+        "--name", pod_name,
+        "--gpu-id", gpu_id,
+        "--gpu-count", "1",
+    ]
+    eff_tpl = (template_id or "").strip()
+    if eff_tpl:
+        cmd.extend(["--template-id", eff_tpl])
+    else:
+        eff_img = (image or DEFAULT_RUNPOD_IMAGE).strip()
+        cmd.extend(["--image", eff_img])
+    cmd.extend([
+        "--container-disk-in-gb", str(disk_gb),
+        "--cloud-type", "SECURE",
+        "--ports", eff_ports,
+        "--ssh",
+        "--wait",
+        "--wait-timeout", wait_timeout,
+        "-o", "json",
+    ])
+    if preferred_dc:
+        cmd.extend(["--data-center-ids", str(preferred_dc)])
+    return cmd
+
+
+def build_queue_continuity_plan(
+    *,
+    task_id: str,
+    status: str,
+    pod_deleted: bool,
+    remaining_pods: int,
+    commit_sha: str = "",
+    reason: str = "",
+    timestamp_utc: Optional[str] = None,
+    next_task_id: str = DEFAULT_NEXT_TASK_ID,
+) -> Dict[str, Any]:
+    """
+    Computes the unattended Armstrong_Task_Queue status transition plan after a cloud run.
+
+    Safety invariants:
+      - NEVER reset a failed paid cloud task to `Status: PENDING`.
+      - NEVER promote the next wave if `pod_deleted` is False or `remaining_pods > 0`.
+      - If `TASK-20261225-02B` hits `FAILED_CLOUD_HALT` with `pod_deleted=true` and `0` active pods
+        after exhausting its cloud SKU attempts, STILL promote `TASK-20261225-03` to `PENDING`
+        with `LOCAL_FALLBACK_MODE: true` so local Waves 03 -> 07 continue uninterrupted ($0.00 spend).
+    """
+    ts = timestamp_utc or utc_now_iso()
+    safe_zero_pods = bool(pod_deleted and int(remaining_pods) == 0)
+    if not safe_zero_pods:
+        return {
+            "task_id": task_id,
+            "task_status": f"FAILED_CLOUD_HALT (unsafe_active_pod, pod_deleted={str(bool(pod_deleted)).lower()}, remaining_pods={int(remaining_pods)}, {ts})",
+            "promote_next_task": False,
+            "next_task_id": next_task_id,
+            "next_task_status": None,
+            "local_fallback_mode": False,
+            "halt_unsafe_active_pod": True,
+        }
+
+    if status == "COMPLETED":
+        sha_lbl = commit_sha or "uncommitted"
+        return {
+            "task_id": task_id,
+            "task_status": f"COMPLETED ({sha_lbl}, {ts})",
+            "promote_next_task": True,
+            "next_task_id": next_task_id,
+            "next_task_status": f"PENDING (promoted after {task_id} COMPLETED at {ts}; pod_deleted=true, remaining_pods=0)",
+            "local_fallback_mode": False,
+            "halt_unsafe_active_pod": False,
+        }
+
+    # FAILED_CLOUD_HALT with verified 0 remaining pods
+    short_reason = re.sub(r"\s+", " ", (reason or "cloud_failure").strip())[:160]
+    allow_local_fallback = task_id == "TASK-20261225-02B"
+    return {
+        "task_id": task_id,
+        "task_status": f"FAILED_CLOUD_HALT ({short_reason}, pod_deleted=true, {ts})",
+        "promote_next_task": allow_local_fallback,
+        "next_task_id": next_task_id,
+        "next_task_status": (
+            f"PENDING (LOCAL_FALLBACK_MODE: true; auto-promoted after {task_id} FAILED_CLOUD_HALT with pod_deleted=true and 0 active pods at {ts})"
+            if allow_local_fallback
+            else None
+        ),
+        "local_fallback_mode": allow_local_fallback,
+        "halt_unsafe_active_pod": False,
+    }
+
+
 def select_gpu_cascade_candidates(
     runpod_cli: Callable[..., Any],
     env: Optional[Mapping[str, str]],
@@ -435,11 +602,14 @@ def select_gpu_cascade_candidates(
     gpu_cascade: Sequence[Tuple[str, float]] = DEFAULT_GPU_CASCADE,
     preferred_dcs: Sequence[str] = DEFAULT_PREFERRED_DCS,
     cost_cap_usd: float = DEFAULT_RUNTIME_COST_CAP_USD,
+    remaining_cost_cap_usd: float = DEFAULT_REMAINING_COST_CAP_USD,
 ) -> List[Dict[str, Any]]:
     """
     Queries live Secure Cloud stock via `runpodctl gpu list -o json` and returns ordered
-    available candidates matching `gpu_cascade` (with preferred US data center and hard
-    `< cost_cap_usd` runtime watchdog seconds).
+    available candidates ranked by LIVE STOCK TIER FIRST (`High` > `Medium` > `Low`),
+    then best available DC stock tier, then `gpu_cascade` order (preferring `A100-SXM4-80GB`
+    `$2.19/hr` in `US-MD-1` near HF `us-east-1`, `H100 PCIe`, and `H100 80GB HBM3` ahead of
+    any `Low`-stock SKU). Runtime watchdog enforces `min(remaining_cost_cap_usd, cost_cap_usd)`.
     """
     res = runpod_cli(["gpu", "list", "-o", "json"], env=env)
     rc = int(getattr(res, "returncode", 1))
@@ -458,15 +628,17 @@ def select_gpu_cascade_candidates(
         if isinstance(item, dict) and item.get("gpuId")
     }
     pref_rank = {dc: idx for idx, dc in enumerate(preferred_dcs)}
-    selected: List[Dict[str, Any]] = []
-    for gpu_id, fallback_rate in gpu_cascade:
+    eff_cap_usd = min(float(cost_cap_usd), float(remaining_cost_cap_usd))
+    selected_with_key: List[Tuple[Tuple[int, int, int, int], Dict[str, Any]]] = []
+    for cascade_idx, (gpu_id, fallback_rate) in enumerate(gpu_cascade):
         entry = by_id.get(gpu_id)
         if entry is None:
             continue
         if not bool(entry.get("available", False)) or not bool(entry.get("secureCloud", False)):
             continue
         stock = str(entry.get("stockStatus", ""))
-        if _STOCK_RANK.get(stock, 0) <= 0:
+        global_rank = _STOCK_RANK.get(stock, 0)
+        if global_rank <= 0:
             continue
         rate = float(entry.get("securePricePerHr") or fallback_rate)
         dcs = [
@@ -474,6 +646,9 @@ def select_gpu_cascade_candidates(
             if isinstance(d, dict) and _STOCK_RANK.get(str(d.get("stockStatus", "")), 0) > 0
         ]
         chosen_dc: Optional[str] = None
+        chosen_dc_stock = "unknown"
+        dc_rank = 0
+        dc_pref = 999
         if dcs:
             dcs_sorted = sorted(
                 dcs,
@@ -484,16 +659,25 @@ def select_gpu_cascade_candidates(
                 ),
             )
             chosen_dc = str(dcs_sorted[0].get("dataCenterId") or "") or None
-        max_runtime_sec = max(60, int(math.floor((float(cost_cap_usd) / max(rate, 0.01)) * 3600.0)))
-        selected.append({
+            chosen_dc_stock = str(dcs_sorted[0].get("stockStatus", "unknown"))
+            dc_rank = _STOCK_RANK.get(chosen_dc_stock, 0)
+            dc_pref = pref_rank.get(chosen_dc or "", 999)
+        max_runtime_sec = max(60, int(math.floor((eff_cap_usd / max(rate, 0.01)) * 3600.0)))
+        cand_obj = {
             "gpu_id": gpu_id,
             "stock_status": stock,
+            "dc_stock_status": chosen_dc_stock,
             "secure_usd_hr": round(rate, 4),
             "preferred_dc": chosen_dc,
             "max_runtime_sec": max_runtime_sec,
             "cost_cap_usd": float(cost_cap_usd),
-        })
-    return selected
+            "remaining_cost_cap_usd": round(eff_cap_usd, 4),
+        }
+        # Rank strictly by global stock tier FIRST, DC stock tier SECOND, cascade order THIRD, DC locality FOURTH
+        sort_key = (-global_rank, -dc_rank, cascade_idx, dc_pref)
+        selected_with_key.append((sort_key, cand_obj))
+    selected_with_key.sort(key=lambda pair: pair[0])
+    return [obj for _k, obj in selected_with_key]
 
 
 def parse_ssh_info_payload(payload_text: str) -> Dict[str, Any]:
@@ -606,7 +790,7 @@ def build_remote_execution_script(
             f"--checkpoint-dir /tmp/armstrong_v080_out/final_checkpoint "
             f"--repo-id '{target_repo}' "
             f"--private --enable-hf-transfer "
-            f"--commit-message 'Upload Armstrong v0.8.3 Option A bit-packed {pack_format} edge brain'",
+            f"--commit-message 'Upload Armstrong v0.8.4 Option A bit-packed {pack_format} edge brain'",
         ]
     )
 
@@ -741,12 +925,19 @@ def run_cloud_driver(
     gpu_type: str = DEFAULT_GPU_TYPE,
     gpu_cascade: Optional[Sequence[Tuple[str, float]]] = None,
     enable_cascade: bool = True,
+    template_id: Optional[str] = DEFAULT_RUNPOD_TEMPLATE_ID,
     image: str = DEFAULT_RUNPOD_IMAGE,
+    ports: str = DEFAULT_RUNPOD_PORTS,
+    container_disk_gb: int = DEFAULT_NVME_GB,
     wait_timeout: str = DEFAULT_WAIT_TIMEOUT,
     cost_cap_usd: float = DEFAULT_RUNTIME_COST_CAP_USD,
+    remaining_cost_cap_usd: float = DEFAULT_REMAINING_COST_CAP_USD,
+    max_create_attempts: int = DEFAULT_MAX_CREATE_ATTEMPTS,
     max_checkpoint_gb: float = DEFAULT_MAX_CHECKPOINT_GB,
     quota_gb: float = DEFAULT_HF_PRIVATE_QUOTA_GB,
     use_decimal_gb: bool = False,
+    task_id: str = DEFAULT_TASK_ID,
+    next_task_id: str = DEFAULT_NEXT_TASK_ID,
     output_dir: Path = _REPO_ROOT / "artifacts" / "v080_h100_edge",
     dry_run: bool = False,
     runpod_cli: Optional[Callable[..., Any]] = None,
@@ -757,9 +948,15 @@ def run_cloud_driver(
     home_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    Executes the full guarded RunPod v3.2 lifecycle with live 80 GB GPU fallback cascade,
-    explicit `--image` + `--wait`, `wait_timeout` pod ID extraction, and unconditional
-    `try/finally` + signal pod deletion so zero orphaned paid GPU pods can survive.
+    Executes the full guarded RunPod v3.2 lifecycle with:
+      - `--template-id runpod-torch-v280` (verified `--image` fallback), `--ports 22/tcp`,
+        `--ssh`, `--cloud-type SECURE`, `--container-disk-in-gb >= 140`, `--wait --wait-timeout 4m`.
+      - Live 80 GB Secure Cloud GPU ranking by stock tier FIRST (`High` > `Medium` > `Low`).
+      - Multi-SKU retry (up to `max_create_attempts=2` distinct High/Medium-stock SKUs) that
+        immediately deletes any stalled pod and verifies `pod list == []` before retrying.
+      - `< $5.00` remaining runtime cost watchdog inside the `$6.00` campaign ceiling.
+      - Overnight continuity fallback hook promoting `TASK-20261225-03` (`LOCAL_FALLBACK_MODE: true`)
+        even if `TASK-20261225-02B` halts cleanly with `pod_deleted=true` and `0` active pods.
     """
     t0 = time.perf_counter()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -767,6 +964,8 @@ def run_cloud_driver(
     secrets_to_scrub = [creds.get("_runpod_api_key", ""), creds.get("_hf_token", "")]
     public_creds = {k: v for k, v in creds.items() if not k.startswith("_")}
     unit = _GB_DEC if use_decimal_gb else _GIB
+    eff_remaining_cap = min(float(cost_cap_usd), float(remaining_cost_cap_usd))
+    eff_max_attempts = max(1, int(max_create_attempts))
 
     eff_cascade: List[Tuple[str, float]] = (
         list(gpu_cascade)
@@ -780,6 +979,16 @@ def run_cloud_driver(
     elif gpu_type and not enable_cascade:
         eff_cascade = [(gpu_type, dict(DEFAULT_GPU_CASCADE).get(gpu_type, 4.39))]
 
+    # Validate pod-create flags eagerly (disk >= 140 GB, 22/tcp present, valid duration)
+    preview_cmd = build_pod_create_cmd(
+        gpu_id=eff_cascade[0][0],
+        template_id=template_id,
+        image=image,
+        ports=ports,
+        container_disk_gb=container_disk_gb,
+        wait_timeout=wait_timeout,
+    )
+
     remote_script = build_remote_execution_script(
         source_repo=source_repo,
         target_repo=target_repo,
@@ -791,8 +1000,16 @@ def run_cloud_driver(
     )
 
     if dry_run:
+        cont_preview = build_queue_continuity_plan(
+            task_id=task_id,
+            status="FAILED_CLOUD_HALT",
+            pod_deleted=True,
+            remaining_pods=0,
+            reason="dry_run_preview",
+            next_task_id=next_task_id,
+        )
         report: Dict[str, Any] = {
-            "schema": "armstrong_v083_cloud_driver_v2",
+            "schema": "armstrong_v084_cloud_driver_v3",
             "timestamp_utc": utc_now_iso(),
             "mode": "dry_run",
             "source_repo": source_repo,
@@ -801,14 +1018,21 @@ def run_cloud_driver(
             "pack_profile": pack_profile,
             "gpu_type": gpu_type,
             "gpu_cascade": [{"gpu_id": g, "secure_usd_hr": r} for g, r in eff_cascade],
+            "template_id": (template_id or "").strip() or None,
             "image": image,
+            "ports": ports,
+            "container_disk_gb": int(container_disk_gb),
             "wait_timeout": wait_timeout,
             "cost_cap_usd": float(cost_cap_usd),
+            "remaining_cost_cap_usd": round(eff_remaining_cap, 4),
+            "max_create_attempts": eff_max_attempts,
+            "pod_create_cmd_preview": preview_cmd,
+            "queue_continuity_preview": cont_preview,
             "max_checkpoint_gb": float(max_checkpoint_gb),
             "quota_gb": float(quota_gb),
             "use_decimal_gb": bool(use_decimal_gb),
             "nvme_cache_dir": DEFAULT_NVME_CACHE_DIR,
-            "nvme_gb": DEFAULT_NVME_GB,
+            "nvme_gb": int(container_disk_gb),
             "min_throughput_mb_s": DEFAULT_MIN_THROUGHPUT_MB_S,
             "credentials": public_creds,
             "pods_provisioned": 0,
@@ -855,22 +1079,31 @@ def run_cloud_driver(
     if existing_pods:
         raise RuntimeError(f"Hard <=1 pod guard blocked provisioning: {len(existing_pods)} existing pod(s) active.")
 
-    # Select live available GPU candidate(s) from catalog (fall back to eff_cascade if mock omits gpu list)
-    candidates = select_gpu_cascade_candidates(rp, sub_env, gpu_cascade=eff_cascade, cost_cap_usd=cost_cap_usd)
+    # Select live available GPU candidate(s) ranked strictly by stock tier FIRST
+    candidates = select_gpu_cascade_candidates(
+        rp,
+        sub_env,
+        gpu_cascade=eff_cascade,
+        cost_cap_usd=cost_cap_usd,
+        remaining_cost_cap_usd=eff_remaining_cap,
+    )
     if not candidates:
         candidates = [
             {
                 "gpu_id": g,
                 "stock_status": "unknown",
+                "dc_stock_status": "unknown",
                 "secure_usd_hr": r,
                 "preferred_dc": None,
-                "max_runtime_sec": max(60, int(math.floor((float(cost_cap_usd) / max(r, 0.01)) * 3600.0))),
+                "max_runtime_sec": max(60, int(math.floor((eff_remaining_cap / max(r, 0.01)) * 3600.0))),
                 "cost_cap_usd": float(cost_cap_usd),
+                "remaining_cost_cap_usd": round(eff_remaining_cap, 4),
             }
             for g, r in eff_cascade
         ]
 
     pod_id: Optional[str] = None
+    pods_provisioned = 0
     selected_candidate: Optional[Dict[str, Any]] = None
     pod_deleted = False
     delete_attempts = 0
@@ -879,21 +1112,29 @@ def run_cloud_driver(
     hf_verify: Optional[Dict[str, Any]] = None
     error_msg: Optional[str] = None
     create_attempts: List[Dict[str, Any]] = []
+    est_stalled_spend_usd = 0.0
+    wait_timeout_sec = parse_duration_sec(wait_timeout)
 
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     prev_sigint = signal.getsignal(signal.SIGINT)
 
-    def _teardown_pod() -> None:
-        nonlocal pod_deleted, delete_attempts, remaining_pods
-        if not pod_id or pod_deleted:
-            return
+    def _delete_specific_pod(target_pod_id: str) -> Tuple[bool, List[Dict[str, Any]]]:
+        nonlocal delete_attempts
         delete_attempts += 1
         try:
-            rp(["pod", "delete", pod_id], env=sub_env)
-            remaining_pods = _list_all_pods(rp, sub_env)
-            pod_deleted = len(remaining_pods) == 0
+            rp(["pod", "delete", target_pod_id], env=sub_env)
+            rem = _list_all_pods(rp, sub_env)
+            return len(rem) == 0, rem
         except Exception:
-            pod_deleted = False
+            return False, [{"id": target_pod_id, "state": "delete_unverified"}]
+
+    def _teardown_pod() -> None:
+        nonlocal pod_deleted, remaining_pods
+        if not pod_id or pod_deleted:
+            return
+        ok, rem = _delete_specific_pod(pod_id)
+        remaining_pods = rem
+        pod_deleted = ok
 
     def _handle_term(signum: int, _frame: Any) -> None:
         _teardown_pod()
@@ -903,51 +1144,119 @@ def run_cloud_driver(
     signal.signal(signal.SIGINT, _handle_term)
     try:
         last_create_err = ""
+        attempted_gpus: set[str] = set()
+        attempts_with_pod_or_retry = 0
         for cand in candidates:
-            create_cmd = [
-                "pod", "create",
-                "--name", "armstrong-v080-edge",
-                "--gpu-id", cand["gpu_id"],
-                "--gpu-count", "1",
-                "--image", image,
-                "--container-disk-in-gb", str(DEFAULT_NVME_GB),
-                "--cloud-type", "SECURE",
-                "--ssh",
-                "--wait",
-                "--wait-timeout", wait_timeout,
-                "-o", "json",
-            ]
-            if cand.get("preferred_dc"):
-                create_cmd.extend(["--data-center-ids", str(cand["preferred_dc"])])
+            gpu_id = str(cand["gpu_id"])
+            if gpu_id in attempted_gpus:
+                continue
+            if attempts_with_pod_or_retry >= eff_max_attempts:
+                break
+            # Enforce High/Medium-stock eligibility on retry attempt #2+
+            if attempts_with_pod_or_retry >= 1 and cand.get("stock_status") not in {"High", "Medium", "unknown"}:
+                create_attempts.append({
+                    "gpu_id": gpu_id,
+                    "stock_status": cand.get("stock_status"),
+                    "preferred_dc": cand.get("preferred_dc"),
+                    "skipped_reason": "low_stock_not_eligible_for_retry",
+                })
+                continue
+
+            remaining_budget = max(0.0, eff_remaining_cap - est_stalled_spend_usd)
+            rate = float(cand.get("secure_usd_hr") or 4.39)
+            cand_max_runtime_sec = max(60, int(math.floor((remaining_budget / max(rate, 0.01)) * 3600.0)))
+            if remaining_budget < 0.25:
+                last_create_err = f"Remaining budget watchdog exhausted (${remaining_budget:.4f} < $0.25)."
+                break
+
+            cand_eff = dict(cand)
+            cand_eff["remaining_cost_cap_usd"] = round(remaining_budget, 4)
+            cand_eff["max_runtime_sec"] = cand_max_runtime_sec
+
+            create_cmd = build_pod_create_cmd(
+                gpu_id=gpu_id,
+                template_id=template_id,
+                image=image,
+                ports=ports,
+                container_disk_gb=container_disk_gb,
+                wait_timeout=wait_timeout,
+                preferred_dc=cand.get("preferred_dc"),
+            )
+            attempted_gpus.add(gpu_id)
+            attempts_with_pod_or_retry += 1
+            t_attempt = time.perf_counter()
             create_res = rp(create_cmd, env=sub_env)
+            attempt_elapsed = time.perf_counter() - t_attempt
             rc = int(getattr(create_res, "returncode", 1))
             c_out = str(getattr(create_res, "stdout", "") or "")
             c_err = str(getattr(create_res, "stderr", "") or "")
             extracted_id = extract_pod_id_from_payload(c_out, c_err)
-            create_attempts.append({"gpu_id": cand["gpu_id"], "preferred_dc": cand.get("preferred_dc"), "rc": rc, "pod_id_seen": bool(extracted_id)})
+            if extracted_id:
+                pods_provisioned += 1
+
+            attempt_rec: Dict[str, Any] = {
+                "attempt_index": attempts_with_pod_or_retry,
+                "gpu_id": gpu_id,
+                "stock_status": cand.get("stock_status"),
+                "dc_stock_status": cand.get("dc_stock_status"),
+                "preferred_dc": cand.get("preferred_dc"),
+                "template_id": (template_id or "").strip() or None,
+                "ports": ports,
+                "container_disk_gb": int(container_disk_gb),
+                "wait_timeout": wait_timeout,
+                "rc": rc,
+                "pod_id": extracted_id or None,
+                "pod_id_seen": bool(extracted_id),
+                "attempt_elapsed_sec": round(attempt_elapsed, 3),
+                "deleted": False,
+                "remaining_pods_after_delete": None,
+            }
 
             if rc != 0:
                 last_create_err = c_err[:240] or c_out[:240]
                 if extracted_id:
                     # CRITICAL runpodctl v3.2 behavior: wait_timeout / wait_interrupted keeps the pod!
-                    # NEVER provision a second pod; record pod_id so finally deletes it immediately.
+                    # Immediately delete stalled pod and verify 0 active pods before any retry.
                     pod_id = extracted_id
-                    selected_candidate = cand
+                    selected_candidate = cand_eff
+                    del_ok, rem_after = _delete_specific_pod(extracted_id)
+                    remaining_pods = rem_after
+                    attempt_rec["deleted"] = del_ok
+                    attempt_rec["remaining_pods_after_delete"] = len(rem_after)
+                    create_attempts.append(attempt_rec)
+                    est_stalled_spend_usd += (min(max(attempt_elapsed, 0.0), float(wait_timeout_sec)) * rate) / 3600.0
+
+                    if not del_ok:
+                        pod_deleted = False
+                        raise RuntimeError(
+                            f"Stalled pod_id={extracted_id} delete verification failed (remaining={len(rem_after)}); "
+                            f"halting immediately without retry: {last_create_err}"
+                        )
+                    pod_deleted = True
+                    # Clear active pod_id only after verified deletion; retry SKU #2 if retryable & budget remains
+                    retryable = is_retryable_pod_create_failure(c_out, c_err)
+                    if retryable and attempts_with_pod_or_retry < eff_max_attempts:
+                        pod_id = None
+                        continue
                     raise RuntimeError(
-                        f"runpodctl pod create --wait failed with kept pod_id={pod_id} "
-                        f"({cand['gpu_id']}): {last_create_err}"
+                        f"runpodctl pod create --wait failed with deleted stalled pod_id={extracted_id} "
+                        f"({gpu_id}, attempts={attempts_with_pod_or_retry}): {last_create_err}"
                     )
+                create_attempts.append(attempt_rec)
                 continue
 
             if not extracted_id:
                 last_create_err = "runpodctl pod create returned empty pod ID."
+                create_attempts.append(attempt_rec)
                 continue
+            create_attempts.append(attempt_rec)
             pod_id = extracted_id
-            selected_candidate = cand
+            pod_deleted = False
+            selected_candidate = cand_eff
             break
 
-        if not pod_id or selected_candidate is None:
-            raise RuntimeError(f"runpodctl pod create failed across cascade: {last_create_err}")
+        if not pod_id or selected_candidate is None or pod_deleted:
+            raise RuntimeError(f"runpodctl pod create failed across cascade ({attempts_with_pod_or_retry} attempt(s)): {last_create_err}")
 
         if remote_runner is None and use_live_ssh:
             remote_runner = build_live_ssh_remote_runner(
@@ -981,28 +1290,47 @@ def run_cloud_driver(
         signal.signal(signal.SIGINT, prev_sigint)
         _teardown_pod()
         elapsed = round(time.perf_counter() - t0, 3)
+        final_status = "COMPLETED" if error_msg is None else "FAILED_CLOUD_HALT"
+        final_pod_deleted = bool(pod_deleted or pod_id is None)
+        ts_now = utc_now_iso()
+        continuity_plan = build_queue_continuity_plan(
+            task_id=task_id,
+            status=final_status,
+            pod_deleted=final_pod_deleted,
+            remaining_pods=len(remaining_pods),
+            reason=error_msg or "",
+            timestamp_utc=ts_now,
+            next_task_id=next_task_id,
+        )
         final_report: Dict[str, Any] = {
-            "schema": "armstrong_v083_cloud_driver_v2",
-            "timestamp_utc": utc_now_iso(),
+            "schema": "armstrong_v084_cloud_driver_v3",
+            "timestamp_utc": ts_now,
             "mode": "live_cloud",
-            "status": "COMPLETED" if error_msg is None else "FAILED_CLOUD_HALT",
+            "status": final_status,
             "error": error_msg,
             "source_repo": source_repo,
             "target_repo": target_repo,
             "pack_format": pack_format,
             "pack_profile": pack_profile,
+            "template_id": (template_id or "").strip() or None,
             "image": image,
+            "ports": ports,
+            "container_disk_gb": int(container_disk_gb),
             "wait_timeout": wait_timeout,
             "cost_cap_usd": float(cost_cap_usd),
+            "remaining_cost_cap_usd": round(eff_remaining_cap, 4),
+            "est_stalled_spend_usd": round(est_stalled_spend_usd, 6),
+            "max_create_attempts": eff_max_attempts,
             "selected_gpu": selected_candidate,
             "create_attempts": create_attempts,
             "credentials": public_creds,
             "hf_quota_preflight": quota_pre,
             "pod_id": pod_id,
-            "pods_provisioned": 1 if pod_id else 0,
+            "pods_provisioned": pods_provisioned,
             "delete_attempts": delete_attempts,
-            "pod_deleted": bool(pod_deleted or pod_id is None),
+            "pod_deleted": final_pod_deleted,
             "remaining_pods_after_teardown": len(remaining_pods),
+            "queue_continuity_plan": continuity_plan,
             "remote_result": remote_result,
             "hf_repo_verification": hf_verify,
             "elapsed_sec": elapsed,
@@ -1016,7 +1344,7 @@ def run_cloud_driver(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Project Armstrong RunPod v3.2 Edge Cloud Driver (v0.8.3)")
+    ap = argparse.ArgumentParser(description="Project Armstrong RunPod v3.2 Edge Cloud Driver (v0.8.4)")
     ap.add_argument("--source-repo", default=DEFAULT_SOURCE_REPO)
     ap.add_argument("--target-repo", default=DEFAULT_TARGET_REPO)
     ap.add_argument("--pack-format", choices=("ternary_uint8", "mixed2p5_uint8", "hybrid_hub4_uint8"), default="hybrid_hub4_uint8")
@@ -1024,11 +1352,18 @@ def main() -> int:
     ap.add_argument("--generations", type=int, default=5)
     ap.add_argument("--gpu-type", default=DEFAULT_GPU_TYPE)
     ap.add_argument("--no-cascade", action="store_true")
+    ap.add_argument("--template-id", default=DEFAULT_RUNPOD_TEMPLATE_ID, help="RunPod template ID (pass empty string to use --image fallback)")
     ap.add_argument("--image", default=DEFAULT_RUNPOD_IMAGE)
+    ap.add_argument("--ports", default=DEFAULT_RUNPOD_PORTS)
+    ap.add_argument("--container-disk-gb", type=int, default=DEFAULT_NVME_GB)
     ap.add_argument("--wait-timeout", default=DEFAULT_WAIT_TIMEOUT)
     ap.add_argument("--cost-cap-usd", type=float, default=DEFAULT_RUNTIME_COST_CAP_USD)
+    ap.add_argument("--remaining-cost-cap-usd", type=float, default=DEFAULT_REMAINING_COST_CAP_USD)
+    ap.add_argument("--max-create-attempts", type=int, default=DEFAULT_MAX_CREATE_ATTEMPTS)
     ap.add_argument("--max-checkpoint-gb", type=float, default=DEFAULT_MAX_CHECKPOINT_GB_DECIMAL)
     ap.add_argument("--quota-gb", type=float, default=DEFAULT_HF_PRIVATE_QUOTA_GB)
+    ap.add_argument("--task-id", default=DEFAULT_TASK_ID)
+    ap.add_argument("--next-task-id", default=DEFAULT_NEXT_TASK_ID)
     ap.add_argument("--binary-gib", action="store_true", help="Interpret caps in binary GiB instead of decimal GB")
     ap.add_argument("--live-ssh", action="store_true", help="Enable live OpenSSH/SCP remote runner")
     ap.add_argument("--output-dir", default=str(_REPO_ROOT / "artifacts" / "v080_h100_edge"))
@@ -1043,12 +1378,19 @@ def main() -> int:
         generations=args.generations,
         gpu_type=args.gpu_type,
         enable_cascade=not bool(args.no_cascade),
+        template_id=args.template_id,
         image=args.image,
+        ports=args.ports,
+        container_disk_gb=args.container_disk_gb,
         wait_timeout=args.wait_timeout,
         cost_cap_usd=args.cost_cap_usd,
+        remaining_cost_cap_usd=args.remaining_cost_cap_usd,
+        max_create_attempts=args.max_create_attempts,
         max_checkpoint_gb=args.max_checkpoint_gb,
         quota_gb=args.quota_gb,
         use_decimal_gb=not bool(args.binary_gib),
+        task_id=args.task_id,
+        next_task_id=args.next_task_id,
         use_live_ssh=bool(args.live_ssh),
         output_dir=Path(args.output_dir),
         dry_run=bool(args.dry_run),
@@ -1057,6 +1399,9 @@ def main() -> int:
         "mode": rep["mode"],
         "status": rep.get("status", "DRY_RUN_OK"),
         "pack_profile": rep["pack_profile"],
+        "template_id": rep.get("template_id"),
+        "ports": rep.get("ports"),
+        "wait_timeout": rep.get("wait_timeout"),
         "credentials": rep["credentials"],
         "pod_deleted": rep["pod_deleted"],
         "secret_scan_clean": rep["secret_scan_clean"],

@@ -508,7 +508,8 @@ class TestRunPodV32CascadeAndSshDriver(unittest.TestCase):
             home = self._make_fake_home(root)
             out = root / "out"
 
-            # 1. Cascade skips unavailable H100 PCIe -> picks H100 80GB HBM3 with --image & --wait
+            # 1. v0.8.4: High-stock A100-SXM4-80GB (US-MD-1 High) ranked above H100 80GB HBM3 (US-NE-1 Medium)
+            #    using --template-id runpod-torch-v280, --ports 22/tcp, --ssh, --wait-timeout 4m
             state = {"pods": [], "calls": []}
 
             def rp_ok(args, env=None):
@@ -518,13 +519,16 @@ class TestRunPodV32CascadeAndSshDriver(unittest.TestCase):
                 if args[:2] == ["pod", "list"]:
                     return SimpleNamespace(returncode=0, stdout=json.dumps(state["pods"]), stderr="")
                 if args[:2] == ["pod", "create"]:
-                    self.assertIn("--image", args)
-                    self.assertIn(self.s20.DEFAULT_RUNPOD_IMAGE, args)
+                    self.assertIn("--template-id", args)
+                    self.assertIn(self.s20.DEFAULT_RUNPOD_TEMPLATE_ID, args)
+                    self.assertIn("--ports", args)
+                    self.assertIn("22/tcp", args)
                     self.assertIn("--wait", args)
                     self.assertIn("--wait-timeout", args)
-                    self.assertIn("NVIDIA H100 80GB HBM3", args)
-                    state["pods"].append({"id": "pod_h100_hbm3_01"})
-                    return SimpleNamespace(returncode=0, stdout=json.dumps({"id": "pod_h100_hbm3_01"}), stderr="")
+                    self.assertIn("4m", args)
+                    self.assertIn("NVIDIA A100-SXM4-80GB", args)
+                    state["pods"].append({"id": "pod_a100_sxm4_01"})
+                    return SimpleNamespace(returncode=0, stdout=json.dumps({"id": "pod_a100_sxm4_01"}), stderr="")
                 if args[:2] == ["pod", "delete"]:
                     state["pods"] = [p for p in state["pods"] if p["id"] != args[2]]
                     return SimpleNamespace(returncode=0, stdout="ok", stderr="")
@@ -542,26 +546,29 @@ class TestRunPodV32CascadeAndSshDriver(unittest.TestCase):
                 remote_runner=lambda pid, _cmd: {"pod_id": pid, "final_checkpoint_bytes": int(4.5034 * gb_dec)},
             )
             self.assertEqual(rep["status"], "COMPLETED")
-            self.assertEqual(rep["selected_gpu"]["gpu_id"], "NVIDIA H100 80GB HBM3")
-            self.assertLessEqual(rep["selected_gpu"]["max_runtime_sec"] * 4.39 / 3600.0, 6.00 + 1e-6)
+            self.assertEqual(rep["selected_gpu"]["gpu_id"], "NVIDIA A100-SXM4-80GB")
+            self.assertLessEqual(rep["selected_gpu"]["max_runtime_sec"] * 2.19 / 3600.0, 5.00 + 1e-6)
             self.assertTrue(rep["pod_deleted"])
             self.assertEqual(state["pods"], [])
             self.assertTrue(rep["secret_scan_clean"])
 
-            # 2. CRITICAL runpodctl v3.2 wait_timeout keeps pod -> MUST extract ID, delete it, NOT launch 2nd pod
-            state_to = {"pods": [{"id": "pod_wait_timeout_77"}], "deleted": [], "creates": 0}
+            # 2. v0.8.4: wait_timeout deletes stalled pod #1, verifies [], retries distinct High/Medium SKU #2,
+            #    deletes stalled pod #2, verifies [], then halts with FAILED_CLOUD_HALT (never PENDING)
+            state_to = {"pods": [], "deleted": [], "creates": 0}
 
             def rp_timeout(args, env=None):
                 if args[:2] == ["gpu", "list"]:
                     return SimpleNamespace(returncode=0, stdout=json.dumps(self._mock_catalog(False)), stderr="")
                 if args[:2] == ["pod", "list"]:
-                    return SimpleNamespace(returncode=0, stdout=json.dumps(state_to["pods"] if state_to["creates"] > 0 else []), stderr="")
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(state_to["pods"]), stderr="")
                 if args[:2] == ["pod", "create"]:
                     state_to["creates"] += 1
+                    pid = f"pod_wait_timeout_7{state_to['creates']}"
+                    state_to["pods"].append({"id": pid})
                     return SimpleNamespace(
                         returncode=1,
                         stdout="",
-                        stderr=json.dumps({"error": "wait_timeout", "podId": "pod_wait_timeout_77"}),
+                        stderr=json.dumps({"error": "wait_timeout", "podId": pid}),
                     )
                 if args[:2] == ["pod", "delete"]:
                     state_to["deleted"].append(args[2])
@@ -569,7 +576,7 @@ class TestRunPodV32CascadeAndSshDriver(unittest.TestCase):
                     return SimpleNamespace(returncode=0, stdout="deleted", stderr="")
                 return SimpleNamespace(returncode=1, stdout="", stderr="bad")
 
-            with self.assertRaisesRegex(RuntimeError, "pod_wait_timeout_77"):
+            with self.assertRaisesRegex(RuntimeError, "pod_wait_timeout_72"):
                 self.s20.run_cloud_driver(
                     pack_profile="option_a",
                     max_checkpoint_gb=5.0,
@@ -580,12 +587,14 @@ class TestRunPodV32CascadeAndSshDriver(unittest.TestCase):
                     runpod_cli=rp_timeout,
                     hf_api=FakeHf(),
                 )
-            self.assertEqual(state_to["creates"], 1)
-            self.assertEqual(state_to["deleted"], ["pod_wait_timeout_77"])
+            self.assertEqual(state_to["creates"], 2)
+            self.assertEqual(state_to["deleted"], ["pod_wait_timeout_71", "pod_wait_timeout_72"])
             self.assertEqual(state_to["pods"], [])
             fail_rep = json.loads((out / "v080_cloud_driver_report.json").read_text(encoding="utf-8"))
             self.assertEqual(fail_rep["status"], "FAILED_CLOUD_HALT")
             self.assertTrue(fail_rep["pod_deleted"])
+            self.assertTrue(fail_rep["queue_continuity_plan"]["promote_next_task"])
+            self.assertTrue(fail_rep["queue_continuity_plan"]["local_fallback_mode"])
             self.assertTrue(fail_rep["secret_scan_clean"])
 
             # 3. Decimal HF quota guard blocks 96.0 GB + 5.0 GB > 100.0 GB decimal
