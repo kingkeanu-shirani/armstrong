@@ -233,6 +233,9 @@ class MetaSafeQwen35NextnVit(nn.Module):
         mtp_logits = self.mtp_head(h + 0.01 * self.mtp_proj(mtp_h))
         return {"logits": logits, "mtp_logits": mtp_logits, "hidden_states": h}
 
+    def generate(self, input_ids: torch.Tensor, **kwargs):
+        return self.base_model.generate(input_ids=input_ids, **kwargs)
+
 
 def _build_meta_safe_qwen35_nextn_vit_factory(raw_cfg: Dict[str, Any]) -> nn.Module:
     from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig

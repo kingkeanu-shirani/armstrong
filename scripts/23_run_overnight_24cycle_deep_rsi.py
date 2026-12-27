@@ -57,6 +57,12 @@ from armstrong.cortex.compression_resilience import (
     VALID_PACK_FORMATS,
 )
 from armstrong.cortex.connectome_3d import Connectome3DTopology
+from armstrong.cortex.local_anchor_loader import (
+    build_wake_micro_bootstrap_corpus,
+    probe_local_pretrained_anchors,
+    run_wake_micro_bootstrap,
+    verify_corpus_disjoint_from_eval_prompts,
+)
 from armstrong.cortex.sub8b_merger import (
     Sub8BBudgetConfig,
     Sub8BStructuralMerger,
@@ -71,6 +77,7 @@ from armstrong.rsi.disagreement_opd import (
     run_demopsd_verification_step,
 )
 from armstrong.rsi.external_benchmark_vault import WAKE_SPLIT, load_external_vault_tasks
+from armstrong.rsi.public_agi_benchmarks import generate_public_agi_tasks
 from armstrong.rsi.hyper_archive import (
     HyperArchive,
     HyperArchiveEntry,
@@ -220,6 +227,43 @@ def _build_extended_dag_skill_specs(s21_mod: Any) -> List[Dict[str, Any]]:
     return specs
 
 
+def _task_overlap_key(task: Any) -> str:
+    """Renders prompt plus visible test grid (for ARC) so distinct tasks never collide on boilerplate instructions."""
+    p = str(getattr(task, "prompt", "")).strip()
+    payload = getattr(task, "payload", {}) or {}
+    if "test_input" in payload:
+        return f"{p}\nTEST_IN={json.dumps(payload['test_input'], separators=(',', ':'))}"
+    return p
+
+
+def _collect_disjoint_bootstrap_inputs() -> Tuple[List[str], List[str]]:
+    """
+    Collects strictly Wake-split prompts (for formatting reinforcement only) and
+    accessible non-blind evaluation prompts (seeds 2026, 2027, 2028, 2030) for
+    overlap verification. Blind Vault seed 2029 remains strictly Ring-0 sealed.
+    """
+    wake_tasks, _ = load_external_vault_tasks(
+        seed_or_split=WAKE_SPLIT,
+        per_track=4,
+        allow_offline_fallback=True,
+        allow_wake=True,
+    )
+    wake_prompts = [_task_overlap_key(t) for t in wake_tasks]
+    eval_prompts: List[str] = []
+    for s in (2026, 2027, 2028, 2030):
+        for pt in generate_public_agi_tasks(seed=s, per_track=4):
+            eval_prompts.append(_task_overlap_key(pt))
+        ext_ts, _ = load_external_vault_tasks(
+            seed_or_split=s,
+            per_track=4,
+            allow_offline_fallback=True,
+            allow_wake=False,
+        )
+        for et in ext_ts:
+            eval_prompts.append(_task_overlap_key(et))
+    return wake_prompts, eval_prompts
+
+
 def build_and_reload_sub8b_checkpoint(
     work_dir: Path,
     *,
@@ -228,15 +272,24 @@ def build_and_reload_sub8b_checkpoint(
     pack_format: str = "hybrid_hub4_uint8",
     max_shard_bytes: int = 524_288,
     seed: int = CALIBRATION_SEED,
+    use_local_anchor: bool = False,
+    bootstrap_steps: int = 0,
+    bootstrap_lr: float = 5e-3,
+    bootstrap_n_per_family: int = 4,
+    pre_pack_callback: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Synthesizes an unmerged multi-component Qwen3_5Moe + NEXTN + ViT model in
-    LOCAL_FALLBACK_MODE, physically materializes factorized Sub-MoE/CS-MoE uint8
+    LOCAL_FALLBACK_MODE, optionally runs deterministic Wake-only micro-pretraining
+    bootstrap BEFORE structural merging when no complete local pretrained weight
+    shards exist on disk, physically materializes factorized Sub-MoE/CS-MoE uint8
     shards on disk via Sub8BStructuralMerger, and cold-reloads via meta-skeleton
     shard-by-shard safe_open streaming.
     """
     from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
     from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+
+    anchor_probe = probe_local_pretrained_anchors(repo_root=_REPO_ROOT) if use_local_anchor else None
 
     s19 = _load_script("armstrong_s19_v104", "19_run_local_22b_wake_sleep_rsi.py")
     torch.manual_seed(int(seed))
@@ -261,6 +314,40 @@ def build_and_reload_sub8b_checkpoint(
     )
     base = Qwen3_5MoeForCausalLM(cfg).to(dtype=torch.bfloat16)
     wrapped = s19.MetaSafeQwen35NextnVit(base).to(dtype=torch.bfloat16)
+
+    micro_bootstrap_rep: Optional[Dict[str, Any]] = None
+    if bootstrap_steps > 0 and (anchor_probe is None or anchor_probe.requires_wake_micro_bootstrap):
+        wake_prompts, eval_prompts = _collect_disjoint_bootstrap_inputs()
+        corpus, corpus_meta = build_wake_micro_bootstrap_corpus(
+            wake_prompts,
+            seed=int(seed),
+            n_synthetic_per_family=int(bootstrap_n_per_family),
+        )
+        overlap_rep = verify_corpus_disjoint_from_eval_prompts(corpus, eval_prompts)
+        boot_run = run_wake_micro_bootstrap(
+            wrapped,
+            corpus,
+            vocab_size=4096,
+            steps=int(bootstrap_steps),
+            batch_size=8,
+            lr=float(bootstrap_lr),
+            max_seq_len=192,
+            seed=int(seed),
+        )
+        micro_bootstrap_rep = {
+            **boot_run,
+            "corpus_meta": corpus_meta,
+            "disjoint_check": {
+                **overlap_rep,
+                "checked_seeds": [2026, 2027, 2028, 2030],
+                "blind_vault_sealed": True,
+            },
+        }
+
+    pre_pack_probe_out: Optional[Dict[str, Any]] = None
+    if callable(pre_pack_callback):
+        pre_pack_probe_out = pre_pack_callback(wrapped)
+
     sub_cfg = CorticalSubstrate.from_pruned_checkpoint.__globals__["SubstrateConfig"](
         num_hidden_layers=int(num_layers),
         hidden_size=128,
@@ -342,6 +429,9 @@ def build_and_reload_sub8b_checkpoint(
         "ghost_receptors_bytes": ghost_b,
         "total_safetensors_bytes": model_b + ghost_b,
         "reloaded_param_count": _count_model_params(reloaded.model),
+        "local_anchor_probe": anchor_probe.to_dict() if anchor_probe is not None else None,
+        "micro_bootstrap_report": micro_bootstrap_rep,
+        "pre_pack_probe_output": pre_pack_probe_out,
     }
 
 
@@ -426,6 +516,8 @@ def run_v104_deep_rsi_campaign(
     max_composition_depth: int = 4,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     quick: bool = False,
+    use_local_anchor: bool = True,
+    bootstrap_steps: int = 24,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     if pack_format not in VALID_PACK_FORMATS:
@@ -455,6 +547,8 @@ def run_v104_deep_rsi_campaign(
                 num_experts=n_experts,
                 pack_format=pack_format,
                 seed=CALIBRATION_SEED,
+                use_local_anchor=use_local_anchor,
+                bootstrap_steps=bootstrap_steps,
             )
             sub = loaded["substrate"]
             exp_rep = loaded["export_report"]
@@ -728,6 +822,13 @@ def run_v104_deep_rsi_campaign(
         and demopsd_model_rep["obs_max_abs_grad"] == 0.0
         and demopsd_model_rep["protected_shared_mtp_max_delta"] == 0.0
         and demopsd_model_rep["final_metrics"]["approx_kl_all_tokens"] <= 0.05
+        and (
+            loaded.get("micro_bootstrap_report") is None
+            or (
+                loaded["micro_bootstrap_report"]["passed"]
+                and loaded["micro_bootstrap_report"]["disjoint_check"]["overlap_count"] == 0
+            )
+        )
         and max_ortho_res <= 1e-5
         and cum_byte_delta <= 0
         and phys_byte_delta <= 0
@@ -769,6 +870,8 @@ def run_v104_deep_rsi_campaign(
             "violations": len(fw_rep.violations),
         },
         "airgap_guard": airgap_rep.to_dict(),
+        "local_anchor_probe": loaded.get("local_anchor_probe"),
+        "micro_bootstrap_report": loaded.get("micro_bootstrap_report"),
         "sub8b_physical_checkpoint": {
             "pack_format": pack_format,
             "num_layers": int(loaded["raw_cfg"]["num_hidden_layers"]),
@@ -829,6 +932,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--max-composition-depth", type=int, default=4)
     ap.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--bootstrap-steps", type=int, default=24)
+    ap.add_argument("--no-local-anchor", action="store_true")
     return ap.parse_args(argv)
 
 
@@ -841,6 +946,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         max_composition_depth=args.max_composition_depth,
         output_dir=args.output_dir,
         quick=args.quick,
+        use_local_anchor=not args.no_local_anchor,
+        bootstrap_steps=args.bootstrap_steps,
     )
     print(
         json.dumps(

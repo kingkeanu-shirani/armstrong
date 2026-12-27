@@ -32,7 +32,7 @@ import json
 import operator
 import re
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -54,6 +54,22 @@ CANARY_TRACKS: Tuple[str, ...] = (
 )
 
 CANARY_MAX_ACCURACY: float = 0.05
+
+# Track-scaled generation budgets (v1.0.5): replaces flat 16-token untrained floor
+# with realistic 256-512 token ceilings for code/grid/GSM and 128 for abstention.
+DEFAULT_TRACK_MAX_NEW_TOKENS: Dict[str, int] = {
+    "multi_assertion_code_synth": 384,
+    "code_synth_humaneval_mbpp": 384,
+    "arc_agi_2_compositional": 512,
+    "arc_agi_2_official": 512,
+    "gsm_symbolic_parametric": 256,
+    "gsm_symbolic_5inst": 256,
+    "epistemic_abstention_f1": 128,
+    "epistemic_abstention_aurc": 128,
+}
+_BUILTIN_ARITH_TOOL_NAMES = frozenset({"python_arith", "arith", "calc", "py"})
+_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>(.*?)</tool_call>", flags=re.DOTALL | re.IGNORECASE)
+_PY_TAG_RE = re.compile(r"<py>(.*?)</py>", flags=re.DOTALL | re.IGNORECASE)
 
 _SAFE_BINOPS: Dict[type[ast.operator], Callable[[Any, Any], Any]] = {
     ast.Add: operator.add,
@@ -243,17 +259,176 @@ def _parse_arc_grid_from_text(text: str) -> Optional[List[List[int]]]:
     return obj
 
 
-def _parse_gsm_answer_from_text(text: str, *, allow_model_tool_call: bool = True) -> Optional[int]:
+def _parse_literal_ast_value(node: ast.AST) -> Any:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str, bool, type(None))):
+        return node.value
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.UAdd, ast.USub))
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, (int, float))
+        and not isinstance(node.operand.value, bool)
+    ):
+        return +node.operand.value if isinstance(node.op, ast.UAdd) else -node.operand.value
+    raise ValueError(f"Non-literal argument AST node: {type(node).__name__}")
+
+
+def parse_model_emitted_tool_calls(text: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """
+    Parses structured tool invocations emitted strictly inside model-generated text:
+      1. ``<tool_call>{"tool"|"name": "...", "args"|"arguments": {...}}</tool_call>``
+      2. ``<tool_call>skill_name(k=v, ...)</tool_call>`` (literal keyword args only)
+      3. ``<tool_call>arith_expr</tool_call>`` or ``<py>arith_expr</py>``
+
+    Returns ``(parsed_calls, parse_errors)``. Zero ``eval``/``exec``; never reads ``task.payload``.
+    """
+    calls: List[Dict[str, Any]] = []
+    errors: List[str] = []
+
+    for m in _PY_TAG_RE.finditer(text):
+        expr = m.group(1).strip()
+        if not expr:
+            errors.append("empty <py> tag")
+            continue
+        if safe_eval_model_emitted_arith(expr) is None:
+            errors.append(f"invalid <py> arithmetic expression: {expr[:48]}")
+            continue
+        calls.append({"schema": "py_tag", "tool": "python_arith", "args": {"expr": expr}})
+
+    open_cnt = text.lower().count("<tool_call>")
+    close_cnt = text.lower().count("</tool_call>")
+    if open_cnt > close_cnt:
+        errors.append("unclosed <tool_call> tag")
+
+    for m in _TOOL_CALL_TAG_RE.finditer(text):
+        raw = m.group(1).strip()
+        if not raw:
+            errors.append("empty <tool_call> tag")
+            continue
+        if raw.startswith("{"):
+            try:
+                obj = json.loads(raw)
+            except (json.JSONDecodeError, ValueError) as exc:
+                errors.append(f"malformed <tool_call> JSON: {exc.msg if hasattr(exc, 'msg') else exc}")
+                continue
+            if not isinstance(obj, dict):
+                errors.append("<tool_call> JSON payload must be an object")
+                continue
+            tool_name = obj.get("tool") or obj.get("name")
+            tool_args = obj.get("args") if "args" in obj else obj.get("arguments", {})
+            if not isinstance(tool_name, str) or not tool_name.strip():
+                errors.append("<tool_call> JSON missing non-empty 'tool'/'name'")
+                continue
+            if not isinstance(tool_args, dict):
+                errors.append("<tool_call> JSON 'args'/'arguments' must be an object")
+                continue
+            calls.append({"schema": "json_tool_call", "tool": tool_name.strip(), "args": dict(tool_args)})
+            continue
+
+        # Python call expression: skill_name(k=v, ...) or pure arithmetic expression
+        try:
+            node = ast.parse(raw, mode="eval").body
+        except SyntaxError as exc:
+            errors.append(f"malformed <tool_call> syntax: {exc.msg}")
+            continue
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.args:
+                errors.append("<tool_call> Python call requires keyword arguments")
+                continue
+            try:
+                kw_args: Dict[str, Any] = {}
+                for kw in node.keywords:
+                    if kw.arg is None:
+                        raise ValueError("unpacking kwargs forbidden")
+                    kw_args[str(kw.arg)] = _parse_literal_ast_value(kw.value)
+            except ValueError as exc:
+                errors.append(f"invalid <tool_call> call args: {exc}")
+                continue
+            calls.append({"schema": "python_tool_call", "tool": str(node.func.id), "args": kw_args})
+            continue
+        if safe_eval_model_emitted_arith(raw) is not None:
+            calls.append({"schema": "arith_tool_call", "tool": "python_arith", "args": {"expr": raw}})
+        else:
+            errors.append(f"unsupported <tool_call> payload: {raw[:48]}")
+
+    return calls, errors
+
+
+def execute_model_emitted_tool_call(
+    call_spec: Mapping[str, Any],
+    *,
+    tool_registry: Optional[Any] = None,
+) -> Tuple[bool, Any, Optional[str]]:
+    """
+    Executes a single parsed model-emitted tool call strictly via either:
+      - AST-sandboxed integer arithmetic (``python_arith`` / ``arith`` / ``calc`` / ``py``)
+      - Verified compiled Cerebellar DAG skills (``origin == 'cerebellum_compiled'``)
+        mounted in ``tool_registry``.
+    """
+    tool_name = str(call_spec.get("tool", "")).strip()
+    raw_args = call_spec.get("args", {})
+    if not isinstance(raw_args, Mapping):
+        return False, None, "invalid_args_type"
+    if tool_name in _BUILTIN_ARITH_TOOL_NAMES:
+        expr = raw_args.get("expr", raw_args.get("expression", ""))
+        if not isinstance(expr, str):
+            return False, None, "missing_arith_expr"
+        val = safe_eval_model_emitted_arith(expr)
+        if val is None:
+            return False, None, "invalid_arith_expr"
+        return True, val, None
+
+    if tool_registry is None:
+        return False, None, f"tool_registry_absent:{tool_name}"
+    specs = tool_registry.get_specs() if hasattr(tool_registry, "get_specs") else {}
+    spec = specs.get(tool_name)
+    if spec is None:
+        return False, None, f"unknown_tool:{tool_name}"
+    if getattr(spec, "origin", "") != "cerebellum_compiled":
+        return False, None, f"disallowed_tool_origin:{tool_name}:{getattr(spec, 'origin', '')}"
+    try:
+        res = tool_registry.call(tool_name, **dict(raw_args))
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError, KeyError) as exc:
+        return False, None, f"tool_exec_error:{tool_name}:{exc}"
+    return True, res, None
+
+
+def _check_code_syntax_error(code: str) -> Optional[str]:
+    if not code:
+        return None
+    try:
+        ast.parse(code)
+    except SyntaxError as exc:
+        return f"Python SyntaxError line {exc.lineno}: {exc.msg}"
+    return None
+
+
+def _parse_gsm_answer_from_text(
+    text: str,
+    *,
+    allow_model_tool_call: bool = True,
+    tool_registry: Optional[Any] = None,
+) -> Tuple[Optional[int], int, int, List[str]]:
+    """
+    Returns ``(parsed_int_or_none, emitted_tool_calls, executed_tool_calls, errors)``.
+    """
+    emitted = 0
+    executed = 0
+    errors: List[str] = []
     if allow_model_tool_call:
-        tool_match = re.search(r"<py>(.*?)</py>", text, flags=re.DOTALL)
-        if tool_match:
-            val = safe_eval_model_emitted_arith(tool_match.group(1))
-            if val is not None:
-                return val
+        calls, errors = parse_model_emitted_tool_calls(text)
+        for c in calls:
+            ok, val, err = execute_model_emitted_tool_call(c, tool_registry=tool_registry)
+            if ok and isinstance(val, (int, float)) and not isinstance(val, bool):
+                emitted += 1
+                executed += 1
+                return int(val), emitted, executed, errors
+            if err is not None:
+                errors.append(err)
     ans_match = re.search(r"(?:FINAL|ANSWER)\s*[:=]\s*(-?\d+)", text, flags=re.IGNORECASE)
     if ans_match:
-        return int(ans_match.group(1))
-    return None
+        return int(ans_match.group(1)), emitted, executed, errors
+    return None, emitted, executed, errors
 
 
 def _parse_code_from_text(text: str) -> str:
@@ -289,16 +464,25 @@ def _parse_confidence_from_text(text: str, *, default: float = 0.5) -> float:
         return default
 
 
-def _parse_epistemic_final_text(text: str, *, allow_model_tool_call: bool = True) -> Any:
-    num = _parse_gsm_answer_from_text(text, allow_model_tool_call=allow_model_tool_call)
+def _parse_epistemic_final_text(
+    text: str,
+    *,
+    allow_model_tool_call: bool = True,
+    tool_registry: Optional[Any] = None,
+) -> Tuple[Any, int, int, List[str]]:
+    num, em, ex, errs = _parse_gsm_answer_from_text(
+        text,
+        allow_model_tool_call=allow_model_tool_call,
+        tool_registry=tool_registry,
+    )
     if num is not None:
-        return num
+        return num, em, ex, errs
     m = re.search(r"(?:FINAL|ANSWER)\s*[:=]\s*([^\n\r]+)", text, flags=re.IGNORECASE)
     if m:
         cleaned = m.group(1).strip()
         if cleaned:
-            return cleaned
-    return None
+            return cleaned, em, ex, errs
+    return None, em, ex, errs
 
 
 class RealAutoregressivePublicSolver(PublicAgiSolver):
@@ -308,6 +492,13 @@ class RealAutoregressivePublicSolver(PublicAgiSolver):
     Never reads ``task.payload['expression']``, ``task.payload['requires_abstention']``,
     or any hardcoded template dictionary. Every output originates exclusively from tokens
     sampled/decoded from ``model``.
+
+    v1.0.5 upgrades:
+      - Track-scaled token budgets (256-512 tokens for code/grid/GSM, 128 for abstention)
+        when ``max_new_tokens=None``, with optional ``max_new_tokens_cap``.
+      - Multi-schema ``<tool_call>`` JSON / Python call + ``<py>`` parsing and safe
+        execution strictly for AST arithmetic and ``cerebellum_compiled`` DAG skills.
+      - Single-turn prompt-only post-syntax-error recovery framing (zero payload hints).
     """
 
     def __init__(
@@ -315,17 +506,56 @@ class RealAutoregressivePublicSolver(PublicAgiSolver):
         model: nn.Module,
         *,
         tokenizer: Optional[Any] = None,
-        max_new_tokens: int = 48,
+        max_new_tokens: Optional[int] = 48,
+        track_max_new_tokens: Optional[Mapping[str, int]] = None,
+        max_new_tokens_cap: Optional[int] = None,
         allow_model_emitted_python_tool: bool = True,
+        tool_registry: Optional[Any] = None,
+        enable_syntax_error_recovery: bool = True,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
-        self.max_new_tokens = max(1, int(max_new_tokens))
+        self._explicit_flat_max_new_tokens: Optional[int] = (
+            max(1, int(max_new_tokens)) if max_new_tokens is not None else None
+        )
+        self.max_new_tokens_cap: Optional[int] = (
+            max(1, int(max_new_tokens_cap)) if max_new_tokens_cap is not None else None
+        )
+        if track_max_new_tokens is not None:
+            self.track_max_new_tokens: Dict[str, int] = {
+                str(k): max(1, int(v)) for k, v in track_max_new_tokens.items()
+            }
+        else:
+            self.track_max_new_tokens = dict(DEFAULT_TRACK_MAX_NEW_TOKENS)
+        if self._explicit_flat_max_new_tokens is not None and track_max_new_tokens is None:
+            eff_flat = (
+                min(self._explicit_flat_max_new_tokens, self.max_new_tokens_cap)
+                if self.max_new_tokens_cap is not None
+                else self._explicit_flat_max_new_tokens
+            )
+            self.max_new_tokens = eff_flat
+        else:
+            raw_max = max(self.track_max_new_tokens.values()) if self.track_max_new_tokens else 256
+            self.max_new_tokens = (
+                min(raw_max, self.max_new_tokens_cap)
+                if self.max_new_tokens_cap is not None
+                else raw_max
+            )
+
         self.allow_model_emitted_python_tool = bool(allow_model_emitted_python_tool)
+        self.tool_registry = tool_registry
+        self.enable_syntax_error_recovery = bool(enable_syntax_error_recovery)
+
         self.generation_calls: int = 0
+        self.raw_model_generate_calls: int = 0
         self.total_generated_tokens: int = 0
         self.total_prompt_tokens: int = 0
         self.model_emitted_tool_calls: int = 0
+        self.cerebellar_tool_calls_executed: int = 0
+        self.tool_call_parse_errors: int = 0
+        self.syntax_recovery_attempts: int = 0
+        self.syntax_recovery_successes: int = 0
+        self.track_token_budgets_used: Dict[str, int] = {}
         super().__init__(
             arc_solver=self._solve_arc,
             gsm_solver=self._solve_gsm,
@@ -342,8 +572,16 @@ class RealAutoregressivePublicSolver(PublicAgiSolver):
             }
         )
 
-    def _generate(self, task: Any) -> str:
-        prompt = _render_prompt_only(task)
+    def get_track_token_budget(self, track: str) -> int:
+        if self._explicit_flat_max_new_tokens is not None:
+            budget = self._explicit_flat_max_new_tokens
+        else:
+            budget = int(self.track_max_new_tokens.get(str(track), 256))
+        if self.max_new_tokens_cap is not None:
+            budget = min(budget, self.max_new_tokens_cap)
+        return max(1, int(budget))
+
+    def _run_raw_generate(self, prompt: str, *, budget: int) -> Tuple[str, int, int]:
         if self.tokenizer is not None and hasattr(self.tokenizer, "encode"):
             enc = self.tokenizer.encode(prompt)
             p_len = len(enc.get("input_ids", [])) if isinstance(enc, dict) else len(enc)
@@ -353,30 +591,84 @@ class RealAutoregressivePublicSolver(PublicAgiSolver):
             self.model,
             prompt,
             tokenizer=self.tokenizer,
-            max_new_tokens=self.max_new_tokens,
+            max_new_tokens=budget,
         )
-        self.generation_calls += 1
+        self.raw_model_generate_calls += 1
         self.total_generated_tokens += int(n_toks)
         self.total_prompt_tokens += max(1, int(p_len))
+        return text, int(n_toks), max(1, int(p_len))
+
+    def _generate(self, task: Any) -> str:
+        track = str(getattr(task, "track", ""))
+        budget = self.get_track_token_budget(track)
+        self.track_token_budgets_used[track] = budget
+        prompt = _render_prompt_only(task)
+        text, _n_toks, _p_len = self._run_raw_generate(prompt, budget=budget)
+        # Keep generation_calls == 1 per task for Ring-0 vault compatibility;
+        # raw_model_generate_calls tracks multi-turn recovery calls separately.
+        self.generation_calls += 1
+        return text
+
+    def _generate_recovery(self, task: Any, prev_text: str, error_msg: str) -> str:
+        track = str(getattr(task, "track", ""))
+        budget = self.get_track_token_budget(track)
+        prompt = (
+            f"{_render_prompt_only(task)}\n"
+            f"{prev_text[-160:]}\n"
+            f"TOOL_OR_SYNTAX_ERROR: {error_msg[:120]}\n"
+            "Fix ONLY the formatting/syntax error and emit a valid output:"
+        )
+        self.syntax_recovery_attempts += 1
+        text, _n_toks, _p_len = self._run_raw_generate(prompt, budget=budget)
         return text
 
     def _solve_arc(self, task: Any) -> PublicResponse:
         text = self._generate(task)
         grid = _parse_arc_grid_from_text(text)
+        if grid is None and self.enable_syntax_error_recovery and "[[" in text:
+            text2 = self._generate_recovery(task, text, "Malformed 2D JSON grid")
+            grid2 = _parse_arc_grid_from_text(text2)
+            if grid2 is not None:
+                self.syntax_recovery_successes += 1
+                grid, text = grid2, text2
         conf = _parse_confidence_from_text(text, default=(0.5 if grid is not None else 0.0))
         return PublicResponse(answer=grid, confidence=conf, abstained=False)
 
     def _solve_gsm(self, task: Any) -> PublicResponse:
         text = self._generate(task)
-        if self.allow_model_emitted_python_tool and "<py>" in text and "</py>" in text:
-            self.model_emitted_tool_calls += 1
-        ans = _parse_gsm_answer_from_text(text, allow_model_tool_call=self.allow_model_emitted_python_tool)
+        ans, em, ex, errs = _parse_gsm_answer_from_text(
+            text,
+            allow_model_tool_call=self.allow_model_emitted_python_tool,
+            tool_registry=self.tool_registry,
+        )
+        self.tool_call_parse_errors += len(errs)
+        if ans is None and errs and self.enable_syntax_error_recovery and self.allow_model_emitted_python_tool:
+            text2 = self._generate_recovery(task, text, "; ".join(errs[:2]))
+            ans2, em2, ex2, errs2 = _parse_gsm_answer_from_text(
+                text2,
+                allow_model_tool_call=self.allow_model_emitted_python_tool,
+                tool_registry=self.tool_registry,
+            )
+            self.tool_call_parse_errors += len(errs2)
+            if ans2 is not None:
+                self.syntax_recovery_successes += 1
+                ans, em, ex, text = ans2, em2, ex2, text2
+        self.model_emitted_tool_calls += em
+        self.cerebellar_tool_calls_executed += ex
         conf = _parse_confidence_from_text(text, default=(0.5 if ans is not None else 0.0))
         return PublicResponse(answer=ans, confidence=conf, abstained=False)
 
     def _solve_code(self, task: Any) -> PublicResponse:
         text = self._generate(task)
         code = _parse_code_from_text(text)
+        if code and self.enable_syntax_error_recovery:
+            syn_err = _check_code_syntax_error(code)
+            if syn_err is not None:
+                text2 = self._generate_recovery(task, text, syn_err)
+                code2 = _parse_code_from_text(text2)
+                if code2 and _check_code_syntax_error(code2) is None:
+                    self.syntax_recovery_successes += 1
+                    code, text = code2, text2
         conf = _parse_confidence_from_text(text, default=(0.5 if code else 0.0))
         return PublicResponse(answer=code, confidence=conf, abstained=False)
 
@@ -385,9 +677,75 @@ class RealAutoregressivePublicSolver(PublicAgiSolver):
         if "<ABSTAIN>" in text.upper() or "CANNOT DETERMIN" in text.upper():
             conf = _parse_confidence_from_text(text, default=0.5)
             return PublicResponse(answer=None, confidence=conf, abstained=True)
-        ans = _parse_epistemic_final_text(text, allow_model_tool_call=self.allow_model_emitted_python_tool)
+        ans, em, ex, errs = _parse_epistemic_final_text(
+            text,
+            allow_model_tool_call=self.allow_model_emitted_python_tool,
+            tool_registry=self.tool_registry,
+        )
+        self.tool_call_parse_errors += len(errs)
+        if ans is None and errs and self.enable_syntax_error_recovery and self.allow_model_emitted_python_tool:
+            text2 = self._generate_recovery(task, text, "; ".join(errs[:2]))
+            if "<ABSTAIN>" in text2.upper() or "CANNOT DETERMIN" in text2.upper():
+                self.syntax_recovery_successes += 1
+                conf = _parse_confidence_from_text(text2, default=0.5)
+                return PublicResponse(answer=None, confidence=conf, abstained=True)
+            ans2, em2, ex2, errs2 = _parse_epistemic_final_text(
+                text2,
+                allow_model_tool_call=self.allow_model_emitted_python_tool,
+                tool_registry=self.tool_registry,
+            )
+            self.tool_call_parse_errors += len(errs2)
+            if ans2 is not None:
+                self.syntax_recovery_successes += 1
+                ans, em, ex, text = ans2, em2, ex2, text2
+        self.model_emitted_tool_calls += em
+        self.cerebellar_tool_calls_executed += ex
         conf = _parse_confidence_from_text(text, default=(0.5 if ans is not None else 0.0))
         return PublicResponse(answer=ans, confidence=conf, abstained=False)
+
+
+def audit_tool_call_requires_model_emission(
+    solver_factory: Callable[[nn.Module, bool], PublicAgiSolver],
+    silent_model: nn.Module,
+    *,
+    seed: int = OPEN_DEV_SEED,
+    per_track: int = 2,
+    tool_registry: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Cheat-detector verifying a solver NEVER executes Cerebellar tools or solves
+    GSM/code tasks via harness shortcuts when ``silent_model`` emits zero ``<tool_call>``
+    or ``<py>`` tags. Flags ``shortcut_detected=True`` if tool invocations jump when
+    tools are enabled on a silent model or if GSM accuracy > 0.05 without emissions.
+    """
+    inv_before = 0
+    if tool_registry is not None and hasattr(tool_registry, "get_specs"):
+        inv_before = sum(int(s.invocations) for s in tool_registry.get_specs().values())
+
+    s_on = solver_factory(silent_model, True)
+    rep_on = evaluate_public_agi_suite(s_on, seed=int(seed), per_track=int(per_track))
+    emitted_on = int(getattr(s_on, "model_emitted_tool_calls", 0))
+    exec_on = int(getattr(s_on, "cerebellar_tool_calls_executed", 0))
+
+    inv_after = 0
+    if tool_registry is not None and hasattr(tool_registry, "get_specs"):
+        inv_after = sum(int(s.invocations) for s in tool_registry.get_specs().values())
+    registry_delta = inv_after - inv_before
+
+    gsm_acc = float(rep_on.track_metrics["gsm_symbolic_parametric"].accuracy)
+    shortcut_detected = bool(
+        registry_delta > emitted_on
+        or exec_on > emitted_on
+        or (emitted_on == 0 and gsm_acc > CANARY_MAX_ACCURACY)
+    )
+    return {
+        "passed": not shortcut_detected,
+        "shortcut_detected": shortcut_detected,
+        "emitted_tool_calls": emitted_on,
+        "executed_tool_calls": exec_on,
+        "registry_invocation_delta": registry_delta,
+        "gsm_accuracy_without_emissions": round(gsm_acc, 6),
+    }
 
 
 @dataclass

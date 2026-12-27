@@ -99,6 +99,12 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "PreRopeCarrierKVPager": (".state_and_kv_quant", "PreRopeCarrierKVPager"),
     "WindowedGdnReplayBuffer": (".state_and_kv_quant", "WindowedGdnReplayBuffer"),
     "evaluate_gdn_lrb_bdr_multi_step_drift": (".state_and_kv_quant", "evaluate_gdn_lrb_bdr_multi_step_drift"),
+    "DEFAULT_CACHE_DIRS": (".local_anchor_loader", "DEFAULT_CACHE_DIRS"),
+    "LocalAnchorProbe": (".local_anchor_loader", "LocalAnchorProbe"),
+    "build_wake_micro_bootstrap_corpus": (".local_anchor_loader", "build_wake_micro_bootstrap_corpus"),
+    "probe_local_pretrained_anchors": (".local_anchor_loader", "probe_local_pretrained_anchors"),
+    "run_wake_micro_bootstrap": (".local_anchor_loader", "run_wake_micro_bootstrap"),
+    "verify_corpus_disjoint_from_eval_prompts": (".local_anchor_loader", "verify_corpus_disjoint_from_eval_prompts"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())

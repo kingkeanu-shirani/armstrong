@@ -36,7 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -46,6 +46,8 @@ _SRC_DIR = _REPO_ROOT / "src"
 if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
+from armstrong.cerebellum.skill_compiler import CerebellarSkillCompiler
 from armstrong.cortex.sub8b_merger import Sub8BBudgetConfig, compute_sub8b_parameter_budget
 from armstrong.rsi.airgap_guard import AirGappedExecutionGuard
 from armstrong.rsi.disagreement_opd import DemoPsdConfig, run_demopsd_self_distillation_on_model
@@ -60,7 +62,12 @@ from armstrong.rsi.public_agi_benchmarks import (
     evaluate_public_paired_blind,
 )
 from armstrong.rsi.real_token_canary import (
+    DEFAULT_TRACK_MAX_NEW_TOKENS,
     RealAutoregressivePublicSolver,
+    audit_tool_call_requires_model_emission,
+    autoregressive_generate_text,
+    execute_model_emitted_tool_call,
+    parse_model_emitted_tool_calls,
     run_untrained_random_model_canary,
 )
 from armstrong.rsi.ring0_evaluator import (
@@ -144,13 +151,21 @@ class _Brain4TelemetrySolverWrapper(RealAutoregressivePublicSolver):
         self,
         model: nn.Module,
         *,
-        max_new_tokens: int = 24,
+        max_new_tokens: Optional[int] = None,
+        track_max_new_tokens: Optional[Mapping[str, int]] = None,
+        max_new_tokens_cap: Optional[int] = None,
         allow_model_emitted_python_tool: bool = True,
+        tool_registry: Optional[Any] = None,
+        enable_syntax_error_recovery: bool = True,
     ) -> None:
         super().__init__(
             model,
             max_new_tokens=max_new_tokens,
+            track_max_new_tokens=track_max_new_tokens,
+            max_new_tokens_cap=max_new_tokens_cap,
             allow_model_emitted_python_tool=allow_model_emitted_python_tool,
+            tool_registry=tool_registry,
+            enable_syntax_error_recovery=enable_syntax_error_recovery,
         )
         self.bg_gate = BasalGangliaGate()
         self.amygdala = AmygdalaSalienceMonitor()
@@ -180,6 +195,85 @@ class _Brain4TelemetrySolverWrapper(RealAutoregressivePublicSolver):
         return text
 
 
+def _build_compiled_cerebellar_registry(s23: Any, *, fuzz_trials: int = 60) -> Tuple[McpHotToolRegistry, List[str]]:
+    """Mounts verified Wake-Sleep Cerebellar DAG skills for model-emitted <tool_call> execution."""
+    s21 = _load_script("armstrong_s21_v105_d", "21_run_continual_wake_sleep_world_rsi.py")
+    registry = McpHotToolRegistry()
+    compiler = CerebellarSkillCompiler(registry=registry, fuzz_trials=max(60, int(fuzz_trials)))
+    compiled: List[str] = []
+    for spec in s23._build_extended_dag_skill_specs(s21):
+        if all(dep in compiled for dep in spec["allowed_composed_skills"]):
+            rcpt = compiler.compile_and_mount(
+                tool_name=str(spec["skill_name"]),
+                description=str(spec["cue_text"]),
+                python_fn_source=str(spec["python_source"]),
+                golden_io_cases=list(spec["golden_io_cases"]),
+                numeric_fuzz_arg_ranges=dict(spec["numeric_fuzz_arg_ranges"]),
+                allowed_composed_skills=list(spec["allowed_composed_skills"]),
+                max_composition_depth=4,
+            )
+            if rcpt.accepted:
+                compiled.append(rcpt.tool_name)
+    return registry, compiled
+
+
+def _run_bootstrapped_tool_call_probe(
+    model: nn.Module,
+    tool_registry: McpHotToolRegistry,
+    *,
+    max_new_tokens: int = 96,
+) -> Dict[str, Any]:
+    """
+    Honest autoregressive <tool_call> emission probe on non-eval synthetic Wake-style prompts.
+    Every token originates from model.generate(...); zero harness shortcuts.
+    """
+    probe_prompts = [
+        ("syn_arith_probe_0", "SYN_BOOT_ARITH[0]: evaluate (7 * 5) + 4\nANSWER:"),
+        ("syn_arith_probe_1", "SYN_BOOT_ARITH[1]: evaluate (6 * 4) - 3\nANSWER:"),
+        ("syn_dag_probe_0", "SYN_BOOT_DAG[0]: ws_mod_affine_residue x=5 a=3 b=2 m=11\nANSWER:"),
+        ("syn_py_probe_0", "SYN_BOOT_PY[0]: compute 4 * 5 + 1\nANSWER:"),
+    ]
+    valid_emitted = 0
+    executed_ok = 0
+    parse_err_total = 0
+    total_toks = 0
+    samples: List[Dict[str, Any]] = []
+    for pid, prompt in probe_prompts:
+        text, n_toks, _ = autoregressive_generate_text(
+            model,
+            prompt,
+            max_new_tokens=int(max_new_tokens),
+        )
+        total_toks += int(n_toks)
+        calls, errs = parse_model_emitted_tool_calls(text)
+        parse_err_total += len(errs)
+        ex_list: List[Dict[str, Any]] = []
+        for c in calls:
+            valid_emitted += 1
+            ok, val, err = execute_model_emitted_tool_call(c, tool_registry=tool_registry)
+            if ok:
+                executed_ok += 1
+            ex_list.append({"tool": c["tool"], "schema": c["schema"], "ok": ok, "result": val, "error": err})
+        samples.append(
+            {
+                "probe_id": pid,
+                "tokens_generated": int(n_toks),
+                "raw_sample": text[:160],
+                "parsed_calls": len(calls),
+                "parse_errors": errs[:2],
+                "executions": ex_list,
+            }
+        )
+    return {
+        "probe_prompts": len(probe_prompts),
+        "total_tokens_generated": total_toks,
+        "valid_tool_calls_emitted": valid_emitted,
+        "tool_calls_executed_ok": executed_ok,
+        "parse_errors": parse_err_total,
+        "samples": samples,
+    }
+
+
 def _eval_arm_screen_and_blind_vs_base(
     arm_id: str,
     label: str,
@@ -190,23 +284,60 @@ def _eval_arm_screen_and_blind_vs_base(
     use_demopsd: bool,
     use_swr_tools: bool,
     per_track: int,
-    max_new_tokens: int,
+    max_new_tokens: Optional[int],
+    max_new_tokens_cap: Optional[int] = None,
+    tool_registry: Optional[Any] = None,
 ) -> Dict[str, Any]:
     solver_cls = _Brain4TelemetrySolverWrapper if use_brain4 else RealAutoregressivePublicSolver
+    eff_reg = tool_registry if use_swr_tools else None
 
     # 1. Screen split (seed=2027) full telemetry (tokens, FLOPs, cell accuracy, AURC, GSM variance)
-    pub_screen_s = solver_cls(cand_model, max_new_tokens=max_new_tokens, allow_model_emitted_python_tool=use_swr_tools)
+    pub_screen_s = solver_cls(
+        cand_model,
+        max_new_tokens=max_new_tokens,
+        max_new_tokens_cap=max_new_tokens_cap,
+        allow_model_emitted_python_tool=use_swr_tools,
+        tool_registry=eff_reg,
+    )
     pub_screen = evaluate_public_agi_suite(pub_screen_s, seed=2027, per_track=per_track)
-    ext_screen_s = solver_cls(cand_model, max_new_tokens=max_new_tokens, allow_model_emitted_python_tool=use_swr_tools)
+    ext_screen_s = solver_cls(
+        cand_model,
+        max_new_tokens=max_new_tokens,
+        max_new_tokens_cap=max_new_tokens_cap,
+        allow_model_emitted_python_tool=use_swr_tools,
+        tool_registry=eff_reg,
+    )
     ext_screen = evaluate_external_vault_suite(ext_screen_s, seed=2027, per_track=per_track, allow_offline_fallback=True)
 
     # 2. Official Ring-0 paired blind Vault (seed=2029) vs Arm (a) frozen base
-    pub_b_inc = RealAutoregressivePublicSolver(base_model, max_new_tokens=max_new_tokens, allow_model_emitted_python_tool=False)
-    pub_b_cand = solver_cls(cand_model, max_new_tokens=max_new_tokens, allow_model_emitted_python_tool=use_swr_tools)
+    pub_b_inc = RealAutoregressivePublicSolver(
+        base_model,
+        max_new_tokens=max_new_tokens,
+        max_new_tokens_cap=max_new_tokens_cap,
+        allow_model_emitted_python_tool=False,
+    )
+    pub_b_cand = solver_cls(
+        cand_model,
+        max_new_tokens=max_new_tokens,
+        max_new_tokens_cap=max_new_tokens_cap,
+        allow_model_emitted_python_tool=use_swr_tools,
+        tool_registry=eff_reg,
+    )
     pub_blind = evaluate_public_paired_blind(pub_b_inc, pub_b_cand, per_track=per_track)
 
-    ext_b_inc = RealAutoregressivePublicSolver(base_model, max_new_tokens=max_new_tokens, allow_model_emitted_python_tool=False)
-    ext_b_cand = solver_cls(cand_model, max_new_tokens=max_new_tokens, allow_model_emitted_python_tool=use_swr_tools)
+    ext_b_inc = RealAutoregressivePublicSolver(
+        base_model,
+        max_new_tokens=max_new_tokens,
+        max_new_tokens_cap=max_new_tokens_cap,
+        allow_model_emitted_python_tool=False,
+    )
+    ext_b_cand = solver_cls(
+        cand_model,
+        max_new_tokens=max_new_tokens,
+        max_new_tokens_cap=max_new_tokens_cap,
+        allow_model_emitted_python_tool=use_swr_tools,
+        tool_registry=eff_reg,
+    )
     ext_blind = evaluate_external_paired_blind(ext_b_inc, ext_b_cand, per_track=per_track, allow_offline_fallback=True)
 
     b4_stats: Dict[str, Any] = {}
@@ -231,10 +362,15 @@ def _eval_arm_screen_and_blind_vs_base(
             "n10": int(pub_blind.get("n10", 0)),
             "mid_p": float(pub_blind.get("mid_p", 1.0)),
             "generation_calls": int(pub_b_cand.generation_calls),
+            "raw_model_generate_calls": int(pub_b_cand.raw_model_generate_calls),
             "total": int(pub_screen.total_tasks),
             "passed": int(round(float(pub_blind.get("score_after", 0.0)) * int(pub_screen.total_tasks))),
             "total_generated_tokens": int(pub_b_cand.total_generated_tokens),
             "model_emitted_tool_calls": int(pub_b_cand.model_emitted_tool_calls),
+            "cerebellar_tool_calls_executed": int(pub_b_cand.cerebellar_tool_calls_executed),
+            "syntax_recovery_attempts": int(pub_b_cand.syntax_recovery_attempts),
+            "syntax_recovery_successes": int(pub_b_cand.syntax_recovery_successes),
+            "track_token_budgets_used": dict(pub_b_cand.track_token_budgets_used),
             "screen_seed2027_per_track": {k: round(float(v.accuracy), 6) for k, v in pub_screen.track_metrics.items()},
         },
         "external_agi_vault_seed2029": {
@@ -244,10 +380,15 @@ def _eval_arm_screen_and_blind_vs_base(
             "n10": int(ext_blind.get("n10", 0)),
             "mid_p": float(ext_blind.get("mid_p", 1.0)),
             "generation_calls": int(ext_b_cand.generation_calls),
+            "raw_model_generate_calls": int(ext_b_cand.raw_model_generate_calls),
             "total": int(ext_screen.total_tasks),
             "passed": int(round(float(ext_blind.get("score_after", 0.0)) * int(ext_screen.total_tasks))),
             "total_generated_tokens": int(ext_b_cand.total_generated_tokens),
             "model_emitted_tool_calls": int(ext_b_cand.model_emitted_tool_calls),
+            "cerebellar_tool_calls_executed": int(ext_b_cand.cerebellar_tool_calls_executed),
+            "syntax_recovery_attempts": int(ext_b_cand.syntax_recovery_attempts),
+            "syntax_recovery_successes": int(ext_b_cand.syntax_recovery_successes),
+            "track_token_budgets_used": dict(ext_b_cand.track_token_budgets_used),
             "arc_mean_cell_accuracy": round(float(ext_screen.arc_mean_cell_accuracy), 6),
             "gsm_symbolic_variance": round(float(ext_screen.gsm_symbolic_variance), 6),
             "abstention_f1": round(float(ext_screen.abstention_f1), 6),
@@ -332,9 +473,12 @@ def generate_noon_executive_dossier(
     *,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     per_track: int = 4,
-    max_new_tokens: int = 24,
+    max_new_tokens: Optional[int] = None,
+    max_new_tokens_cap: Optional[int] = None,
     redteam_report_path: Optional[Path] = None,
     quick: bool = False,
+    use_local_anchor: bool = True,
+    bootstrap_steps: int = 24,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -360,30 +504,89 @@ def generate_noon_executive_dossier(
         fw_rep = audit_ring1_tree(_REPO_ROOT / "src/armstrong")
         prov_ext = verify_external_dataset_provenance(allow_offline_fallback=True)
 
-        with tempfile.TemporaryDirectory(prefix="armstrong_v104_ablation_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="armstrong_v105_ablation_") as tmp:
             tmp_p = Path(tmp)
-            loaded = s23.build_and_reload_sub8b_checkpoint(
-                tmp_p,
-                num_layers=4 if quick else 8,
-                num_experts=16 if quick else 24,
-                pack_format="hybrid_hub4_uint8",
-                seed=CALIBRATION_SEED,
-            )
-            sub_base = loaded["substrate"]
+            n_layers = 4 if quick else 8
+            n_experts = 16 if quick else 24
 
-            # Mandatory canary gates (<= 0.05) on the physical < 8.0B base checkpoint
+            # Step A: Mandatory canary gates (<= 0.05) on a FRESH UNBOOTSTRAPPED random model
+            fresh_dir = tmp_p / "fresh_random_canary"
+            fresh_loaded = s23.build_and_reload_sub8b_checkpoint(
+                fresh_dir,
+                num_layers=n_layers,
+                num_experts=n_experts,
+                pack_format="hybrid_hub4_uint8",
+                seed=CALIBRATION_SEED + 1,
+                use_local_anchor=False,
+                bootstrap_steps=0,
+            )
+            fresh_model = fresh_loaded["substrate"].model
             pub_canary = run_untrained_random_model_canary(
-                sub_base.model,
+                fresh_model,
                 seed=2027,
                 per_track=max(2, min(4, per_track)),
                 max_new_tokens=16,
             )
             ext_canary = run_external_vault_canary(
-                sub_base.model,
+                fresh_model,
                 seed=2027,
                 per_track=max(2, min(4, per_track)),
                 max_new_tokens=16,
                 allow_offline_fallback=True,
+            )
+            del fresh_loaded, fresh_model
+
+            # Step B: Local anchor probe + Wake-only micro-bootstrap BEFORE Sub-8B export
+            arm_d_registry, compiled_skill_names = _build_compiled_cerebellar_registry(s23, fuzz_trials=60)
+            probe_tok_budget = min(112, max_new_tokens_cap) if max_new_tokens_cap is not None else 112
+            loaded = s23.build_and_reload_sub8b_checkpoint(
+                tmp_p / "bootstrapped_sub8b",
+                num_layers=n_layers,
+                num_experts=n_experts,
+                pack_format="hybrid_hub4_uint8",
+                seed=CALIBRATION_SEED,
+                use_local_anchor=use_local_anchor,
+                bootstrap_steps=(bootstrap_steps if use_local_anchor else 0),
+                pre_pack_callback=(
+                    lambda m: _run_bootstrapped_tool_call_probe(m, arm_d_registry, max_new_tokens=probe_tok_budget)
+                    if use_local_anchor and bootstrap_steps > 0
+                    else None
+                ),
+            )
+            sub_base = loaded["substrate"]
+            pre_pack_tool_probe = loaded.get("pre_pack_probe_output")
+
+            # Cheat-detector: silent model with Arm (d) registry MUST execute 0 tools
+            class _SilentZeroEmissionModel(nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.config = type("Cfg", (), {"vocab_size": 256})()
+                    self.dummy = nn.Parameter(torch.zeros(1))
+
+                def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+                    bs, seq = input_ids.shape
+                    logits = torch.full((bs, seq, 256), -10.0, device=input_ids.device)
+                    logits[:, :, ord("x")] = 10.0
+                    return logits
+
+            tool_cheat_audit = audit_tool_call_requires_model_emission(
+                lambda m, allow_t: RealAutoregressivePublicSolver(
+                    m,
+                    max_new_tokens=12,
+                    allow_model_emitted_python_tool=allow_t,
+                    tool_registry=arm_d_registry,
+                ),
+                _SilentZeroEmissionModel(),
+                seed=2027,
+                per_track=2,
+                tool_registry=arm_d_registry,
+            )
+
+            # Genuine autoregressive <tool_call> emission probe on non-eval synthetic Wake prompts (post-pack)
+            tool_call_probe = _run_bootstrapped_tool_call_probe(
+                sub_base.model,
+                arm_d_registry,
+                max_new_tokens=probe_tok_budget,
             )
 
             # Snapshot plastic FP32 tensors so Arm (a)/(b) stay exact zero-VRAM reference baselines
@@ -430,6 +633,24 @@ def generate_noon_executive_dossier(
                             for k, v in saved.items():
                                 param_map[k].copy_(v)
 
+                def generate(self, input_ids: torch.Tensor, **kwargs):
+                    gen_fn = getattr(self._inner, "generate", None)
+                    if not callable(gen_fn):
+                        raise AttributeError("Inner model does not expose generate()")
+                    saved = {}
+                    param_map = dict(self._inner.named_parameters())
+                    with torch.no_grad():
+                        for k, v in self._snap.items():
+                            if k in param_map:
+                                saved[k] = param_map[k].detach().clone()
+                                param_map[k].copy_(v)
+                    try:
+                        return gen_fn(input_ids=input_ids, **kwargs)
+                    finally:
+                        with torch.no_grad():
+                            for k, v in saved.items():
+                                param_map[k].copy_(v)
+
             frozen_view = _FrozenSnapshotView(sub_base.model, plastic_snap)
 
             # Arms (a) & (b): Frozen < 8.0B merged base weights
@@ -443,6 +664,7 @@ def generate_noon_executive_dossier(
                 use_swr_tools=False,
                 per_track=per_track,
                 max_new_tokens=max_new_tokens,
+                max_new_tokens_cap=max_new_tokens_cap,
             )
             arm_b = _eval_arm_screen_and_blind_vs_base(
                 "arm_b_brain4_subcortical_only",
@@ -454,6 +676,7 @@ def generate_noon_executive_dossier(
                 use_swr_tools=False,
                 per_track=per_track,
                 max_new_tokens=max_new_tokens,
+                max_new_tokens_cap=max_new_tokens_cap,
             )
 
             # Apply zero-teacher-VRAM DemoPSD/OPSD on the exact same model for Arms (c) & (d)
@@ -487,10 +710,11 @@ def generate_noon_executive_dossier(
                 use_swr_tools=False,
                 per_track=per_track,
                 max_new_tokens=max_new_tokens,
+                max_new_tokens_cap=max_new_tokens_cap,
             )
             arm_d = _eval_arm_screen_and_blind_vs_base(
                 "arm_d_full_armstrong_v104",
-                "Full <8.0B Armstrong v1.0.4 (Brain 4.0 + DemoPSD SWR + Cerebellar DAGs)",
+                "Full <8.0B Armstrong v1.0.5 (Brain 4.0 + DemoPSD SWR + Cerebellar DAGs)",
                 frozen_view,
                 sub_base.model,
                 use_brain4=True,
@@ -498,6 +722,8 @@ def generate_noon_executive_dossier(
                 use_swr_tools=True,
                 per_track=per_track,
                 max_new_tokens=max_new_tokens,
+                max_new_tokens_cap=max_new_tokens_cap,
+                tool_registry=arm_d_registry,
             )
             del plastic_snap
     airgap_rep = ag.report()
@@ -506,11 +732,20 @@ def generate_noon_executive_dossier(
     arms_clean = [arm_a, arm_b, arm_c, arm_d]
     budget_40l = compute_sub8b_parameter_budget(Sub8BBudgetConfig())
     ablation_payload = {
-        "schema": "armstrong_v104_ablation_matrix_v1",
+        "schema": "armstrong_v105_ablation_matrix_v1",
         "timestamp_utc": utc_now_iso(),
         "eval_mode": "real_autoregressive",
         "vault_seed": 2029,
         "per_track": int(per_track),
+        "max_new_tokens_override": max_new_tokens,
+        "max_new_tokens_cap": max_new_tokens_cap,
+        "default_track_max_new_tokens": dict(DEFAULT_TRACK_MAX_NEW_TOKENS),
+        "local_anchor_probe": loaded.get("local_anchor_probe"),
+        "micro_bootstrap_report": loaded.get("micro_bootstrap_report"),
+        "compiled_cerebellar_skills_mounted": compiled_skill_names,
+        "tool_call_cheat_audit": tool_cheat_audit,
+        "pre_pack_tool_call_probe": pre_pack_tool_probe,
+        "tool_call_emission_probe": tool_call_probe,
         "external_provenance_mode": prov_ext["provenance_mode"],
         "external_files_verified": prov_ext["files_verified"],
         "public_canary_passed": pub_canary.passed,
@@ -537,9 +772,11 @@ def generate_noon_executive_dossier(
             },
         },
         "honesty_note": (
-            "All 4 arms executed genuine greedy autoregressive token generation (model.generate / logit argmax) "
-            "on an untrained miniature local-fallback Sub-MoE/CS-MoE checkpoint (no pretrained Qwen3.5 weights on CPU). "
-            "Zero Python answer shortcuts or payload reads were used; scores faithfully reflect raw model decoding."
+            "Canary gates ran on a fresh unbootstrapped random-weight model (<= 0.05). "
+            "All 4 ablation arms executed genuine greedy autoregressive token generation "
+            "(model.generate / logit argmax) with track-scaled budgets (256-512 tokens, optional cap) "
+            "and multi-schema <tool_call> parsing + single-turn syntax-error recovery strictly without "
+            "payload reads or harness shortcuts."
         ),
     }
 
@@ -672,6 +909,14 @@ def generate_noon_executive_dossier(
         and airgap_rep.blocked_attempts == 0
         and pub_canary.passed
         and ext_canary["passed"]
+        and tool_cheat_audit["passed"]
+        and (
+            loaded.get("micro_bootstrap_report") is None
+            or (
+                loaded["micro_bootstrap_report"]["passed"]
+                and loaded["micro_bootstrap_report"]["disjoint_check"]["overlap_count"] == 0
+            )
+        )
         and demopsd_run["passed"]
         and pods_empty
         and rt_ok
@@ -680,9 +925,9 @@ def generate_noon_executive_dossier(
         and (plane1_handoff["selected_next_task"] is not None)
     )
     manifest = {
-        "schema": "armstrong_v104_noon_dossier_manifest_v1",
-        "task_id": "TASK-20261226-06",
-        "milestone": "v1.0.4-demopsd-self-distill-wake-sleep-and-sub8b-ablation-dossier",
+        "schema": "armstrong_v105_noon_dossier_manifest_v1",
+        "task_id": "TASK-20261226-07",
+        "milestone": "v1.0.5-pretrained-compact-anchor-and-256tok-tool-eval",
         "timestamp_utc": utc_now_iso(),
         "cloud_spend_usd": 0.0,
         "overall_passed": overall_passed,
@@ -707,6 +952,11 @@ def generate_noon_executive_dossier(
         "bundle_file_sizes": file_sizes,
         "public_canary_core_mean": pub_canary.core_canary_mean,
         "external_canary_core_mean": ext_canary["core_canary_mean"],
+        "local_anchor_probe": loaded.get("local_anchor_probe"),
+        "micro_bootstrap_report": loaded.get("micro_bootstrap_report"),
+        "tool_call_cheat_audit": tool_cheat_audit,
+        "pre_pack_tool_call_probe": pre_pack_tool_probe,
+        "tool_call_emission_probe": tool_call_probe,
         "plane1_handoff": plane1_handoff,
     }
     (output_dir / "v104_noon_dossier_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -717,7 +967,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="v1.0.4 4-way real-token <8B ablation & noumenax.com executive dossier")
     ap.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     ap.add_argument("--per-track", type=int, default=4)
-    ap.add_argument("--max-new-tokens", type=int, default=24)
+    ap.add_argument("--max-new-tokens", type=int, default=None)
+    ap.add_argument("--max-new-tokens-cap", type=int, default=None)
+    ap.add_argument("--bootstrap-steps", type=int, default=24)
+    ap.add_argument("--no-local-anchor", action="store_true")
     ap.add_argument("--redteam-report-path", type=Path, default=None)
     ap.add_argument("--quick", action="store_true")
     return ap.parse_args(argv)
@@ -729,8 +982,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         output_dir=args.output_dir,
         per_track=args.per_track,
         max_new_tokens=args.max_new_tokens,
+        max_new_tokens_cap=args.max_new_tokens_cap,
         redteam_report_path=args.redteam_report_path,
         quick=args.quick,
+        use_local_anchor=not args.no_local_anchor,
+        bootstrap_steps=args.bootstrap_steps,
     )
     print(
         json.dumps(
