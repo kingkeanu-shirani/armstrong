@@ -95,3 +95,11 @@ endogenous_rsi:
   max_nullspace_kl: 0.00001
   max_mtp_kl_spike: 0.05
   generations_per_epoch: 5
+
+brain4:
+  enable_brain_layout_4: true
+  dg_expansion_factor: 6
+  dg_sparsity_k: 16
+  amygdala_escalation_threshold: 0.55
+  astrocyte_futility_threshold: 0.56
+  astrocyte_min_persist_steps: 2

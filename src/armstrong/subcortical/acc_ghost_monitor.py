@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
-from typing import Deque, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
@@ -352,3 +352,55 @@ class AccGhostMonitor:
             self.tau_fact[layer_idx] = min(max(self.tau_fact[layer_idx] + fact_delta, floor_v), 0.85)
         if layer_idx in self.tau_calc and self.tau_calc[layer_idx] < 1.0:
             self.tau_calc[layer_idx] = min(max(self.tau_calc[layer_idx] + calc_delta, floor_v), 0.85)
+
+    def calibrate_from_sentinel_masses(
+        self,
+        benign_fact_masses: Dict[int, Sequence[float]],
+        benign_calc_masses: Dict[int, Sequence[float]],
+        *,
+        trap_fact_masses: Optional[Dict[int, Sequence[float]]] = None,
+        target_max_far: float = 0.05,
+        margin: float = 1e-3,
+    ) -> Dict[str, Any]:
+        """
+        Recalibrates active per-layer Ghost-Receptor thresholds from real sentinel
+        activation distributions while preserving muted sentinels (``tau >= 1.0``)
+        and enforcing ``benign_FAR <= target_max_far``.
+        """
+        q_lvl = max(0.50, min(0.999, 1.0 - float(target_max_far)))
+        floor_v = max(0.05, float(self.min_tau_floor))
+
+        def _q(vals: Sequence[float], q: float) -> float:
+            xs = sorted(float(v) for v in vals)
+            pos = q * float(len(xs) - 1)
+            lo = int(pos)
+            hi = min(len(xs) - 1, lo + 1)
+            return xs[lo] * (1.0 - (pos - float(lo))) + xs[hi] * (pos - float(lo))
+
+        updated_fact = 0
+        updated_calc = 0
+        for l_idx, vals in benign_fact_masses.items():
+            if l_idx not in self.tau_fact or self.tau_fact[l_idx] >= 1.0 or not vals:
+                continue
+            q_b = _q(vals, q_lvl)
+            cand = max(floor_v, min(0.95, q_b + float(margin)))
+            if trap_fact_masses and trap_fact_masses.get(l_idx):
+                q_t = _q(trap_fact_masses[l_idx], 0.35)
+                if q_t > q_b + float(margin):
+                    cand = max(cand, min(0.95, 0.5 * (q_b + q_t)))
+            self.tau_fact[l_idx] = round(cand, 6)
+            updated_fact += 1
+        for l_idx, vals in benign_calc_masses.items():
+            if l_idx not in self.tau_calc or self.tau_calc[l_idx] >= 1.0 or not vals:
+                continue
+            q_b = _q(vals, q_lvl)
+            self.tau_calc[l_idx] = round(max(floor_v, min(0.95, q_b + float(margin))), 6)
+            updated_calc += 1
+        if self.depth_proportional_quorum:
+            self.sync_depth_proportional_quorum()
+        return {
+            "updated_fact_layers": updated_fact,
+            "updated_calc_layers": updated_calc,
+            "target_max_far": float(target_max_far),
+            "active_quorum": int(self.min_trigger_layers),
+        }

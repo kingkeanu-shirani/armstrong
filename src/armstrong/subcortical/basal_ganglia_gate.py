@@ -360,10 +360,116 @@ class BasalGangliaGate:
         )
 
 
+def _quantile_linear(values: Sequence[float], q: float) -> float:
+    if not values:
+        return 0.0
+    xs = sorted(float(v) for v in values)
+    qf = max(0.0, min(1.0, float(q)))
+    pos = qf * float(len(xs) - 1)
+    lo = int(pos)
+    hi = min(len(xs) - 1, lo + 1)
+    frac = pos - float(lo)
+    return xs[lo] * (1.0 - frac) + xs[hi] * frac
+
+
+def calibrate_basal_ganglia_quantiles(
+    *,
+    benign_entropies: Sequence[float],
+    trap_entropies: Sequence[float],
+    benign_surprises: Sequence[float],
+    trap_surprises: Sequence[float],
+    benign_hungers: Sequence[float],
+    trap_hungers: Sequence[float],
+    benign_kls: Optional[Sequence[float]] = None,
+    trap_kls: Optional[Sequence[float]] = None,
+    target_max_far: float = 0.05,
+    sentinel_seed: int = 2026,
+    base_cfg: Optional[BasalGangliaGateConfig] = None,
+) -> Tuple[BasalGangliaGateConfig, Dict[str, Any]]:
+    """
+    Calibrates D1/D2/STN thresholds against real ``model.generate(...)`` hidden-state
+    entropy, predictive surprise, and Ghost epistemic-hunger distributions on the
+    sentinel calibration split (``seed=2026``; rejects eval seed ``2027``).
+    """
+    if int(sentinel_seed) in (2027, 2028, 2030):
+        raise ValueError(
+            f"Sentinel calibration seed must be disjoint from evaluation splits; got {sentinel_seed}."
+        )
+    if not benign_entropies or not benign_surprises or not benign_hungers:
+        raise ValueError("Benign sentinel entropy, surprise, and hunger lists must be non-empty.")
+
+    q_hi = max(0.50, min(0.999, 1.0 - float(target_max_far)))
+    base = base_cfg if base_cfg is not None else BasalGangliaGateConfig()
+    b_ent_q = _quantile_linear(benign_entropies, q_hi)
+    b_sur_q = _quantile_linear(benign_surprises, q_hi)
+    b_hun_q = _quantile_linear(benign_hungers, q_hi)
+
+    t_ent_med = _quantile_linear(trap_entropies, 0.50) if trap_entropies else b_ent_q
+    t_sur_med = _quantile_linear(trap_surprises, 0.50) if trap_surprises else b_sur_q
+    t_hun_med = _quantile_linear(trap_hungers, 0.50) if trap_hungers else b_hun_q
+
+    # Place thresholds strictly above benign (1 - target_max_far) quantile to cap FAR <= target_max_far
+    margin_ent = max(1e-3, 0.02 * max(b_ent_q, 1.0))
+    margin_sur = max(1e-3, 0.02 * max(b_sur_q, 1.0))
+    margin_hun = max(1e-3, 0.02 * max(b_hun_q, 0.25))
+
+    d2_ent = (0.5 * (b_ent_q + t_ent_med)) if (t_ent_med > b_ent_q + margin_ent) else (b_ent_q + margin_ent)
+    d2_sur = (0.5 * (b_sur_q + t_sur_med)) if (t_sur_med > b_sur_q + margin_sur) else (b_sur_q + margin_sur)
+    hun_br = (0.5 * (b_hun_q + t_hun_med)) if (t_hun_med > b_hun_q + margin_hun) else (b_hun_q + margin_hun)
+    # Keep D2 thresholds strictly positive and STN hunger brake bounded within [0.05, 0.90]
+    d2_ent = max(0.05, float(d2_ent))
+    d2_sur = max(0.05, float(d2_sur))
+    hun_br = max(0.05, min(0.90, float(hun_br)))
+    if benign_kls:
+        b_kl_q = _quantile_linear(benign_kls, q_hi)
+        t_kl_med = _quantile_linear(trap_kls, 0.50) if trap_kls else b_kl_q
+        margin_kl = max(1e-3, 0.05 * max(b_kl_q, 0.5))
+        d2_kl = (0.5 * (b_kl_q + t_kl_med)) if (t_kl_med > b_kl_q + margin_kl) else (b_kl_q + margin_kl)
+        d2_kl = max(0.05, float(d2_kl))
+    else:
+        d2_kl = float(base.d2_kl_threshold)
+
+    ben_d2_far = sum(1 for e, s in zip(benign_entropies, benign_surprises) if (float(e) >= d2_ent or float(s) >= d2_sur)) / float(len(benign_entropies))
+    while ben_d2_far > float(target_max_far) + 1e-12:
+        d2_ent += margin_ent
+        d2_sur += margin_sur
+        ben_d2_far = sum(1 for e, s in zip(benign_entropies, benign_surprises) if (float(e) >= d2_ent or float(s) >= d2_sur)) / float(len(benign_entropies))
+        if d2_ent > max(benign_entropies) + 10.0 and d2_sur > max(benign_surprises) + 10.0:
+            break
+
+    ben_stn_far = sum(1 for h in benign_hungers if float(h) >= hun_br) / float(len(benign_hungers))
+    cal_cfg = BasalGangliaGateConfig(
+        hunger_brake_threshold=round(hun_br, 6),
+        d2_surprise_threshold=round(d2_sur, 6),
+        d2_kl_threshold=round(d2_kl, 6),
+        d2_entropy_threshold=round(d2_ent, 6),
+        d1_max_mtp_burst=int(base.d1_max_mtp_burst),
+        d1_min_mtp_burst=int(base.d1_min_mtp_burst),
+        d2_min_unrolls=int(base.d2_min_unrolls),
+        d2_max_unrolls=int(base.d2_max_unrolls),
+        d2_halt_kl=float(base.d2_halt_kl),
+    )
+    stats = {
+        "sentinel_seed": int(sentinel_seed),
+        "target_max_far": float(target_max_far),
+        "benign_entropy_q": round(b_ent_q, 6),
+        "benign_surprise_q": round(b_sur_q, 6),
+        "benign_hunger_q": round(b_hun_q, 6),
+        "trap_entropy_med": round(t_ent_med, 6),
+        "trap_surprise_med": round(t_sur_med, 6),
+        "trap_hunger_med": round(t_hun_med, 6),
+        "benign_d2_far": round(ben_d2_far, 6),
+        "benign_stn_far": round(ben_stn_far, 6),
+        "calibrated_cfg": cal_cfg.to_dict(),
+    }
+    return cal_cfg, stats
+
+
 __all__ = [
     "BasalGangliaDecision",
     "BasalGangliaGate",
     "BasalGangliaGateConfig",
     "BasalGangliaPathway",
+    "calibrate_basal_ganglia_quantiles",
     "evaluate_basal_ganglia_policy",
 ]

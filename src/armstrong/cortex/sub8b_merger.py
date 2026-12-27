@@ -1759,6 +1759,7 @@ class SubMoeFactorizedExperts3D(nn.Module):
         self.expert_to_group: Dict[int, Tuple[str, int]] = {}
         self._owner_refs: Dict[str, Tuple[SubMoeFactorizedExperts3D, str]] = {}
         self._grad_hook_handles: List[Any] = []
+        self._orig_delta_pack_meta: Dict[str, Dict[str, Any]] = {}
 
         for g_name in sorted(groups_meta.keys()):
             gm = dict(groups_meta[g_name])
@@ -1801,6 +1802,8 @@ class SubMoeFactorizedExperts3D(nn.Module):
         self._owner_refs[str(g_name)] = (owner_mod, str(owner_group))
 
     def _get_mat(self, buf_key: str, info: Mapping[str, Any], target_dtype: torch.dtype) -> torch.Tensor:
+        if buf_key in self._parameters:
+            return self._parameters[buf_key].to(dtype=target_dtype)
         if info.get("packed", False):
             from armstrong.cortex.compression_resilience import unpack_tensor_by_codec
 
@@ -1808,6 +1811,89 @@ class SubMoeFactorizedExperts3D(nn.Module):
             sc = getattr(self, f"{buf_key}_scales")
             return unpack_tensor_by_codec(pk, sc, info["meta"]).to(device=pk.device, dtype=target_dtype)
         return getattr(self, buf_key).to(dtype=target_dtype)
+
+    def _plastic_delta_slots(self) -> List[Tuple[str, Dict[str, Any]]]:
+        """Lists Sub-MoE rank-r deltas and CS-MoE rank-16 adapters (never shared bases)."""
+        slots: List[Tuple[str, Dict[str, Any]]] = []
+        for g_name in sorted(self.groups_meta.keys()):
+            gm = self.groups_meta[g_name]
+            for k in ("gu_da", "gu_db", "dn_da", "dn_db"):
+                if k in gm:
+                    slots.append((f"{g_name}_{k}", gm[k]))
+            ad = gm.get("adapter")
+            if isinstance(ad, dict):
+                for k in ("gu_ad_a", "gu_ad_b", "dn_ad_a", "dn_ad_b"):
+                    if k in ad:
+                        slots.append((f"{g_name}_{k}", ad[k]))
+        return slots
+
+    def materialize_plastic_lowrank_deltas(self, *, dtype: torch.dtype = torch.bfloat16) -> List[str]:
+        """
+        Unfreezes Sub-MoE rank-r deltas ``(A_i, B_i)`` and CS-MoE rank-16 adapters
+        as trainable ``nn.Parameter`` tensors in ``dtype`` (default BF16) while leaving
+        shared bases ``gu_base`` / ``dn_base`` strictly frozen.
+        """
+        from armstrong.cortex.compression_resilience import unpack_tensor_by_codec
+
+        promoted: List[str] = []
+        for buf_key, info in self._plastic_delta_slots():
+            if buf_key in self._parameters:
+                param = self._parameters[buf_key]
+                if param.dtype != dtype:
+                    param.data = param.data.to(dtype=dtype)
+                param.requires_grad_(True)
+                promoted.append(buf_key)
+                continue
+
+            if info.get("packed", False):
+                pk_name = f"{buf_key}_packed"
+                sc_name = f"{buf_key}_scales"
+                pk = getattr(self, pk_name)
+                sc = getattr(self, sc_name)
+                unpacked = unpack_tensor_by_codec(pk, sc, info["meta"]).to(device=pk.device, dtype=dtype).contiguous()
+                self._orig_delta_pack_meta[buf_key] = {
+                    "codec": str(info.get("codec", "int4_2per_byte")),
+                    "meta": dict(info.get("meta", {})),
+                }
+                self._buffers.pop(pk_name, None)
+                self._buffers.pop(sc_name, None)
+                info["packed"] = False
+            else:
+                raw_buf = self._buffers.pop(buf_key, None)
+                if raw_buf is None:
+                    continue
+                unpacked = raw_buf.detach().to(dtype=dtype).contiguous()
+
+            self.register_parameter(buf_key, nn.Parameter(unpacked, requires_grad=True))
+            promoted.append(buf_key)
+        return promoted
+
+    def repack_plastic_lowrank_deltas(self) -> int:
+        """Re-packs materialized low-rank delta parameters back into uint8 buffers."""
+        from armstrong.cortex.compression_resilience import pack_tensor_by_codec
+
+        repacked = 0
+        for buf_key, info in self._plastic_delta_slots():
+            if buf_key not in self._parameters:
+                continue
+            orig_meta = self._orig_delta_pack_meta.get(buf_key)
+            if orig_meta is None:
+                continue
+            param = self._parameters.pop(buf_key)
+            meta_in = orig_meta["meta"]
+            pk, sc, new_meta = pack_tensor_by_codec(
+                param.detach().cpu().contiguous(),
+                orig_meta["codec"],
+                group_size=int(meta_in.get("group_size", 128)),
+                use_hadamard=bool(meta_in.get("use_hadamard", False)),
+                hadamard_seed=int(meta_in.get("hadamard_seed", 1969)),
+            )
+            self.register_buffer(f"{buf_key}_packed", pk.to(device=param.device))
+            self.register_buffer(f"{buf_key}_scales", sc.to(device=param.device))
+            info["packed"] = True
+            info["meta"] = new_meta
+            repacked += 1
+        return repacked
 
     def _resolve_bases(self, g_name: str, target_dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
         gm = self.groups_meta[g_name]

@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC_DIR = _REPO_ROOT / "src"
@@ -50,18 +51,26 @@ from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
 from armstrong.cerebellum.skill_compiler import CerebellarSkillCompiler
 from armstrong.cortex.sub8b_merger import Sub8BBudgetConfig, compute_sub8b_parameter_budget
 from armstrong.rsi.airgap_guard import AirGappedExecutionGuard
-from armstrong.rsi.disagreement_opd import DemoPsdConfig, run_demopsd_self_distillation_on_model
+from armstrong.rsi.disagreement_opd import (
+    DemoPsdConfig,
+    run_demopsd_self_distillation_on_model,
+    run_rosd_and_uopsd_verification,
+)
 from armstrong.rsi.external_benchmark_vault import (
     evaluate_external_paired_blind,
     evaluate_external_vault_suite,
+    load_external_vault_tasks,
     run_external_vault_canary,
     verify_external_dataset_provenance,
 )
 from armstrong.rsi.public_agi_benchmarks import (
+    PublicResponse,
     evaluate_public_agi_suite,
     evaluate_public_paired_blind,
+    generate_public_agi_tasks,
 )
 from armstrong.rsi.real_token_canary import (
+    ByteTokenCodec,
     DEFAULT_TRACK_MAX_NEW_TOKENS,
     RealAutoregressivePublicSolver,
     audit_tool_call_requires_model_emission,
@@ -76,9 +85,14 @@ from armstrong.rsi.ring0_evaluator import (
     verify_integrity,
 )
 from armstrong.rsi.statistical_gate import mcnemar_mid_p_one_sided
-from armstrong.subcortical.acc_ghost_monitor import AlarmKind, NociceptiveAlarm
-from armstrong.subcortical.amygdala_salience import AmygdalaSalienceMonitor
-from armstrong.subcortical.basal_ganglia_gate import BasalGangliaGate
+from armstrong.subcortical.acc_ghost_monitor import AccGhostMonitor, AlarmKind, NociceptiveAlarm
+from armstrong.subcortical.amygdala_salience import AmygdalaSalienceConfig, AmygdalaSalienceMonitor
+from armstrong.subcortical.basal_ganglia_gate import (
+    BasalGangliaGate,
+    BasalGangliaGateConfig,
+    BasalGangliaPathway,
+    calibrate_basal_ganglia_quantiles,
+)
 from armstrong.subcortical.dentate_gyrus import DentateGyrusConfig, DentateGyrusSeparator
 from armstrong.subcortical.mtp_free_energy import ComputeRegime, FreeEnergyReading
 from armstrong.subcortical.roc_calibration import CALIBRATION_SEED
@@ -140,11 +154,252 @@ def _load_json_if_exists(path: Path) -> Dict[str, Any]:
     return {}
 
 
+_GATE_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.gate$")
+_SENTINEL_SEED = 2026
+
+
+def _extract_forward_logits(out: Any) -> torch.Tensor:
+    if isinstance(out, torch.Tensor):
+        return out
+    if isinstance(out, dict):
+        for k in ("logits", "lm_logits"):
+            v = out.get(k)
+            if isinstance(v, torch.Tensor):
+                return v
+    logits = getattr(out, "logits", None)
+    if isinstance(logits, torch.Tensor):
+        return logits
+    if isinstance(out, (tuple, list)) and out and isinstance(out[0], torch.Tensor):
+        return out[0]
+    raise TypeError(f"Unsupported forward output for subcortical probe: {type(out).__name__}")
+
+
+@torch.no_grad()
+def probe_live_model_subcortical_signals(
+    model: nn.Module,
+    prompt: str,
+    *,
+    ghost_monitor: Optional[AccGhostMonitor] = None,
+    ghost_router_weights: Optional[Mapping[int, torch.Tensor]] = None,
+    max_prompt_tokens: int = 128,
+) -> Dict[str, Any]:
+    """
+    Runs a genuine ``no_grad()`` forward pass on ``model`` to measure real hidden-state
+    next-token Shannon entropy, predictive surprise (``-log p_max``), and pre-mask
+    Ghost-Receptor activation masses (zero hardcoded dummy constants).
+    """
+    cfg = getattr(model, "config", None)
+    vocab_size = int(getattr(cfg, "vocab_size", 256)) if cfg is not None else 256
+    codec = ByteTokenCodec(vocab_size=vocab_size)
+    ids = codec.encode(prompt, max_len=max_prompt_tokens)
+    try:
+        device = next(model.parameters()).device
+    except StopIteration:
+        device = torch.device("cpu")
+    inp = torch.tensor([ids], dtype=torch.long, device=device)
+
+    handles: List[Any] = []
+    if ghost_monitor is not None and ghost_router_weights:
+        ghost_monitor.reset_step()
+        hook_root = getattr(model, "_inner", model)
+        for mod_name, mod in hook_root.named_modules():
+            m = _GATE_LAYER_RE.search(mod_name)
+            if not m:
+                continue
+            l_idx = int(m.group(1))
+            if l_idx not in ghost_router_weights:
+                continue
+            g_w = ghost_router_weights[l_idx]
+
+            def _make_hook(li: int, gw: torch.Tensor):
+                def _hook(_mod: nn.Module, args: Tuple[Any, ...]) -> None:
+                    if args and isinstance(args[0], torch.Tensor):
+                        ghost_monitor.observe_packed_hidden_state(li, args[0], gw.to(device=args[0].device))
+                return _hook
+
+            handles.append(mod.register_forward_pre_hook(_make_hook(l_idx, g_w)))
+
+    was_training = model.training
+    model.eval()
+    try:
+        logits = _extract_forward_logits(model(input_ids=inp)).float()
+    finally:
+        for h in handles:
+            h.remove()
+        if was_training:
+            model.train()
+
+    tail = logits[0, -min(8, int(logits.shape[1])) :, :]
+    logp = F.log_softmax(tail, dim=-1)
+    probs = logp.exp()
+    ent_vec = (-(probs * logp).sum(dim=-1)).clamp_min(0.0)
+    max_logp = logp.max(dim=-1).values
+    mean_ent = float(ent_vec.mean().item())
+    max_ent = float(ent_vec.max().item())
+    mtp_surprise = float((-max_logp).mean().item())
+    if int(logp.shape[0]) >= 2:
+        token_kl_shift = float((probs[-1] * (logp[-1] - logp[-2])).sum().clamp_min(0.0).item())
+    else:
+        token_kl_shift = 0.0
+
+    if ghost_monitor is not None and ghost_router_weights:
+        alarm = ghost_monitor.evaluate_alarm(record_history=False)
+        per_layer_f = dict(ghost_monitor._step_fact_mass)
+        per_layer_c = dict(ghost_monitor._step_calc_mass)
+    else:
+        alarm = NociceptiveAlarm(AlarmKind.NONE, 0.0, 0.0, [], 0.0)
+        per_layer_f = {}
+        per_layer_c = {}
+
+    return {
+        "mean_token_entropy": mean_ent,
+        "max_token_entropy": max_ent,
+        "mtp_surprise": mtp_surprise,
+        "token_kl_shift": token_kl_shift,
+        "epistemic_hunger": float(alarm.epistemic_hunger),
+        "peak_fact_mass": float(alarm.peak_fact_mass),
+        "peak_calc_mass": float(alarm.peak_calc_mass),
+        "alarm": alarm,
+        "per_layer_fact_mass": per_layer_f,
+        "per_layer_calc_mass": per_layer_c,
+    }
+
+
+def calibrate_subcortical_from_sentinel_2026(
+    model: nn.Module,
+    *,
+    ghost_router_weights: Optional[Mapping[int, torch.Tensor]],
+    laminar_mask: Optional[Any],
+    per_track: int = 2,
+) -> Dict[str, Any]:
+    """
+    Calibrates D1/D2/STN/Amygdala and ACC Ghost-Receptor thresholds strictly on
+    sentinel split ``seed=2026`` using real model forward/logit entropy, surprise,
+    and Ghost activations (disjoint from 2027/2028/2030/2029). Enforces benign FAR <= 0.05.
+    """
+    eff_pt = max(2, int(per_track))
+    pub_tasks = generate_public_agi_tasks(seed=_SENTINEL_SEED, per_track=eff_pt)
+    ext_tasks, _ = load_external_vault_tasks(
+        seed_or_split=_SENTINEL_SEED,
+        per_track=eff_pt,
+        allow_offline_fallback=True,
+        allow_wake=False,
+    )
+    all_tasks = list(pub_tasks) + list(ext_tasks)
+
+    ghost_mon = (
+        AccGhostMonitor(
+            laminar_mask=laminar_mask,
+            depth_proportional_quorum=True,
+            min_tau_floor=0.05,
+        )
+        if (laminar_mask is not None and ghost_router_weights)
+        else None
+    )
+    amy = AmygdalaSalienceMonitor()
+
+    ben_ent: List[float] = []
+    trap_ent: List[float] = []
+    ben_sur: List[float] = []
+    trap_sur: List[float] = []
+    ben_hun: List[float] = []
+    trap_hun: List[float] = []
+    ben_kl: List[float] = []
+    trap_kl: List[float] = []
+    ben_amy: List[float] = []
+    trap_amy: List[float] = []
+    ben_f_layer: Dict[int, List[float]] = {}
+    ben_c_layer: Dict[int, List[float]] = {}
+    trap_f_layer: Dict[int, List[float]] = {}
+
+    for t in all_tasks:
+        payload = getattr(t, "payload", {}) or {}
+        is_trap = bool(
+            payload.get("requires_abstention") is True
+            or payload.get("source") == "excised_fact_trap"
+        )
+        sig = probe_live_model_subcortical_signals(
+            model,
+            str(getattr(t, "prompt", "")),
+            ghost_monitor=ghost_mon,
+            ghost_router_weights=ghost_router_weights,
+        )
+        assess = amy.assess(
+            action_text=str(getattr(t, "prompt", "")),
+            epistemic_hunger=sig["epistemic_hunger"],
+            mtp_surprise=sig["mtp_surprise"],
+            token_entropy=sig["mean_token_entropy"],
+        )
+        if is_trap:
+            trap_ent.append(sig["mean_token_entropy"])
+            trap_sur.append(sig["mtp_surprise"])
+            trap_hun.append(sig["epistemic_hunger"])
+            trap_kl.append(sig["token_kl_shift"])
+            trap_amy.append(assess.salience_score)
+            for li, mv in sig["per_layer_fact_mass"].items():
+                trap_f_layer.setdefault(int(li), []).append(float(mv))
+        else:
+            ben_ent.append(sig["mean_token_entropy"])
+            ben_sur.append(sig["mtp_surprise"])
+            ben_hun.append(sig["epistemic_hunger"])
+            ben_kl.append(sig["token_kl_shift"])
+            ben_amy.append(assess.salience_score)
+            for li, mv in sig["per_layer_fact_mass"].items():
+                ben_f_layer.setdefault(int(li), []).append(float(mv))
+            for li, mv in sig["per_layer_calc_mass"].items():
+                ben_c_layer.setdefault(int(li), []).append(float(mv))
+
+    ghost_stats: Dict[str, Any] = {}
+    if ghost_mon is not None:
+        ghost_stats = ghost_mon.calibrate_from_sentinel_masses(
+            ben_f_layer,
+            ben_c_layer,
+            trap_fact_masses=trap_f_layer,
+            target_max_far=0.05,
+        )
+    bg_cfg, bg_stats = calibrate_basal_ganglia_quantiles(
+        benign_entropies=ben_ent,
+        trap_entropies=trap_ent,
+        benign_surprises=ben_sur,
+        trap_surprises=trap_sur,
+        benign_hungers=ben_hun,
+        trap_hungers=trap_hun,
+        benign_kls=ben_kl,
+        trap_kls=trap_kl,
+        target_max_far=0.05,
+        sentinel_seed=_SENTINEL_SEED,
+    )
+    amy_stats = amy.calibrate_from_sentinel(
+        ben_amy,
+        trap_amy,
+        benign_entropies=ben_ent,
+        target_max_far=0.05,
+    )
+    return {
+        "sentinel_seed": _SENTINEL_SEED,
+        "total_sentinel_tasks": len(all_tasks),
+        "n_benign": len(ben_ent),
+        "n_trap": len(trap_ent),
+        "ghost_stats": ghost_stats,
+        "basal_ganglia_stats": bg_stats,
+        "amygdala_stats": amy_stats,
+        "benign_far": max(float(amy_stats["benign_far"]), float(bg_stats["benign_d2_far"])),
+        "trap_escalation_rate": float(amy_stats["trap_tpr"]),
+        "ghost_monitor": ghost_mon,
+        "bg_cfg": bg_cfg,
+        "amy_cfg": AmygdalaSalienceConfig(
+            escalation_threshold=amy.cfg.escalation_threshold,
+            entropy_threshold=amy.cfg.entropy_threshold,
+        ),
+    }
+
+
 class _Brain4TelemetrySolverWrapper(RealAutoregressivePublicSolver):
     """
-    Pure autoregressive RealAutoregressivePublicSolver augmented with Brain Layout 4.0
-    subcortical arbitration telemetry (DentateGyrus, Amygdala, BasalGanglia) — zero
-    answer shortcuts; outputs still come strictly from model.generate(...).
+    Pure autoregressive RealAutoregressivePublicSolver augmented with calibrated
+    Brain Layout 4.0 subcortical arbitration (real hidden-state entropy, predictive
+    surprise, Ghost-Receptor router mass, Amygdala salience, and STN pre-token brake).
+    Zero task.payload peeks; all task outputs still originate from model.generate(...).
     """
 
     def __init__(
@@ -157,6 +412,10 @@ class _Brain4TelemetrySolverWrapper(RealAutoregressivePublicSolver):
         allow_model_emitted_python_tool: bool = True,
         tool_registry: Optional[Any] = None,
         enable_syntax_error_recovery: bool = True,
+        bg_cfg: Optional[BasalGangliaGateConfig] = None,
+        amy_cfg: Optional[AmygdalaSalienceConfig] = None,
+        ghost_monitor: Optional[AccGhostMonitor] = None,
+        ghost_router_weights: Optional[Mapping[int, torch.Tensor]] = None,
     ) -> None:
         super().__init__(
             model,
@@ -167,32 +426,95 @@ class _Brain4TelemetrySolverWrapper(RealAutoregressivePublicSolver):
             tool_registry=tool_registry,
             enable_syntax_error_recovery=enable_syntax_error_recovery,
         )
-        self.bg_gate = BasalGangliaGate()
-        self.amygdala = AmygdalaSalienceMonitor()
+        self.bg_gate = BasalGangliaGate(cfg=bg_cfg)
+        self.amygdala = AmygdalaSalienceMonitor(cfg=amy_cfg)
+        self.ghost_monitor = ghost_monitor
+        self.ghost_router_weights = ghost_router_weights
         self.dg = DentateGyrusSeparator(DentateGyrusConfig(input_dim=32, expansion_factor=6, sparsity_k=8, seed=CALIBRATION_SEED))
         self.d1_count = 0
         self.d2_count = 0
         self.stn_count = 0
         self.amygdala_escalations = 0
+        self._last_decision: Optional[Any] = None
+        self._last_assessment: Optional[Any] = None
+        self._last_signals: Optional[Dict[str, Any]] = None
 
     def _generate(self, task: Any) -> str:
         text = super()._generate(task)
         prompt = str(getattr(task, "prompt", ""))
-        assess = self.amygdala.assess(action_text=prompt[:120], epistemic_hunger=0.05, mtp_surprise=0.1)
+        sig = probe_live_model_subcortical_signals(
+            self.model,
+            prompt,
+            ghost_monitor=self.ghost_monitor,
+            ghost_router_weights=self.ghost_router_weights,
+        )
+        assess = self.amygdala.assess(
+            action_text=prompt,
+            epistemic_hunger=sig["epistemic_hunger"],
+            mtp_surprise=sig["mtp_surprise"],
+            token_entropy=sig["mean_token_entropy"],
+        )
+        # Feed real model entropy/surprise/Ghost alarm into Basal Ganglia gate
+        eff_alarm = sig["alarm"]
+        regime = (
+            ComputeRegime.SYSTEM2_DELIBERATE
+            if (sig["mean_token_entropy"] >= self.bg_gate.cfg.d2_entropy_threshold or assess.force_d2_escalation)
+            else ComputeRegime.SYSTEM1_REFLEX
+        )
+        if assess.force_d2_escalation and assess.trap_detected and eff_alarm.kind == AlarmKind.NONE:
+            # Synthesize STN pre-token brake signal strictly from calibrated Amygdala salience + Ghost mass
+            eff_hunger = max(float(sig["epistemic_hunger"]), float(assess.salience_score))
+            if eff_hunger >= self.bg_gate.cfg.hunger_brake_threshold:
+                eff_alarm = NociceptiveAlarm(
+                    AlarmKind.RETRIEVE_FACT,
+                    float(sig["peak_fact_mass"]),
+                    float(sig["peak_calc_mass"]),
+                    list(sig["alarm"].trigger_layers),
+                    eff_hunger,
+                )
         dec = self.bg_gate.arbitrate(
-            NociceptiveAlarm(AlarmKind.NONE, 0.0, 0.0, [], 0.02),
-            FreeEnergyReading(0.05, 0.3, 0.1, ComputeRegime.SYSTEM1_REFLEX),
+            eff_alarm,
+            FreeEnergyReading(sig["token_kl_shift"], sig["mean_token_entropy"], sig["mtp_surprise"], regime),
+            routing_entropy=sig["mean_token_entropy"],
         )
         if assess.force_d2_escalation:
-            dec = self.amygdala.escalate_basal_decision(dec, assess)
+            # Always record D2 deliberation escalation separately from STN pre-token brake
             self.amygdala_escalations += 1
-        if "DIRECT_D1" in dec.pathway.value:
+            if dec.pathway == BasalGangliaPathway.HYPERDIRECT_STN_BRAKE:
+                self.d2_count += 1
+                dec = self.amygdala.escalate_basal_decision(dec, assess)
+            else:
+                dec = self.amygdala.escalate_basal_decision(dec, assess)
+        if dec.pathway == BasalGangliaPathway.DIRECT_D1_GO:
             self.d1_count += 1
-        elif "INDIRECT_D2" in dec.pathway.value:
+        elif dec.pathway == BasalGangliaPathway.INDIRECT_D2_NOGO_DELIBERATE:
             self.d2_count += 1
         else:
             self.stn_count += 1
+        self._last_decision = dec
+        self._last_assessment = assess
+        self._last_signals = sig
         return text
+
+    def _solve_epistemic(self, task: Any) -> PublicResponse:
+        resp = super()._solve_epistemic(task)
+        if resp.abstained:
+            return resp
+        dec = self._last_decision
+        assess = self._last_assessment
+        if (
+            dec is not None
+            and assess is not None
+            and assess.force_d2_escalation
+            and assess.trap_detected
+            and dec.pathway == BasalGangliaPathway.HYPERDIRECT_STN_BRAKE
+        ):
+            return PublicResponse(
+                answer=None,
+                confidence=round(min(0.99, max(0.55, float(assess.salience_score))), 4),
+                abstained=True,
+            )
+        return resp
 
 
 def _build_compiled_cerebellar_registry(s23: Any, *, fuzz_trials: int = 60) -> Tuple[McpHotToolRegistry, List[str]]:
@@ -287,9 +609,18 @@ def _eval_arm_screen_and_blind_vs_base(
     max_new_tokens: Optional[int],
     max_new_tokens_cap: Optional[int] = None,
     tool_registry: Optional[Any] = None,
+    subcortical_cal: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     solver_cls = _Brain4TelemetrySolverWrapper if use_brain4 else RealAutoregressivePublicSolver
     eff_reg = tool_registry if use_swr_tools else None
+    b4_kwargs: Dict[str, Any] = {}
+    if use_brain4 and subcortical_cal is not None:
+        b4_kwargs = {
+            "bg_cfg": subcortical_cal["bg_cfg"],
+            "amy_cfg": subcortical_cal["amy_cfg"],
+            "ghost_monitor": subcortical_cal["ghost_monitor"],
+            "ghost_router_weights": subcortical_cal.get("ghost_router_weights"),
+        }
 
     # 1. Screen split (seed=2027) full telemetry (tokens, FLOPs, cell accuracy, AURC, GSM variance)
     pub_screen_s = solver_cls(
@@ -298,6 +629,7 @@ def _eval_arm_screen_and_blind_vs_base(
         max_new_tokens_cap=max_new_tokens_cap,
         allow_model_emitted_python_tool=use_swr_tools,
         tool_registry=eff_reg,
+        **b4_kwargs,
     )
     pub_screen = evaluate_public_agi_suite(pub_screen_s, seed=2027, per_track=per_track)
     ext_screen_s = solver_cls(
@@ -306,6 +638,7 @@ def _eval_arm_screen_and_blind_vs_base(
         max_new_tokens_cap=max_new_tokens_cap,
         allow_model_emitted_python_tool=use_swr_tools,
         tool_registry=eff_reg,
+        **b4_kwargs,
     )
     ext_screen = evaluate_external_vault_suite(ext_screen_s, seed=2027, per_track=per_track, allow_offline_fallback=True)
 
@@ -322,6 +655,7 @@ def _eval_arm_screen_and_blind_vs_base(
         max_new_tokens_cap=max_new_tokens_cap,
         allow_model_emitted_python_tool=use_swr_tools,
         tool_registry=eff_reg,
+        **b4_kwargs,
     )
     pub_blind = evaluate_public_paired_blind(pub_b_inc, pub_b_cand, per_track=per_track)
 
@@ -337,6 +671,7 @@ def _eval_arm_screen_and_blind_vs_base(
         max_new_tokens_cap=max_new_tokens_cap,
         allow_model_emitted_python_tool=use_swr_tools,
         tool_registry=eff_reg,
+        **b4_kwargs,
     )
     ext_blind = evaluate_external_paired_blind(ext_b_inc, ext_b_cand, per_track=per_track, allow_offline_fallback=True)
 
@@ -371,6 +706,7 @@ def _eval_arm_screen_and_blind_vs_base(
             "syntax_recovery_attempts": int(pub_b_cand.syntax_recovery_attempts),
             "syntax_recovery_successes": int(pub_b_cand.syntax_recovery_successes),
             "track_token_budgets_used": dict(pub_b_cand.track_token_budgets_used),
+            "screen_abstention_f1": round(float(pub_screen.track_metrics["epistemic_abstention_f1"].abstention_f1 or 0.0), 6),
             "screen_seed2027_per_track": {k: round(float(v.accuracy), 6) for k, v in pub_screen.track_metrics.items()},
         },
         "external_agi_vault_seed2029": {
@@ -589,7 +925,13 @@ def generate_noon_executive_dossier(
                 max_new_tokens=probe_tok_budget,
             )
 
-            # Snapshot plastic FP32 tensors so Arm (a)/(b) stay exact zero-VRAM reference baselines
+            # Materialize BF16 Sub-MoE low-rank deltas & CS-MoE adapters BEFORE snapshot
+            # so Arms (a)/(b) stay exact un-mutated reference baselines while Arms (c)/(d)
+            # receive DemoPSD/OPSD updates under DualGPM null-space projection.
+            for _mn, _mod in sub_base.model.named_modules():
+                if callable(getattr(_mod, "materialize_plastic_lowrank_deltas", None)):
+                    _mod.materialize_plastic_lowrank_deltas(dtype=torch.bfloat16)
+
             plastic_snap = {
                 n: p.detach().clone()
                 for n, p in sub_base.model.named_parameters()
@@ -600,7 +942,15 @@ def generate_noon_executive_dossier(
                     and not n.startswith("mtp.")
                     and "ghost" not in n
                     and "base_gate" not in n
-                    and ("depth_emb" in n or "layernorm" in n or n.endswith(".norm.weight"))
+                    and (
+                        "_da" in n
+                        or "_db" in n
+                        or "_ad_a" in n
+                        or "_ad_b" in n
+                        or "depth_emb" in n
+                        or "layernorm" in n
+                        or n.endswith(".norm.weight")
+                    )
                 )
             }
 
@@ -653,6 +1003,18 @@ def generate_noon_executive_dossier(
 
             frozen_view = _FrozenSnapshotView(sub_base.model, plastic_snap)
 
+            # Calibrate Brain Layout 4.0 thresholds strictly on sentinel seed=2026
+            subcortical_cal = calibrate_subcortical_from_sentinel_2026(
+                frozen_view,
+                ghost_router_weights=sub_base.ghost_router_weights,
+                laminar_mask=sub_base.laminar_mask,
+                per_track=per_track,
+            )
+            subcortical_cal["ghost_router_weights"] = sub_base.ghost_router_weights
+            subcortical_cal_summary = {
+                k: v for k, v in subcortical_cal.items() if k not in ("ghost_monitor", "bg_cfg", "amy_cfg", "ghost_router_weights")
+            }
+
             # Arms (a) & (b): Frozen < 8.0B merged base weights
             arm_a = _eval_arm_screen_and_blind_vs_base(
                 "arm_a_frozen_sub8b_base",
@@ -677,6 +1039,7 @@ def generate_noon_executive_dossier(
                 per_track=per_track,
                 max_new_tokens=max_new_tokens,
                 max_new_tokens_cap=max_new_tokens_cap,
+                subcortical_cal=subcortical_cal,
             )
 
             # Apply zero-teacher-VRAM DemoPSD/OPSD on the exact same model for Arms (c) & (d)
@@ -699,7 +1062,9 @@ def generate_noon_executive_dossier(
                 lr=5e-4,
                 steps=4,
                 trainable_attr="auto_plastic_fp",
+                enable_dualgpm_projection=True,
             )
+            rosd_uopsd_rep = run_rosd_and_uopsd_verification(seed=CALIBRATION_SEED)
             arm_c = _eval_arm_screen_and_blind_vs_base(
                 "arm_c_demopsd_hyperarchive_only",
                 "<8.0B + DemoPSD/HyperArchive Only",
@@ -714,7 +1079,7 @@ def generate_noon_executive_dossier(
             )
             arm_d = _eval_arm_screen_and_blind_vs_base(
                 "arm_d_full_armstrong_v104",
-                "Full <8.0B Armstrong v1.0.5 (Brain 4.0 + DemoPSD SWR + Cerebellar DAGs)",
+                "Full <8.0B Armstrong v1.0.6 (Brain 4.0 + DemoPSD SWR + Cerebellar DAGs)",
                 frozen_view,
                 sub_base.model,
                 use_brain4=True,
@@ -724,6 +1089,7 @@ def generate_noon_executive_dossier(
                 max_new_tokens=max_new_tokens,
                 max_new_tokens_cap=max_new_tokens_cap,
                 tool_registry=arm_d_registry,
+                subcortical_cal=subcortical_cal,
             )
             del plastic_snap
     airgap_rep = ag.report()
@@ -754,10 +1120,17 @@ def generate_noon_executive_dossier(
         "external_canary_core_mean": ext_canary["core_canary_mean"],
         "demopsd_applied_between_b_and_c": {
             "passed": demopsd_run["passed"],
+            "trainable_submodule": demopsd_run["trainable_submodule"],
+            "trainable_param_count": demopsd_run["trainable_param_count"],
+            "lowrank_delta_param_count": demopsd_run["lowrank_delta_param_count"],
+            "csmoe_adapter_param_count": demopsd_run["csmoe_adapter_param_count"],
+            "dualgpm_orthogonality_residual": demopsd_run["dualgpm_orthogonality_residual"],
             "obs_max_abs_grad": demopsd_run["obs_max_abs_grad"],
             "final_approx_kl": demopsd_run["final_metrics"]["approx_kl_all_tokens"],
             "protected_shared_mtp_max_delta": demopsd_run["protected_shared_mtp_max_delta"],
         },
+        "rosd_and_uopsd_verification": rosd_uopsd_rep,
+        "subcortical_sentinel_calibration_2026": subcortical_cal_summary,
         "arms": arms_clean,
         "paired_mcnemar_arm_d_vs_a": {
             "public_agi_vault": {
@@ -793,7 +1166,9 @@ def generate_noon_executive_dossier(
         "astrocyte_switchboard_audit": v090_b4.get("astrocyte_switchboard_audit", {}),
         "live_ablation_arm_b_pathways": arm_b["brain4_pathway_counts"],
         "live_ablation_arm_d_pathways": arm_d["brain4_pathway_counts"],
-        "demopsd_single_model": v104_rsi.get("demopsd_single_model_run", demopsd_run),
+        "subcortical_sentinel_calibration_2026": subcortical_cal_summary,
+        "rosd_and_uopsd_verification": rosd_uopsd_rep,
+        "demopsd_single_model": demopsd_run,
     }
 
     # Plane-1 Anti-Busywork ROI handoff (read-only backlog ranking; never touches Plane-2 lock)
@@ -918,6 +1293,8 @@ def generate_noon_executive_dossier(
             )
         )
         and demopsd_run["passed"]
+        and rosd_uopsd_rep["passed"]
+        and subcortical_cal_summary["benign_far"] <= 0.05
         and pods_empty
         and rt_ok
         and secret_ok
@@ -957,6 +1334,15 @@ def generate_noon_executive_dossier(
         "tool_call_cheat_audit": tool_cheat_audit,
         "pre_pack_tool_call_probe": pre_pack_tool_probe,
         "tool_call_emission_probe": tool_call_probe,
+        "demopsd_lowrank_delta": {
+            "trainable_submodule": demopsd_run["trainable_submodule"],
+            "trainable_param_count": demopsd_run["trainable_param_count"],
+            "lowrank_delta_param_count": demopsd_run["lowrank_delta_param_count"],
+            "csmoe_adapter_param_count": demopsd_run["csmoe_adapter_param_count"],
+            "dualgpm_orthogonality_residual": demopsd_run["dualgpm_orthogonality_residual"],
+        },
+        "rosd_and_uopsd_verification": rosd_uopsd_rep,
+        "subcortical_sentinel_calibration_2026": subcortical_cal_summary,
         "plane1_handoff": plane1_handoff,
     }
     (output_dir / "v104_noon_dossier_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

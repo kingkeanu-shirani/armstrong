@@ -186,9 +186,9 @@ class EndogenousRsiConfig:
 
 @dataclass
 class BrainLayout4Config:
-    """Opt-in v1.0.2 Brain Layout 4.0 subcortical closure (Dentate Gyrus, Amygdala, Astrocyte)."""
+    """v1.0.6 Brain Layout 4.0 subcortical closure (Dentate Gyrus, Amygdala, Astrocyte)."""
 
-    enable_brain_layout_4: bool = False
+    enable_brain_layout_4: bool = True
     dg_expansion_factor: int = 6
     dg_sparsity_k: int = 16
     amygdala_escalation_threshold: float = 0.55
@@ -316,7 +316,7 @@ class ArmstrongConfig:
             generations_per_epoch=int(ersi_raw.get("generations_per_epoch", 5)),
         )
         brain4 = BrainLayout4Config(
-            enable_brain_layout_4=bool(brain4_raw.get("enable_brain_layout_4", False)),
+            enable_brain_layout_4=bool(brain4_raw.get("enable_brain_layout_4", True)),
             dg_expansion_factor=int(brain4_raw.get("dg_expansion_factor", 6)),
             dg_sparsity_k=int(brain4_raw.get("dg_sparsity_k", 16)),
             amygdala_escalation_threshold=float(brain4_raw.get("amygdala_escalation_threshold", 0.55)),
