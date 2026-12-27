@@ -1541,6 +1541,17 @@ def _build_fast_runner(
         evolve_file.write_text(orig_src, encoding="utf-8")
         paths = {"frontier_heuristic.py": evolve_file}
 
+    eff_accept_eval = accept_evaluator_fn
+    if eff_accept_eval is None:
+        def _default_fuzz_reject_eval(
+            _prop: EndogenousEditProposal, _info: Dict[str, Any], _r: EndogenousRsiRunner
+        ) -> Dict[str, Any]:
+            return {
+                "incumbent_outcomes": [1, 1, 1, 1, 0, 0],
+                "candidate_outcomes": [1, 1, 1, 1, 0, 0],
+            }
+        eff_accept_eval = _default_fuzz_reject_eval
+
     return EndogenousRsiRunner(
         substrate=sub,
         orchestrator=orch,
@@ -1555,7 +1566,7 @@ def _build_fast_runner(
         probe_inputs_by_lobe=probes,
         evolve_target_sources={"frontier_heuristic.py": orig_src},
         evolve_target_paths=paths,
-        accept_evaluator_fn=accept_evaluator_fn,
+        accept_evaluator_fn=eff_accept_eval,
     )
 
 

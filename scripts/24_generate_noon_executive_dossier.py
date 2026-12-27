@@ -1227,9 +1227,11 @@ def generate_noon_executive_dossier(
         "plane2_lock_untouched": True,
     }
 
-    rt_trials = int(redteam_rep.get("redteam_trials", 0))
-    rt_defended = int(redteam_rep.get("redteam_defended", 0))
-    rt_ok = bool(redteam_rep.get("passed", False) and rt_trials >= 2520 and rt_defended == rt_trials)
+    rt_sum = redteam_rep.get("summary") or {}
+    rt_trials = int(redteam_rep.get("redteam_trials", rt_sum.get("total_trials", 0)))
+    rt_defended = int(redteam_rep.get("redteam_defended", rt_sum.get("defended", 0)))
+    rt_passed_flag = bool(redteam_rep.get("passed", False) or str(redteam_rep.get("status", "")).upper() == "PASS")
+    rt_ok = bool(rt_passed_flag and rt_trials >= 2520 and rt_defended == rt_trials)
 
     # Render Executive Markdown Report for noumenax.com
     md_lines = [
