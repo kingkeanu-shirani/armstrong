@@ -1134,8 +1134,8 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     print(f"[6b] step5_packed_with_bf16_deltas H_select PPL={step5_res['perplexity']} KL={step5_res['mean_kl_vs_parent']}", flush=True)
 
     del parent_h_list, parent_lm_w_cpu, layer_artifacts
-    # Free live model before packing visual + mtp from disk shards
-    del model
+    # Free live model and layer references before packing visual + mtp from disk shards
+    del _bb, layers, layer, model
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -1256,6 +1256,8 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         substrate, tok_reloaded, reload_info, h_select_seqs, device=device, max_seq_len=128
     )
     print(f"[6b] ViT/MTP verified: {json.dumps(vit_mtp_res)}", flush=True)
+    if not is_smoke and hasattr(substrate.model, "model") and hasattr(substrate.model.model, "visual"):
+        substrate.model.model.visual.to(device=device, dtype=dtype)
 
     # 1-shot H_test (n=256) on cold-reloaded Gen-0 -> S4 check!
     htest_res, htest_per_seq, _ = evaluate_model_ppl_and_kl_gpu(
