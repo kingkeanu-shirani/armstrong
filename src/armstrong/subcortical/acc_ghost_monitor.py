@@ -12,9 +12,10 @@ from armstrong.cortex.chap_surgery import BrodmannLaminarMask
 
 class AlarmKind(str, Enum):
     NONE = "NONE"
-    RETRIEVE_FACT = "RETRIEVE_FACT"   # Missing trivia/entity memory -> query HippoRAG / Web Search MCP
-    EXECUTE_CALC = "EXECUTE_CALC"     # Missing arithmetic/numeric circuit -> fire SymPy / Python REPL MCP
-    DUAL_GROUNDING = "DUAL_GROUNDING" # Both factual lookup and calculation required
+    RETRIEVE_FACT = "RETRIEVE_FACT"         # Missing trivia/entity memory -> query retrieval MCP
+    EXECUTE_CALC = "EXECUTE_CALC"           # Missing arithmetic/numeric circuit -> fire SymPy / Python REPL MCP
+    DUAL_GROUNDING = "DUAL_GROUNDING"       # Both factual lookup and calculation required
+    GHOST_REASON_LOSS = "GHOST_REASON_LOSS" # Excised positive-reasoning-saliency expert mass (Issue 3.4)
 
 
 @dataclass
@@ -199,6 +200,7 @@ class AccGhostMonitor:
         min_persistent_tokens: int = 1,
         min_tau_floor: float = 0.05,
         depth_proportional_quorum: bool = False,
+        block_post_obs_refire: bool = True,
     ) -> None:
         self.mask = laminar_mask
         self.tau_fact: Dict[int, float] = {l: tau_fact for l in laminar_mask.layers}
@@ -220,8 +222,12 @@ class AccGhostMonitor:
 
         self._step_fact_mass: Dict[int, float] = {}
         self._step_calc_mass: Dict[int, float] = {}
+        self._step_reason_loss_mass: Dict[int, float] = {}
         self._fact_quorum_history: Deque[bool] = deque(maxlen=max(1, self.persistence_window - 1))
         self._calc_quorum_history: Deque[bool] = deque(maxlen=max(1, self.persistence_window - 1))
+        # Post-<obs> duplicate re-firing suppression per episode (Issue 1.6)
+        self.block_post_obs_refire: bool = bool(block_post_obs_refire)
+        self._suppressed_modalities: set[AlarmKind] = set()
 
     def active_sentinel_count(self) -> int:
         """Returns the max count of active (unmuted, ``tau < 1.0``) sentinels across fact/calc."""
@@ -259,16 +265,28 @@ class AccGhostMonitor:
         )
 
     def reset_episode(self) -> None:
-        """Clears both per-step observations and rolling token-window persistence history."""
+        """Clears per-step observations, rolling token-window history, and post-<obs> suppression."""
         self._step_fact_mass.clear()
         self._step_calc_mass.clear()
+        self._step_reason_loss_mass.clear()
+        self._suppressed_modalities.clear()
         maxlen = max(1, int(self.persistence_window) - 1)
         self._fact_quorum_history = deque(maxlen=maxlen)
         self._calc_quorum_history = deque(maxlen=maxlen)
 
+    def notify_obs_injected(self, kind: AlarmKind) -> None:
+        """Blocks duplicate re-firing of ``kind`` after its <obs> payload has been injected (Issue 1.6)."""
+        if not self.block_post_obs_refire:
+            return
+        if kind == AlarmKind.DUAL_GROUNDING:
+            self._suppressed_modalities.update({AlarmKind.RETRIEVE_FACT, AlarmKind.EXECUTE_CALC, AlarmKind.DUAL_GROUNDING})
+        elif kind != AlarmKind.NONE:
+            self._suppressed_modalities.add(kind)
+
     def reset_step(self) -> None:
         self._step_fact_mass.clear()
         self._step_calc_mass.clear()
+        self._step_reason_loss_mass.clear()
 
     def set_persistence(self, persistence_window: int, min_persistent_tokens: int) -> None:
         self.persistence_window = max(1, int(persistence_window))
@@ -289,11 +307,14 @@ class AccGhostMonitor:
 
         fact_ids = [e for e in spec.ghost_fact_experts if 0 <= e < num_cols]
         calc_ids = [e for e in spec.ghost_calc_experts if 0 <= e < num_cols]
+        rloss_ids = [e for e in getattr(spec, "ghost_reason_loss_experts", []) if 0 <= e < num_cols]
         fact_mass = float(probs[fact_ids].sum().item()) if fact_ids else 0.0
         calc_mass = float(probs[calc_ids].sum().item()) if calc_ids else 0.0
+        rloss_mass = float(probs[rloss_ids].sum().item()) if rloss_ids else 0.0
 
         self._step_fact_mass[layer_idx] = fact_mass
         self._step_calc_mass[layer_idx] = calc_mass
+        self._step_reason_loss_mass[layer_idx] = rloss_mass
 
     @torch.no_grad()
     def observe_packed_hidden_state(
@@ -332,6 +353,21 @@ class AccGhostMonitor:
         if record_history and self.persistence_window > 1:
             self._fact_quorum_history.append(bool(f_hit))
             self._calc_quorum_history.append(bool(c_hit))
+
+        # Suppress duplicate re-firing for modalities already satisfied by an injected <obs> (Issue 1.6)
+        if kind == AlarmKind.DUAL_GROUNDING:
+            f_sup = AlarmKind.RETRIEVE_FACT in self._suppressed_modalities
+            c_sup = AlarmKind.EXECUTE_CALC in self._suppressed_modalities
+            if f_sup and c_sup:
+                kind = AlarmKind.NONE
+                triggers = []
+            elif f_sup:
+                kind = AlarmKind.EXECUTE_CALC
+            elif c_sup:
+                kind = AlarmKind.RETRIEVE_FACT
+        elif kind in self._suppressed_modalities:
+            kind = AlarmKind.NONE
+            triggers = []
 
         return NociceptiveAlarm(
             kind=kind,

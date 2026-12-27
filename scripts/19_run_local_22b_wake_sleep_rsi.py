@@ -668,6 +668,8 @@ def _audit_ghost_quorum_seed2026(num_layers: int, num_experts: int) -> Dict[str,
         al_true = acc.evaluate_alarm()
     recall = 1.0 if (al_true is not None and al_true.kind == AlarmKind.RETRIEVE_FACT) else 0.0
     return {
+        "evidence_class": "solver_or_simulation",
+        "simulated_gaussian_router_mass": True,
         "sentinel_seed": SENTINEL_CAL_SEED,
         "num_layers": int(num_layers),
         "depth_proportional_quorum": quorum,

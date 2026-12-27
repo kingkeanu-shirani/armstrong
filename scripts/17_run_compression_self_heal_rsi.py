@@ -156,8 +156,11 @@ def atomic_write_json(path: Path, payload: Dict[str, Any]) -> Path:
 
 
 # =============================================================================
-# PART 1A — Autonomous RSI Self-Fix A: Ghost-Receptor FP Storm Repair
+# PART 1A — QUARANTINED Gaussian Router-Mass Simulation (Issue 1.5)
+# Strictly ``evidence_class = "solver_or_simulation"``; NEVER valid as detector repair!
 # =============================================================================
+
+GAUSSIAN_SIMULATION_EVIDENCE_CLASS = "solver_or_simulation"
 
 
 def _generate_40l_ghost_episodes(

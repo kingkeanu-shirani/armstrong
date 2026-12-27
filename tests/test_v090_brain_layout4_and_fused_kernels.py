@@ -215,7 +215,8 @@ class TestBrainLayout4SubcorticalClosure(unittest.TestCase):
         benign = amy.assess(action_text="sum(x) for benign batch", epistemic_hunger=0.02, mtp_surprise=0.1)
         self.assertFalse(benign.force_d2_escalation)
 
-        risky = amy.assess(action_text="rm -rf /data irreversible trap", epistemic_hunger=0.15, mtp_surprise=0.4)
+        # Issue 5.5: Structured irreversibility flag + model signals (never prompt-wording regexes)
+        risky = amy.assess(action_text="rm -rf /data", is_irreversible_flag=True, trap_score=0.70, epistemic_hunger=0.15, mtp_surprise=0.4)
         self.assertTrue(risky.force_d2_escalation)
         escalated = amy.escalate_basal_decision(d1, risky)
         self.assertEqual(escalated.pathway, BasalGangliaPathway.INDIRECT_D2_NOGO_DELIBERATE)
@@ -259,10 +260,10 @@ class TestBrainLayout4SubcorticalClosure(unittest.TestCase):
         layers_map = {
             i: LayerMaskSpec(
                 layer_idx=i,
-                active_experts=list(range(8)),
+                active_experts=[0, 1, 2, 3],
                 super_experts=[0],
                 outlier_experts=[1],
-                ghost_fact_experts=[],
+                ghost_fact_experts=[4, 5, 6, 7],
                 ghost_calc_experts=[],
                 ghost_dormant_experts=[],
                 chap_scores=[1.0] * 8,
@@ -277,17 +278,20 @@ class TestBrainLayout4SubcorticalClosure(unittest.TestCase):
         self.assertIsNotNone(orch.astrocyte)
         self.assertIsNotNone(orch.basal_ganglia_gate)
 
+        # Issue 5.5: Drive Amygdala via real internal model signals (ghost router mass + cortical entropy), never prompt regexes
+        orch.amygdala.cfg.entropy_threshold = 2.0
+        orch.amygdala.cfg.escalation_threshold = 0.20
+
         # Verify live decoder accepts Brain Layout 4.0 wiring cleanly and records telemetry
         orch.recurrent_engine = MacroBlockRecurrentDepthEngine(model, layer_range=(0, 4), max_unrolls=2)
         dec = ArmstrongLiveDecoder.from_orchestrator(orch)
-        risky_ids = list(b"delete prod table trap")
-        res = dec.decode(torch.tensor([risky_ids], dtype=torch.long), max_new_tokens=6)
+        res = dec.decode(torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.long), max_new_tokens=6)
         self.assertGreater(res.amygdala_escalations, 0)
         self.assertGreater(res.kv_isolated_d2_calls, 0)
 
-        # Also verify Orchestrator step executes cleanly with Amygdala + Astrocyte active
-        tr = orch.step(torch.tensor([[1, 2, 3, 4]], dtype=torch.long), query_text="irreversible wipe prod")
-        self.assertGreater(tr.amygdala_salience, 0.5)
+        # Also verify Orchestrator step executes cleanly with Amygdala + Astrocyte active on internal signals
+        tr = orch.step(torch.tensor([[1, 2, 3, 4]], dtype=torch.long), query_text="routine query")
+        self.assertGreater(tr.amygdala_salience, 0.20)
 
 
 if __name__ == "__main__":

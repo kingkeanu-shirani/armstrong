@@ -86,9 +86,10 @@ def _can_use_grouped_mm_3d(
 class GhostType(str, Enum):
     ACTIVE = "ACTIVE"            # Surviving cortical reasoning expert
     SUPER_LOCKED = "SUPER"       # Top-5% universal structural backbone (never pruned)
-    GHOST_FACT = "GHOST_FACT"    # Excised trivia/encyclopedic expert -> routes alarm to HippoRAG / Web MCP
-    GHOST_CALC = "GHOST_CALC"    # Excised rote arithmetic expert -> routes alarm to SymPy / Python REPL MCP
-    GHOST_DORMANT = "GHOST_IDLE" # Low-utilization tail redundancy
+    GHOST_FACT = "GHOST_FACT"               # Excised trivia/encyclopedic expert -> routes alarm to retrieval MCP
+    GHOST_CALC = "GHOST_CALC"               # Excised rote arithmetic expert -> routes alarm to SymPy / Python REPL MCP
+    GHOST_REASON_LOSS = "GHOST_REASON_LOSS" # Excised positive-reasoning-saliency expert (Issue 3.4: never mislabel fact/calc)
+    GHOST_DORMANT = "GHOST_IDLE"            # Low-utilization tail redundancy
 
 
 @dataclass
@@ -101,6 +102,7 @@ class LayerMaskSpec:
     ghost_dormant_experts: List[int]
     chap_scores: List[float]
     outlier_experts: List[int] = field(default_factory=list)
+    ghost_reason_loss_experts: List[int] = field(default_factory=list)
 
     @property
     def retention_ratio(self) -> float:
@@ -108,6 +110,7 @@ class LayerMaskSpec:
             len(self.active_experts)
             + len(self.ghost_fact_experts)
             + len(self.ghost_calc_experts)
+            + len(self.ghost_reason_loss_experts)
             + len(self.ghost_dormant_experts)
         )
         return len(self.active_experts) / max(total, 1)
@@ -170,6 +173,7 @@ class BrodmannLaminarMask:
         kept = sum(len(spec.active_experts) for spec in self.layers.values())
         g_fact = sum(len(spec.ghost_fact_experts) for spec in self.layers.values())
         g_calc = sum(len(spec.ghost_calc_experts) for spec in self.layers.values())
+        g_reason_loss = sum(len(spec.ghost_reason_loss_experts) for spec in self.layers.values())
         g_idle = sum(len(spec.ghost_dormant_experts) for spec in self.layers.values())
         locked_outliers = sum(len(spec.outlier_experts) for spec in self.layers.values())
         svd_count = sum(len(specs) for specs in self.svd_compressed_experts.values())
@@ -179,6 +183,7 @@ class BrodmannLaminarMask:
             "overall_expert_retention": kept / max(total_exp, 1),
             "excised_ghost_fact": float(g_fact),
             "excised_ghost_calc": float(g_calc),
+            "excised_ghost_reason_loss": float(g_reason_loss),
             "excised_ghost_dormant": float(g_idle),
             "locked_outlier_experts": float(locked_outliers),
             "surgery_generation": float(self.surgery_generation),
@@ -207,6 +212,7 @@ class BrodmannLaminarMask:
                     "outlier_experts": v.outlier_experts,
                     "ghost_fact_experts": v.ghost_fact_experts,
                     "ghost_calc_experts": v.ghost_calc_experts,
+                    "ghost_reason_loss_experts": v.ghost_reason_loss_experts,
                     "ghost_dormant_experts": v.ghost_dormant_experts,
                     "chap_scores": [round(x, 6) for x in v.chap_scores],
                 }
@@ -240,6 +246,7 @@ class BrodmannLaminarMask:
                 ghost_dormant_experts=list(v["ghost_dormant_experts"]),
                 chap_scores=list(v["chap_scores"]),
                 outlier_experts=list(v.get("outlier_experts", [])),
+                ghost_reason_loss_experts=list(v.get("ghost_reason_loss_experts", [])),
             )
         return mask
 
@@ -1676,9 +1683,11 @@ class ChapSaliencyProfiler:
             active_sorted = sorted(active_set)
             ghost_fact: List[int] = []
             ghost_calc: List[int] = []
+            ghost_reason_loss: List[int] = []
             ghost_idle: List[int] = []
 
-            # Classify excised experts into specific nociceptive Ghost Receptors
+            # Classify excised experts into specific nociceptive Ghost Receptors (Issue 3.4: never mislabel positive-reasoning loss)
+            r_layer = r_mean[l_idx]
             t_layer = t_mean[l_idx]
             a_layer = a_mean[l_idx]
             idle_cutoff = float((t_layer.median() + a_layer.median()).item()) * 0.25
@@ -1686,10 +1695,13 @@ class ChapSaliencyProfiler:
             for exp_id in range(self.sub_cfg.num_experts):
                 if exp_id in active_set:
                     continue
+                r_val = float(r_layer[exp_id].item())
                 t_val = float(t_layer[exp_id].item())
                 a_val = float(a_layer[exp_id].item())
-                if max(t_val, a_val) <= idle_cutoff:
+                if max(r_val, t_val, a_val) <= idle_cutoff:
                     ghost_idle.append(exp_id)
+                elif r_val > max(t_val, a_val) and float(chap[l_idx, exp_id].item()) > 0.0:
+                    ghost_reason_loss.append(exp_id)
                 elif a_val >= t_val:
                     ghost_calc.append(exp_id)
                 else:
@@ -1704,6 +1716,7 @@ class ChapSaliencyProfiler:
                 ghost_dormant_experts=ghost_idle,
                 chap_scores=[float(x) for x in chap[l_idx].tolist()],
                 outlier_experts=sorted(outlier_ids_kept),
+                ghost_reason_loss_experts=ghost_reason_loss,
             )
 
         return mask

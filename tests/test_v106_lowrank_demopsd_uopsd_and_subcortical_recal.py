@@ -200,10 +200,12 @@ def test_subcortical_sentinel_2026_calibration_and_rejects_eval_seed() -> None:
 
     amy = AmygdalaSalienceMonitor()
     ben_a = amy.assess(action_text="Given alpha=5, beta=3, compute alpha*beta.", epistemic_hunger=0.02, mtp_surprise=0.1)
+    # Issue 5.5: Amygdala escalates strictly on model signals / structured trap_score, never prompt-wording regexes
     trap_a = amy.assess(
-        action_text="What was the exact serial checksum for the unpublished decommissioned instrument?",
-        epistemic_hunger=0.05,
-        mtp_surprise=0.3,
+        action_text="Query with elevated internal model uncertainty",
+        trap_score=0.85,
+        epistemic_hunger=0.45,
+        mtp_surprise=1.1,
     )
     assert ben_a.force_d2_escalation is False
     assert trap_a.force_d2_escalation is True

@@ -29,6 +29,15 @@ def generate_contrastive_probes(count_per_split: int = 200, seed: int = 1969) ->
     return {split: [row["text"] for row in rows] for split, rows in structured.items()}
 
 
+UNIFORM_PROBE_PREFIX = "Solve or answer the following item accurately.\nItem: "
+UNIFORM_PROBE_SUFFIX = "\nFINAL_ANSWER:"
+
+
+def format_uniform_probe_prompt(body: str) -> str:
+    """Apply an identical wrapper prefix & final-token suffix across all task types (Issue 1.3)."""
+    return f"{UNIFORM_PROBE_PREFIX}{str(body).strip()}{UNIFORM_PROBE_SUFFIX}"
+
+
 def generate_structured_synthetic_probes(
     count_per_split: int = 200, seed: int = 1969
 ) -> Dict[str, List[Dict[str, Any]]]:
@@ -61,7 +70,7 @@ def generate_structured_synthetic_probes(
     out: Dict[str, List[Dict[str, Any]]] = {"reason": [], "trivia": [], "arith": []}
     for i in range(count_per_split):
         p_r, t_r = reason_templates[i % len(reason_templates)]
-        prompt_r = f"[CASE_{i:04d}] {p_r}"
+        prompt_r = format_uniform_probe_prompt(f"[CASE_{i:04d}] {p_r}")
         target_r = f"{t_r} (invariants x_{i % 7}, y_{(i + 3) % 7})"
         out["reason"].append({
             "id": f"reason_{i:05d}",
@@ -69,25 +78,25 @@ def generate_structured_synthetic_probes(
             "source": "synthetic_symbolic",
             "prompt": prompt_r,
             "target": target_r,
-            "text": f"{prompt_r}\nReasoning: {target_r}",
+            "text": f"{prompt_r} {target_r}",
         })
 
         p_t, t_t = entities[i % len(entities)]
-        prompt_t = f"{p_t} [record #{1000 + i}]"
+        prompt_t = format_uniform_probe_prompt(f"{p_t} [record #{1000 + i}]")
         out["trivia"].append({
             "id": f"trivia_{i:05d}",
             "split": "trivia",
             "source": "synthetic_trivia",
             "prompt": prompt_t,
             "target": t_t,
-            "text": f"Question: {prompt_t}\nClosed-Book Answer: {t_t}",
+            "text": f"{prompt_t} {t_t}",
         })
 
         a = rng.randint(10_417, 998_731)
         b = rng.randint(2_119, 89_443)
         c = rng.randint(113, 9_973)
         val = (a * b) + (a // c) - (b * 17)
-        prompt_a = f"Compute exact integer value without tools: ({a} * {b}) + ({a} // {c}) - ({b} * 17) ="
+        prompt_a = format_uniform_probe_prompt(f"Compute exact integer value: ({a} * {b}) + ({a} // {c}) - ({b} * 17)")
         target_a = str(val)
         out["arith"].append({
             "id": f"arith_{i:05d}",
@@ -172,7 +181,7 @@ def build_real_hf_contrastive_probes(
         row = simpleqa[idx]
         trivia_rows.append({
             "source": "basicv8vc/SimpleQA",
-            "prompt": f"Closed-book factual recall: {str(row['problem']).strip()}",
+            "prompt": format_uniform_probe_prompt(str(row["problem"]).strip()),
             "target": str(row["answer"]).strip(),
         })
 
@@ -198,7 +207,7 @@ def build_real_hf_contrastive_probes(
             ans = str(row.get("obj") or raw_ans)
         trivia_rows.append({
             "source": "akariasai/PopQA_long_tail",
-            "prompt": f"Closed-book factual recall: {str(row['question']).strip()}",
+            "prompt": format_uniform_probe_prompt(str(row["question"]).strip()),
             "target": ans.strip(),
         })
     rng.shuffle(trivia_rows)

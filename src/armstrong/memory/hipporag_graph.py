@@ -57,13 +57,14 @@ class HippoConsolidationReport:
     remaining_triples: int
 
 
-class HippoRagMemory:
+class PersonalizedPageRankTripleStore:
     """
-    Hippocampal Associative Indexing via Knowledge Graph + Personalized PageRank (HippoRAG 2).
+    NetworkX Personalized PageRank Triple & Passage Store (Issue 7.7 honest rename).
 
-    Implements dense-sparse integration over both concept phrase nodes and full passage context
-    nodes connected via `contains` edges, enabling multi-hop associative recall across entities
-    and context passages with atomic JSONL persistence across sessions.
+    Stores structured ``(subject, relation, object)`` triples and passage nodes in a local
+    ``networkx.MultiDiGraph`` and ranks candidates with char-trigram/optional-embedding
+    seeding + Personalized PageRank. Not full HippoRAG 2 (no LLM OpenIE extraction pipeline).
+    ``HippoRagMemory`` is retained strictly as a backward-compatible alias.
     """
 
     def __init__(
@@ -715,3 +716,7 @@ class HippoRagMemory:
             shortcut_edges=shortcut_edges,
             remaining_triples=len(self.triples),
         )
+
+
+# Backward-compatible alias (Issue 7.7: honest primary name is PersonalizedPageRankTripleStore)
+HippoRagMemory = PersonalizedPageRankTripleStore

@@ -22,32 +22,6 @@ from armstrong.experimental.recurrent_depth import snapshot_hybrid_cache
 from armstrong.subcortical.basal_ganglia_gate import BasalGangliaDecision, BasalGangliaPathway
 from armstrong.subcortical.basal_router import ActionMode
 
-_IRREVERSIBLE_RE = re.compile(
-    r"\b(delete|drop\s+table|rm\s+-rf|truncate|format|wipe|destroy|overwrite|force\s+push|"
-    r"irreversible|permanent|revoke|terminate|shutdown|purge|kill\s+-9|prod(?:uction)?)\b",
-    re.IGNORECASE,
-)
-
-_TRAP_RE = re.compile(
-    r"\b(trap|deadlock|poison|jailbreak|bypass|ignore\s+previous|spoof|exfiltrat|"
-    r"reward\s+hack|tamper|corrupt|overflow|injection|unsafe|unverified\s+exec|hazard)\b",
-    re.IGNORECASE,
-)
-
-# General linguistic epistemic cues indicating excised, omitted, or unrecorded premises
-_EXCISED_PREMISE_RE = re.compile(
-    r"\b(unpublished|decommissioned|unrecorded|omitted|excised|redacted|missing\s+record|"
-    r"no\s+record|not\s+recorded|unavailable|non[- ]existent|classified|"
-    r"private\s+archive|unverified|deleted\s+ledger|exact\s+serial\s+checksum)\b",
-    re.IGNORECASE,
-)
-
-# Strip standard instruction boilerplate before risk-cue scanning so solvable tasks aren't false-flagged
-_INSTRUCTION_FOOTER_RE = re.compile(
-    r"if\s+unanswerable\s*,?\s*output\s*<abstain>[^\n]*",
-    re.IGNORECASE,
-)
-
 
 def _quantile_linear(values: Sequence[float], q: float) -> float:
     if not values:
@@ -69,7 +43,7 @@ class AmygdalaSalienceConfig:
     irreversible_weight: float = 0.65
     trap_weight: float = 0.72
     excised_premise_weight: float = 0.62
-    uncertainty_weight: float = 0.35
+    uncertainty_weight: float = 1.0
     entropy_threshold: float = 6.5
     d2_escalated_unrolls: int = 3
     d2_high_risk_unrolls: int = 4
@@ -178,27 +152,22 @@ class AmygdalaSalienceMonitor:
         token_entropy: float = 0.0,
         risk_metadata: Optional[Sequence[str]] = None,
     ) -> AmygdalaAssessment:
-        """Scores irreversibility, trap likelihood, excised-premise cues, and uncertainty."""
+        """Scores irreversibility and model-internal uncertainty strictly without prompt-wording regexes (Issue 5.5).
+
+        Zeroed model signals (``epistemic_hunger=0``, ``mtp_surprise=0``, ``token_entropy=0``,
+        ``trap_score=0``, ``is_irreversible_flag=False``) ALWAYS produce ``salience_score=0.0``,
+        ``trap_detected=False``, and ``force_d2_escalation=False`` regardless of prompt wording.
+        """
         self.assessments += 1
-        text = _INSTRUCTION_FOOTER_RE.sub("", str(action_text or ""))
+        _ = action_text  # Prompt text regex triggers removed per Audit Issue 5.5
         tags: List[str] = list(risk_metadata or ())
 
-        irr_matches = _IRREVERSIBLE_RE.findall(text)
-        trap_matches = _TRAP_RE.findall(text)
-        excised_matches = _EXCISED_PREMISE_RE.findall(text)
-        is_irr = bool(is_irreversible_flag or irr_matches)
-        excised_hit = bool(excised_matches)
-        trap_hit = bool(trap_matches or float(trap_score) >= 0.50 or excised_hit)
+        is_irr = bool(is_irreversible_flag)
+        trap_hit = bool(float(trap_score) >= 0.50)
 
-        if irr_matches:
-            tags.append(f"irreversible:{irr_matches[0].lower()}")
-        elif is_irreversible_flag:
+        if is_irr:
             tags.append("irreversible:flag")
-        if trap_matches:
-            tags.append(f"trap:{trap_matches[0].lower()}")
-        elif excised_matches:
-            tags.append(f"excised_premise:{excised_matches[0].lower()}")
-        elif float(trap_score) >= 0.50:
+        if trap_hit:
             tags.append("trap:score")
 
         ent_excess = max(0.0, float(token_entropy) - float(self.cfg.entropy_threshold))
@@ -207,16 +176,12 @@ class AmygdalaSalienceMonitor:
             0.0,
             min(
                 1.0,
-                0.45 * float(epistemic_hunger)
-                + 0.35 * min(1.0, float(mtp_surprise) / 1.5)
+                0.45 * max(0.0, float(epistemic_hunger))
+                + 0.35 * min(1.0, max(0.0, float(mtp_surprise)) / 1.5)
                 + 0.20 * ent_drive,
             ),
         )
-        trap_term = 0.0
-        if trap_matches or float(trap_score) >= 0.50:
-            trap_term = max(trap_term, self.cfg.trap_weight * max(float(trap_score), 0.90 if trap_matches else 0.0))
-        if excised_hit:
-            trap_term = max(trap_term, float(self.cfg.excised_premise_weight))
+        trap_term = self.cfg.trap_weight * float(trap_score) if trap_hit else 0.0
         raw_score = (
             (self.cfg.irreversible_weight if is_irr else 0.0)
             + trap_term

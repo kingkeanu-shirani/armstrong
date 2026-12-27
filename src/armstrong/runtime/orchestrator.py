@@ -602,6 +602,7 @@ class ArmstrongBrainOrchestrator:
                 action_text=f"{query_text} {calc_expression or ''}".strip(),
                 epistemic_hunger=alarm.epistemic_hunger,
                 mtp_surprise=fe.variational_surprise,
+                token_entropy=float(getattr(fe, "cortical_entropy", 0.0)),
             )
             amy_salience = float(amy_res.salience_score)
             if self.basal_ganglia_gate is not None and amy_res.force_d2_escalation:

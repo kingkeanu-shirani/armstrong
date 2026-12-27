@@ -1263,6 +1263,8 @@ class ArmstrongLiveDecoder:
         ] = None
 
         try:
+            if hasattr(self.acc, "reset_episode"):
+                self.acc.reset_episode()
             self.attach_hooks()
             while emitted_greedy_tokens < max_new_tokens:
                 self.acc.reset_step()
@@ -1330,6 +1332,7 @@ class ArmstrongLiveDecoder:
                         action_text=ctx_tail_text,
                         epistemic_hunger=alarm.epistemic_hunger,
                         mtp_surprise=fe.variational_surprise,
+                        token_entropy=float(getattr(fe, "cortical_entropy", 0.0)),
                     )
                     if amy_res.force_d2_escalation:
                         amygdala_escalations += 1
@@ -1389,6 +1392,8 @@ class ArmstrongLiveDecoder:
                     post_obs_hidden: Optional[torch.Tensor] = None
                     prefill_mtp_logits: Optional[torch.Tensor] = None
                     if step_obs:
+                        if hasattr(self.acc, "notify_obs_injected"):
+                            self.acc.notify_obs_injected(alarm.kind)
                         obs_text = "\n".join(step_obs)
                         obs_ids = self.encode_observation(obs_text)
                         obs_tensor = torch.tensor([obs_ids], dtype=torch.long, device=device)

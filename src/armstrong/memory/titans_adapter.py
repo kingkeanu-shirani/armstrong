@@ -21,6 +21,7 @@ class TitansSurpriseMemory(nn.Module):
         surprise_threshold: float = 0.70,
         base_decay: float = 0.985,
         fast_lr: float = 0.015,
+        residual_alpha: float = 0.0,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -28,6 +29,8 @@ class TitansSurpriseMemory(nn.Module):
         self.surprise_threshold = surprise_threshold
         self.base_decay = base_decay
         self.fast_lr = fast_lr
+        # Default-off gated residual (alpha=0.0) until validated on real-weight perplexity (Issue 7.7)
+        self.residual_alpha: float = float(residual_alpha)
 
         self.key_proj = nn.Linear(hidden_size, rank, bias=False)
         self.val_proj = nn.Linear(hidden_size, hidden_size, bias=False)
@@ -39,6 +42,12 @@ class TitansSurpriseMemory(nn.Module):
         """Reads associative context delta from fast weights given cortical hidden state `h`."""
         k = F.normalize(self.key_proj(h), dim=-1)  # [..., R]
         return torch.matmul(k, self.fast_M.to(k.dtype))
+
+    def apply_gated_residual(self, h: torch.Tensor) -> torch.Tensor:
+        """Computes ``h + residual_alpha * read(h)`` (exact identity when ``residual_alpha == 0.0``)."""
+        if self.residual_alpha == 0.0:
+            return h
+        return h + float(self.residual_alpha) * self.read(h)
 
     @torch.no_grad()
     def surprise_gated_write(

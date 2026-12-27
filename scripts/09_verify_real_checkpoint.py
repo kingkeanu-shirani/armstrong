@@ -2364,7 +2364,7 @@ def calibrate_checkpoint_sentinel_thresholds(
         seed=cal_seed,
         target_tpr=0.85,
         max_fpr=0.10,
-        token_pooling="last",
+        token_pooling="mean",
         ghost_router_weights=pruned_substrate.ghost_router_weights,
     )
     split_batches = {

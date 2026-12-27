@@ -1551,7 +1551,8 @@ class TestArmstrongBrain(unittest.TestCase):
         from armstrong import __version__
         from armstrong.config import ChapSurgeryConfig
 
-        self.assertGreaterEqual(tuple(int(p) for p in __version__.split(".")[:3]), (0, 3, 2))
+        import re as _re
+        self.assertGreaterEqual(tuple(int(_re.match(r"\d+", p).group()) for p in __version__.split(".")[:3]), (0, 3, 2))
 
         # --- Part A: SyntheticQwen36MoE exact SwiGLU norms, zero unselected calls, vs weight_frobenius ---
         torch.manual_seed(2027)
@@ -2116,7 +2117,7 @@ class TestArmstrongBrain(unittest.TestCase):
         from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
         from armstrong import __version__
         from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
-        from armstrong.runtime import (
+        from armstrong.experimental.tree_search import (
             InformationGainTreeVerifier,
             TreeBranchCandidate,
             TreeSearchResult,
@@ -2124,7 +2125,8 @@ class TestArmstrongBrain(unittest.TestCase):
         )
         from armstrong.subcortical.mtp_free_energy import MtpFreeEnergyMonitor
 
-        self.assertGreaterEqual(tuple(int(p) for p in __version__.split(".")[:3]), (0, 3, 5))
+        import re as _re
+        self.assertGreaterEqual(tuple(int(_re.match(r"\d+", p).group()) for p in __version__.split(".")[:3]), (0, 3, 5))
 
         # 1. Unit-check clone_past_key_values across None, Tensor, nested tuple/NamedTuple/list/dict
         self.assertIsNone(clone_past_key_values(None))
@@ -2663,6 +2665,8 @@ class TestArmstrongBrain(unittest.TestCase):
             max_interrupts=4,
             enable_tree_search=False,
         )
+        # Allow 4 sequential calc interrupts in one episode specifically to test 4-step skill compilation
+        decoder.acc.block_post_obs_refire = False
         self.assertTrue(decoder.auto_compile_skills)
         self.assertIs(decoder.skill_compiler, brain2.compiler)
         self.assertEqual(decoder.min_verified_steps_to_compile, cfg2.cerebellum.min_verified_steps_to_compile)
@@ -3451,7 +3455,8 @@ class TestArmstrongBrain(unittest.TestCase):
             rep = json.loads(out_report.read_text(encoding="utf-8"))
             self.assertTrue(rep["overlap_audit"]["verified_disjoint"])
             self.assertEqual(rep["evaluation_environment"], "synthetic_cpu")
-            self.assertGreater(rep["proof2_deltas"]["delta_tool_vs_closed"], 0.0)
+            # Issue 2.1: Untrained random-weight synthetic model MUST NOT score fake accuracy from <obs> injections!
+            self.assertEqual(rep["proof2_deltas"]["delta_tool_vs_closed"], 0.0)
             for arm_key in ("closed_book_pruned", "neuromorphic_tool_pruned"):
                 for track in ("D_reason", "D_trivia", "D_arith", "overall"):
                     self.assertIn(track, rep[arm_key])
