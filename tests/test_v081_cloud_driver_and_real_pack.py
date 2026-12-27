@@ -31,7 +31,7 @@ from armstrong.cortex.packer import CheckpointSurgicalPacker
 from armstrong.cortex.substrate import CorticalSubstrate
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-VENV_PYTHON = str(REPO_ROOT / ".venv" / "bin" / "python")
+VENV_PYTHON = str(REPO_ROOT / ".venv" / "bin" / "python") if (REPO_ROOT / ".venv" / "bin" / "python").is_file() else sys.executable
 SCRIPT_16 = REPO_ROOT / "scripts" / "16_launch_cloud_connectome_pure_rsi.sh"
 SCRIPT_18 = REPO_ROOT / "scripts" / "18_run_v080_neuromorphic_hyper_rsi.py"
 SCRIPT_20 = REPO_ROOT / "scripts" / "20_runpod_v080_edge_cloud_driver.py"

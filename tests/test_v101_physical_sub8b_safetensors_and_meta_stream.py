@@ -45,7 +45,7 @@ from armstrong.rsi.real_token_canary import run_untrained_random_model_canary
 from armstrong.rsi.ring0_evaluator import RING0_PROTECTED_FILES, audit_ring1_tree, verify_integrity
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-VENV_PYTHON = str(REPO_ROOT / ".venv" / "bin" / "python")
+VENV_PYTHON = str(REPO_ROOT / ".venv" / "bin" / "python") if (REPO_ROOT / ".venv" / "bin" / "python").is_file() else sys.executable
 SCRIPT_18 = REPO_ROOT / "scripts" / "18_run_v080_neuromorphic_hyper_rsi.py"
 SCRIPT_19 = REPO_ROOT / "scripts" / "19_run_local_22b_wake_sleep_rsi.py"
 SCRIPT_20 = REPO_ROOT / "scripts" / "20_runpod_v080_edge_cloud_driver.py"

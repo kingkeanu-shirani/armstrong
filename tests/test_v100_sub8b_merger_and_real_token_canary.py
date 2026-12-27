@@ -86,10 +86,47 @@ def test_flaw1_untrained_random_model_canary_under_5pct() -> None:
     assert audit["shortcut_suspected"] is False
 
 
-def test_flaw2_checkpoint_health_audit_catches_v070_and_kl_explosion() -> None:
+def test_flaw2_checkpoint_health_audit_catches_v070_and_kl_explosion(tmp_path: Path) -> None:
     # 1. Real v0.7.0 H100 forensic reports must trigger rollback & clean-base re-anchor
+    #    (In clean clones where gitignored artifacts/v070_h100_brodmann is absent, also assert
+    #     fail-closed behavior on missing files and validate against schema-identical fixtures.)
     s1 = REPO_ROOT / "artifacts/v070_h100_brodmann/stage1_verify/real_weight_proof2_report.json"
     s2 = REPO_ROOT / "artifacts/v070_h100_brodmann/stage2_omega/omega_train_and_cut_report.json"
+    if not (s1.is_file() and s2.is_file()):
+        rep_missing = audit_checkpoint_report_files(stage1_proof2_path=s1, stage2_omega_path=s2)
+        assert rep_missing.healthy is False
+        assert rep_missing.hard_rollback_triggered is True
+        s1 = tmp_path / "real_weight_proof2_report.json"
+        s2 = tmp_path / "omega_train_and_cut_report.json"
+        s1.write_text(
+            json.dumps(
+                {
+                    "ghost_alarm_metrics": {
+                        "reason_false_alarm_rate": 0.95,
+                        "counts_by_kind": {"NONE": 0},
+                    },
+                    "neuromorphic_tool_pruned": {
+                        "prefill_skip_invocations": 18,
+                        "D_reason": 0.05,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        s2.write_text(
+            json.dumps(
+                {
+                    "stages": {
+                        "stage1_sft_brain_v1": {"initial_loss": 1.8, "final_loss": 3.4},
+                        "stage2_azr_tree_grpo": {
+                            "kl_history": [1_250_000.0],
+                            "final_cortex_logit_grad_norm": 420.0,
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
     rep = audit_checkpoint_report_files(stage1_proof2_path=s1, stage2_omega_path=s2)
     assert rep.healthy is False
     assert rep.hard_rollback_triggered is True

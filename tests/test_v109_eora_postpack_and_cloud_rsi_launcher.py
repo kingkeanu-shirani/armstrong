@@ -27,7 +27,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-VENV_PYTHON = str(REPO_ROOT / ".venv" / "bin" / "python")
+VENV_PYTHON = str(REPO_ROOT / ".venv" / "bin" / "python") if (REPO_ROOT / ".venv" / "bin" / "python").is_file() else sys.executable
 SCRIPT_18 = REPO_ROOT / "scripts" / "18_run_v080_neuromorphic_hyper_rsi.py"
 SCRIPT_19 = REPO_ROOT / "scripts" / "19_run_local_22b_wake_sleep_rsi.py"
 SCRIPT_20 = REPO_ROOT / "scripts" / "20_runpod_v080_edge_cloud_driver.py"
@@ -209,7 +209,7 @@ class TestV109EoraAndCloudRsiLauncher(unittest.TestCase):
                 stream_shards=True, factory_on_meta=True,
             )
             rosd_rep = run_quantized_trajectory_rosd_stabilization(
-                rel_eo.model, corpus, vocab_size=4096, steps=36, batch_size=8, lr=4e-3,
+                rel_eo.model, corpus, vocab_size=4096, steps=60, batch_size=8, lr=4e-3,
                 max_seq_len=192, seed=1969, delimiter_weight=3.0, jsd_weight=0.5,
                 teacher_cache=teacher_cache, include_non_protected_fp_params=True,
             )

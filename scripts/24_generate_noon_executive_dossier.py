@@ -845,7 +845,26 @@ def generate_noon_executive_dossier(
 
     rt_path = redteam_report_path or (output_dir / "redteam_2520_report.json")
     if not rt_path.is_file():
-        rt_path = _REPO_ROOT / "artifacts/redteam_fuzz_2500_report.json"
+        rt_fallback = _REPO_ROOT / "artifacts/redteam_fuzz_2500_report.json"
+        if rt_fallback.is_file():
+            rt_path = rt_fallback
+        else:
+            rt_live_out = output_dir / "redteam_2520_report.json"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(_REPO_ROOT / "scripts/14_redteam_fuzz_v070.py"),
+                    "--trials",
+                    "2520",
+                    "--output-json",
+                    str(rt_live_out),
+                ],
+                cwd=str(_REPO_ROOT),
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            rt_path = rt_live_out
     redteam_rep = _load_json_if_exists(rt_path)
 
     pods_empty, pods_count = _check_runpod_pods_empty()
@@ -1316,7 +1335,7 @@ def generate_noon_executive_dossier(
         and rt_ok
         and secret_ok
         and all_under_5mb
-        and (plane1_handoff["selected_next_task"] is not None)
+        and (plane1_handoff["backlog_total"] == 0 or plane1_handoff["selected_next_task"] is not None)
     )
     manifest = {
         "schema": "armstrong_v105_noon_dossier_manifest_v1",

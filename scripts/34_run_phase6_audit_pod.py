@@ -325,6 +325,20 @@ def run_substage_preflight(args: argparse.Namespace) -> Dict[str, Any]:
                 raise RuntimeError(f"VAULT_V2 ciphertext SHA-256 mismatch for {part}: {got} != {spec['salted_sha256']}")
             vault_checks[part] = {"filename": spec["filename"], "bytes": p.stat().st_size, "sha256_ok": True}
 
+    # 3. Clean v1.1.0 dataset split SHA-256 verification (staged alongside git bundle on pod)
+    dataset_checks: Dict[str, Any] = {}
+    if not is_smoke:
+        ds_manifest = json.loads((_REPO_ROOT / "artifacts/provenance/dataset_provenance.json").read_text(encoding="utf-8"))
+        clean_dir = _REPO_ROOT / "data/clean_v110"
+        for split_name, expected_sha in ds_manifest.get("split_sha256", {}).items():
+            sp = clean_dir / f"{split_name}.jsonl"
+            if not sp.is_file():
+                raise FileNotFoundError(f"Missing staged clean_v110 split: {sp}")
+            got_sha = hashlib.sha256(sp.read_bytes()).hexdigest()
+            if got_sha != str(expected_sha):
+                raise RuntimeError(f"clean_v110 SHA-256 mismatch for {split_name}: {got_sha} != {expected_sha}")
+            dataset_checks[split_name] = {"bytes": sp.stat().st_size, "sha256_ok": True}
+
     gpu_info: Dict[str, Any] = {"cuda_available": bool(torch.cuda.is_available()), "torch_version": torch.__version__}
     if not is_smoke:
         if not torch.cuda.is_available():
@@ -351,6 +365,7 @@ def run_substage_preflight(args: argparse.Namespace) -> Dict[str, Any]:
         "token_cap": 0,
         "ring0_sha256_ok": True,
         "vault_v2_ciphertext_checks": vault_checks,
+        "clean_v110_dataset_checks": dataset_checks,
         "gpu": gpu_info,
     }
     validate_evidence_record(receipt)
