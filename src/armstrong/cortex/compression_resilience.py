@@ -2167,6 +2167,9 @@ def classify_option_a_tensor(key: str, tensor: torch.Tensor) -> str:
         not tensor.is_floating_point()
         or tensor.ndim < 2
         or low.endswith((".qweight_packed", ".weight_scales", "_packed", "_scales", ".bias"))
+        or ".submoe." in low
+        or ".csmoe." in low
+        or "router_depth_emb" in low
         or "a_log" in low
         or "dt_bias" in low
         or "conv1d" in low

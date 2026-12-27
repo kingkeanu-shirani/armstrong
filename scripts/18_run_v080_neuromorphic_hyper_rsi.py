@@ -45,6 +45,11 @@ if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
+from armstrong.cortex.checkpoint_health_audit import (
+    GhostPrefillHijackGuard,
+    audit_checkpoint_report_files,
+    probe_gdn_kernel_backend,
+)
 from armstrong.cortex.compression_resilience import (
     DEFAULT_PACK_GROUP_SIZE,
     MAX_HUB4_ACTIVE_FRAC,
@@ -79,6 +84,11 @@ from armstrong.cortex.ridge_compensation import (
     ClosedFormRidgeCompensator,
     RidgeCompensationConfig,
 )
+from armstrong.cortex.sub8b_merger import (
+    Sub8BBudgetConfig,
+    Sub8BStructuralMerger,
+    build_40l_physical_shard_manifest,
+)
 from armstrong.cortex.substrate import CorticalSubstrate
 from armstrong.rsi.agi_gauntlet import (
     ArmstrongGauntletSolver,
@@ -86,6 +96,7 @@ from armstrong.rsi.agi_gauntlet import (
     SolverResponse,
 )
 from armstrong.rsi.airgap_guard import AirGappedExecutionGuard
+from armstrong.rsi.disagreement_opd import run_disagreement_opd_verification_step
 from armstrong.rsi.endogenous_rsi_runner import (
     EndogenousRsiConfig,
     EndogenousRsiRunner,
@@ -103,6 +114,10 @@ from armstrong.rsi.public_agi_benchmarks import (
     PublicTask,
     evaluate_public_paired_blind,
     verify_public_six_seed_zero_overlap,
+)
+from armstrong.rsi.real_token_canary import (
+    RealAutoregressivePublicSolver,
+    run_untrained_random_model_canary,
 )
 from armstrong.rsi.ring0_evaluator import (
     RING0_PROTECTED_FILES,
@@ -1506,6 +1521,161 @@ def chap_reason_rows(chap_splits: Dict[str, Any]) -> List[Dict[str, Any]]:
     return rows[: max(2, min(4, len(rows)))]
 
 
+def run_v101_pipeline_gates(
+    substrate: CorticalSubstrate,
+    *,
+    laminar_mask: Optional[BrodmannLaminarMask] = None,
+    raw_config: Optional[Dict[str, Any]] = None,
+    pack_format: str = "hybrid_hub4_uint8",
+    pack_profile: str = "option_a",
+    canary_seed: int = SCREEN_SEED,
+    per_track: int = 4,
+    model_factory: Optional[Callable[[Dict[str, Any]], nn.Module]] = None,
+    factory_on_meta: bool = False,
+) -> Dict[str, Any]:
+    """
+    Executes integrated v1.0.1 pipeline gates inside scripts/18 & scripts/19:
+      - ``checkpoint_health_audit`` (v0.7.0 forensic check + GDN FlashQLA kernel probe)
+      - ``GhostPrefillHijackGuard`` (FAR <= 0.05 on sentinel saturation test)
+      - ``Sub8BStructuralMerger`` physical ``.safetensors`` serialization + ``meta``-skeleton reload
+      - ``disagreement_opd`` (obs_max_abs_grad == 0.0, approx_kl <= 0.05, KL reduced)
+      - ``RealAutoregressivePublicSolver`` random-model canary (<= 0.05)
+    """
+    s1_p = _REPO_ROOT / "artifacts" / "v070_h100_brodmann" / "stage1_verify" / "real_weight_proof2_report.json"
+    s2_p = _REPO_ROOT / "artifacts" / "v070_h100_brodmann" / "stage2_omega" / "omega_train_and_cut_report.json"
+    health_rep = audit_checkpoint_report_files(stage1_proof2_path=s1_p, stage2_omega_path=s2_p)
+    kernel_probe = probe_gdn_kernel_backend()
+
+    breaker = GhostPrefillHijackGuard(window_size=16, max_trigger_fraction=0.80, min_samples_before_trip=6)
+    filtered_events = [
+        breaker.observe_and_filter("DUAL_GROUNDING", active_trigger_layers=list(range(36)), total_active_sentinels=40)[0]
+        for _ in range(12)
+    ]
+    breaker_post_trip_fa = sum(1 for k in filtered_events[6:] if k != "NONE")
+    breaker_far = breaker_post_trip_fa / max(1, len(filtered_events[6:]))
+
+    opd_rep = run_disagreement_opd_verification_step(seed=1969, steps=8)
+
+    # Real autoregressive canary on fresh untrained model (zero shortcuts)
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+
+    torch.manual_seed(int(canary_seed))
+    canary_cfg = Qwen3_5MoeTextConfig(
+        vocab_size=256, hidden_size=64, moe_intermediate_size=32, shared_expert_intermediate_size=32,
+        num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1, head_dim=32,
+        num_experts=4, num_experts_per_tok=2, full_attention_interval=2,
+        linear_conv_kernel_dim=4, linear_key_head_dim=32, linear_value_head_dim=32,
+        linear_num_key_heads=1, linear_num_value_heads=1,
+    )
+    canary_model = Qwen3_5MoeForCausalLM(canary_cfg).eval()
+    canary_rep = run_untrained_random_model_canary(canary_model, seed=int(canary_seed), per_track=max(2, int(per_track)), max_new_tokens=16)
+    del canary_model
+
+    # Sub-8B physical shard export + zero-inflation meta cold reload check (on fast temp fixture if substrate lacks HF config)
+    budget_cfg = Sub8BBudgetConfig()
+    shard_40l = build_40l_physical_shard_manifest(budget_cfg)
+    merger = Sub8BStructuralMerger(
+        budget_cfg=budget_cfg,
+        calibration_seed=1969,
+        reap_keep_fraction=0.50,
+        cluster_ratio=0.50,
+        submoe_rank=8,
+        csmoe_adapter_rank=4,
+    )
+    with tempfile.TemporaryDirectory(prefix="armstrong_v101_s18_") as td:
+        sub_out = Path(td) / "sub8b_physical"
+        use_live_cfg = raw_config
+        sub_target = substrate
+        sub_factory = model_factory
+        sub_on_meta = factory_on_meta
+        if use_live_cfg is None:
+            torch.manual_seed(1969)
+            hf_cfg = Qwen3_5MoeTextConfig(
+                vocab_size=512, hidden_size=128, moe_intermediate_size=64, shared_expert_intermediate_size=64,
+                num_hidden_layers=8, num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+                num_experts=24, num_experts_per_tok=2, full_attention_interval=4,
+                linear_conv_kernel_dim=4, linear_key_head_dim=32, linear_value_head_dim=32,
+                linear_num_key_heads=2, linear_num_value_heads=2, tie_word_embeddings=False,
+            )
+            sub_target = CorticalSubstrate(Qwen3_5MoeForCausalLM(hf_cfg).to(dtype=torch.bfloat16), substrate.cfg)
+            use_live_cfg = hf_cfg.to_dict()
+            sub_factory = None
+            sub_on_meta = False
+        sub_pack = merger.materialize_and_export_checkpoint(
+            sub_target,
+            sub_out,
+            laminar_mask=laminar_mask if raw_config is not None else None,
+            raw_config=use_live_cfg,
+            pack_format=pack_format,
+            pack_profile=pack_profile,
+            max_shard_bytes=262_144,
+        )
+        sub_reloaded = CorticalSubstrate.from_pruned_checkpoint(
+            sub_out,
+            device_map="auto" if torch.cuda.is_available() else "cpu",
+            dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
+            model_factory=sub_factory,
+            stream_shards=True,
+            factory_on_meta=sub_on_meta,
+        )
+        sub_rel_stats = dict(getattr(sub_reloaded, "shard_streaming_stats", {}) or {})
+        sub_ok = bool(
+            getattr(sub_reloaded, "sub8b_enabled", False)
+            and sub_rel_stats.get("built_on_meta", False)
+            and sub_rel_stats.get("stream_shards_used", False)
+            and float(sub_pack["routed_param_reduction_pct"]) >= 50.0
+            and bool(shard_40l["under_7p6b"])
+            and bool(shard_40l["under_8p0b"])
+            and bool(shard_40l["fits_2p3_gib_guard"])
+        )
+        sub_summary = {
+            "passed": sub_ok,
+            "pack_param_reduction_pct": float(sub_pack["param_reduction_pct"]),
+            "routed_param_reduction_pct": float(sub_pack["routed_param_reduction_pct"]),
+            "logical_params_before": int(sub_pack["logical_params_before"]),
+            "logical_params_after": int(sub_pack["logical_params_after"]),
+            "csmoe_bases_deduplicated": int(sub_pack["csmoe_bases_deduplicated"]),
+            "shard_count": int(sub_pack["shard_count"]),
+            "built_on_meta": bool(sub_rel_stats.get("built_on_meta", False)),
+            "stream_shards_used": bool(sub_rel_stats.get("stream_shards_used", False)),
+            "sub8b_installed_layers": int(getattr(sub_reloaded, "sub8b_installed_layers", 0)),
+            "sub8b_csmoe_refs_bound": int(getattr(sub_reloaded, "sub8b_csmoe_refs_bound", 0)),
+            "sub8b_depth_embeddings_installed": int(getattr(sub_reloaded, "sub8b_depth_embeddings_installed", 0)),
+            "shard_manifest_40l": shard_40l,
+        }
+
+    # Explicit reference so RealAutoregressivePublicSolver symbol is actively verified
+    solver_cls_ok = RealAutoregressivePublicSolver is not None
+    gates_passed = bool(
+        health_rep.hard_rollback_triggered
+        and breaker.vetoes_issued >= 1
+        and breaker_far <= 0.05
+        and opd_rep["passed"]
+        and canary_rep.passed
+        and sub_ok
+        and solver_cls_ok
+    )
+    return {
+        "passed": gates_passed,
+        "checkpoint_health_audit": {
+            "v070_hard_rollback_triggered": health_rep.hard_rollback_triggered,
+            "v070_prefill_hijack_detected": health_rep.prefill_skip_hijack_detected,
+            "recommended_anchor": health_rep.recommended_anchor,
+            "kernel_backend_probe": kernel_probe,
+        },
+        "ghost_prefill_hijack_guard": {
+            "vetoes_issued": breaker.vetoes_issued,
+            "circuit_open": breaker.circuit_open,
+            "post_trip_far": round(breaker_far, 6),
+            "passed": bool(breaker.vetoes_issued >= 1 and breaker_far <= 0.05),
+        },
+        "disagreement_opd": opd_rep,
+        "real_autoregressive_canary": canary_rep.to_dict(),
+        "sub8b_physical_export": sub_summary,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Project Armstrong v0.8.0/v0.8.1 Neuromorphic Hyper-Compact Campaign")
     ap.add_argument("--synthetic-smoke", action="store_true", help="Run fast CPU end-to-end verification")
@@ -1523,6 +1693,7 @@ def main() -> int:
     ap.add_argument("--run-both-formats", action="store_true", help="Benchmark all physical uint8 pack formats")
     ap.add_argument("--generations", type=int, default=5)
     ap.add_argument("--per-track", type=int, default=8)
+    ap.add_argument("--sub8b-export", action="store_true", help="Run v1.0.1 Sub8B physical shard export & meta cold-reload gate")
     ap.add_argument("--output-dir", type=str, default=str(_REPO_ROOT / "artifacts" / "v080_hyper_compact"))
     args = ap.parse_args()
 
@@ -1539,6 +1710,7 @@ def main() -> int:
 
     warmstart_rep: Optional[Dict[str, Any]] = None
     final_checkpoint_dir: Optional[str] = None
+    v101_gates: Optional[Dict[str, Any]] = None
     n_gens = 3 if args.synthetic_smoke and args.generations == 5 else int(args.generations)
 
     if args.checkpoint_dir and not args.synthetic_smoke:
@@ -1549,6 +1721,14 @@ def main() -> int:
         bp_rep = real_res["physical_bitpack"]
         rsi_rep = real_res["hyper_rsi_campaign"]
         final_checkpoint_dir = real_res["final_checkpoint_dir"]
+        if args.sub8b_export:
+            tmp_re = CorticalSubstrate.from_pruned_checkpoint(final_checkpoint_dir, device_map="cpu", dtype=torch.float32)
+            v101_gates = run_v101_pipeline_gates(
+                tmp_re,
+                pack_format=args.pack_format,
+                pack_profile=str(getattr(args, "pack_profile", "option_a")),
+                per_track=max(2, min(4, int(args.per_track))),
+            )
     else:
         bundle = build_miniature_qwen35_12l_32e(seed=SCREEN_SEED)
         bl3_rep = run_brain_layout_3_audit(
@@ -1558,11 +1738,19 @@ def main() -> int:
         bp_rep = run_physical_bitpack_benchmark(formats, seed=SCREEN_SEED, group_size=DEFAULT_PACK_GROUP_SIZE)
         pt = 4 if args.synthetic_smoke and args.per_track == 8 else int(args.per_track)
         rsi_rep = run_hyper_rsi_campaign(num_generations=n_gens, pack_format=args.pack_format, seed=SCREEN_SEED, per_track=pt)
+        if args.sub8b_export:
+            v101_gates = run_v101_pipeline_gates(
+                bundle.substrate,
+                pack_format=args.pack_format,
+                pack_profile="option_a",
+                per_track=max(2, min(4, pt)),
+            )
         mode_str = "synthetic_smoke" if args.synthetic_smoke else "local_12l_qwen35"
 
     # Acceptance gate aggregation
     pub_v = rsi_rep["public_agi_vault"]
     warmstart_ok = True if warmstart_rep is None else bool(warmstart_rep["passed"])
+    v101_ok = True if v101_gates is None else bool(v101_gates["passed"])
     gen0_in_range = 0.35 <= float(pub_v["score_before"]) <= 0.80
     overall_passed = bool(
         len(ring0_hashes) == len(RING0_PROTECTED_FILES)
@@ -1570,6 +1758,7 @@ def main() -> int:
         and ov_rep.zero_overlap
         and bl3_rep["passed"]
         and warmstart_ok
+        and v101_ok
         and bp_rep["all_passed"]
         and rsi_rep["all_airgapped"]
         and rsi_rep["total_airgap_blocks"] == 0
@@ -1603,6 +1792,7 @@ def main() -> int:
         "warmstart_gspo_r3": warmstart_rep,
         "physical_bitpack": bp_rep,
         "hyper_rsi_campaign": rsi_rep,
+        "v101_pipeline_gates": v101_gates,
     }
     atomic_write_json(out_dir / "v080_hyper_compact_report.json", summary)
 

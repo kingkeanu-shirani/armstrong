@@ -2746,6 +2746,7 @@ class TestOmegaSpineIntegration(unittest.TestCase):
         )
 
     def test_live_decoder_dual_trigger_nociception_and_omega_telemetry(self) -> None:
+        torch.manual_seed(1969)
         from armstrong.config import ArmstrongConfig, OmegaConfig
         from armstrong.runtime.live_decoder import ArmstrongLiveDecoder
         from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator

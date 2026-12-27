@@ -595,6 +595,62 @@ def build_queue_continuity_plan(
     }
 
 
+def _is_us_datacenter(dc_id: Optional[str]) -> bool:
+    return str(dc_id or "").strip().upper().startswith("US-")
+
+
+def diagnose_container_init_readiness(
+    ssh_info_stdout: str,
+    ssh_info_stderr: str = "",
+    *,
+    elapsed_sec: float = 0.0,
+    poll_count: int = 0,
+) -> Dict[str, Any]:
+    """
+    Structured container-init readiness classifier for RunPod v3.2 pods (v1.0.1).
+    Distinguishes transient image-pull / initializing / no-container-reported states
+    from port-allocation failures and hard auth/API errors.
+    """
+    blob = f"{ssh_info_stdout or ''}\n{ssh_info_stderr or ''}".strip()
+    low = blob.lower()
+    if "no container reported" in low:
+        phase = "initializing_no_container"
+        is_transient = True
+        action = "poll_until_deadline_then_delete_and_try_us_dc"
+    elif "port not allocated" in low or "waiting for ssh" in low:
+        phase = "port_not_allocated"
+        is_transient = True
+        action = "verify_template_ports_22_tcp_and_retry_us_dc"
+    elif "pulling" in low or "creating" in low:
+        phase = "pulling_image"
+        is_transient = True
+        action = "continue_polling_image_pull"
+    elif "initializing" in low or "starting" in low or "pod not ready" in low:
+        phase = "initializing"
+        is_transient = True
+        action = "continue_polling_container_boot"
+    elif any(k in low for k in ("unauthorized", "forbidden", "401", "403", "not found", "404")):
+        phase = "auth_or_api_error"
+        is_transient = False
+        action = "halt_and_delete_pod_immediately"
+    elif blob.startswith("{") and ("\"ip\"" in low or "\"host\"" in low or "\"command\"" in low):
+        phase = "ready"
+        is_transient = False
+        action = "connect_ssh"
+    else:
+        phase = "unknown"
+        is_transient = False
+        action = "halt_and_inspect_stderr"
+    return {
+        "phase": phase,
+        "is_transient": is_transient,
+        "recommended_action": action,
+        "elapsed_sec": round(float(elapsed_sec), 3),
+        "poll_count": int(poll_count),
+        "snippet": blob[:220],
+    }
+
+
 def select_gpu_cascade_candidates(
     runpod_cli: Callable[..., Any],
     env: Optional[Mapping[str, str]],
@@ -607,9 +663,10 @@ def select_gpu_cascade_candidates(
     """
     Queries live Secure Cloud stock via `runpodctl gpu list -o json` and returns ordered
     available candidates ranked by LIVE STOCK TIER FIRST (`High` > `Medium` > `Low`),
-    then best available DC stock tier, then `gpu_cascade` order (preferring `A100-SXM4-80GB`
-    `$2.19/hr` in `US-MD-1` near HF `us-east-1`, `H100 PCIe`, and `H100 80GB HBM3` ahead of
-    any `Low`-stock SKU). Runtime watchdog enforces `min(remaining_cost_cap_usd, cost_cap_usd)`.
+    then US-locality tie-break (`US-*` High/Medium ahead of non-US like `AP-IN-1` on tied
+    global stock), then best available DC stock tier, then `gpu_cascade` order (preferring
+    `A100-SXM4-80GB` `$2.19/hr` in `US-MD-1` near HF `us-east-1`, `H100 PCIe`, and
+    `H100 80GB HBM3` ahead of any `Low`-stock SKU).
     """
     res = runpod_cli(["gpu", "list", "-o", "json"], env=env)
     rc = int(getattr(res, "returncode", 1))
@@ -653,6 +710,7 @@ def select_gpu_cascade_candidates(
             dcs_sorted = sorted(
                 dcs,
                 key=lambda d: (
+                    0 if (_is_us_datacenter(d.get("dataCenterId")) and _STOCK_RANK.get(str(d.get("stockStatus", "")), 0) >= 2) else 1,
                     -_STOCK_RANK.get(str(d.get("stockStatus", "")), 0),
                     pref_rank.get(str(d.get("dataCenterId", "")), 999),
                     str(d.get("dataCenterId", "")),
@@ -662,19 +720,21 @@ def select_gpu_cascade_candidates(
             chosen_dc_stock = str(dcs_sorted[0].get("stockStatus", "unknown"))
             dc_rank = _STOCK_RANK.get(chosen_dc_stock, 0)
             dc_pref = pref_rank.get(chosen_dc or "", 999)
+        is_us_hm = 0 if (_is_us_datacenter(chosen_dc) and dc_rank >= 2) else 1
         max_runtime_sec = max(60, int(math.floor((eff_cap_usd / max(rate, 0.01)) * 3600.0)))
         cand_obj = {
             "gpu_id": gpu_id,
             "stock_status": stock,
             "dc_stock_status": chosen_dc_stock,
+            "is_us_locality": _is_us_datacenter(chosen_dc),
             "secure_usd_hr": round(rate, 4),
             "preferred_dc": chosen_dc,
             "max_runtime_sec": max_runtime_sec,
             "cost_cap_usd": float(cost_cap_usd),
             "remaining_cost_cap_usd": round(eff_cap_usd, 4),
         }
-        # Rank strictly by global stock tier FIRST, DC stock tier SECOND, cascade order THIRD, DC locality FOURTH
-        sort_key = (-global_rank, -dc_rank, cascade_idx, dc_pref)
+        # Rank strictly by global stock tier FIRST, US-locality High/Medium SECOND, DC stock THIRD, cascade FOURTH
+        sort_key = (-global_rank, is_us_hm, -dc_rank, cascade_idx, dc_pref)
         selected_with_key.append((sort_key, cand_obj))
     selected_with_key.sort(key=lambda pair: pair[0])
     return [obj for _k, obj in selected_with_key]
@@ -838,12 +898,23 @@ def build_live_ssh_remote_runner(
             "waiting for ssh",
             "port not allocated",
         )
+        poll_start = time.monotonic()
+        poll_count = 0
+        init_diag_history: List[Dict[str, Any]] = []
         while True:
+            poll_count += 1
             info_res = runpod_cli(["ssh", "info", pod_id, "-o", "json"], env=sub_env)
             info_rc = int(getattr(info_res, "returncode", 1))
             info_out = str(getattr(info_res, "stdout", "") or "")
             info_err = str(getattr(info_res, "stderr", "") or "")
             last_info_blob = (info_out + "\n" + info_err).strip()
+            diag = diagnose_container_init_readiness(
+                info_out,
+                info_err,
+                elapsed_sec=time.monotonic() - poll_start,
+                poll_count=poll_count,
+            )
+            init_diag_history.append(diag)
             if info_rc == 0:
                 try:
                     ssh_info = parse_ssh_info_payload(info_out or "{}")
@@ -851,10 +922,11 @@ def build_live_ssh_remote_runner(
                 except ValueError:
                     pass
             low_blob = last_info_blob.lower()
-            is_transient = any(m in low_blob for m in retry_markers)
+            is_transient = bool(diag["is_transient"]) or any(m in low_blob for m in retry_markers)
             if (not is_transient) or time.monotonic() >= deadline:
                 raise RuntimeError(
-                    f"runpodctl ssh info not ready for {pod_id} (rc={info_rc}): {last_info_blob[:300]}"
+                    f"runpodctl ssh info not ready for {pod_id} (rc={info_rc}, phase={diag['phase']}, "
+                    f"action={diag['recommended_action']}, polls={poll_count}): {last_info_blob[:260]}"
                 )
             time.sleep(max(0.1, float(ssh_poll_interval_sec)))
         assert ssh_info is not None
@@ -1082,6 +1154,10 @@ def run_cloud_driver(
             "remaining_cost_cap_usd": round(eff_remaining_cap, 4),
             "max_create_attempts": eff_max_attempts,
             "pod_create_cmd_preview": preview_cmd,
+            "us_locality_tiebreak_enabled": True,
+            "container_init_diagnostics": diagnose_container_init_readiness(
+                "", "initializing: no container reported yet", elapsed_sec=0.0, poll_count=1
+            ),
             "queue_continuity_preview": cont_preview,
             "max_checkpoint_gb": float(max_checkpoint_gb),
             "quota_gb": float(quota_gb),

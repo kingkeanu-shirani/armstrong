@@ -100,6 +100,125 @@ class Sub8BBudgetConfig:
     hard_param_ceiling: int = 7_600_000_000
     max_routed_param_ceiling: int = 4_500_000_000
     max_packed_gib: float = 2.30
+    # Tying the Loop (arXiv:2606.16825) & MoRE (arXiv:2609.18176) structural guards
+    untied_prelude_layers: int = 2
+    untied_coda_layers: int = 2
+    early_gdn_triplet_target_experts: int = 218
+    early_submoe_bases_per_layer: int = 20  # Stronger merging on L2-L11 early GDN triplets
+    deep_submoe_delta_rank: int = 32
+    enable_pre_router_depth_embedding: bool = True
+
+
+def resolve_untied_prelude_coda_layers(
+    num_layers: int,
+    *,
+    prelude_layers: int = 2,
+    coda_layers: int = 2,
+) -> Tuple[List[int], List[int]]:
+    """
+    Returns ``(prelude_ids, coda_ids)`` kept untied across layers (``2 + 2`` = ``L0-L1``
+    and ``L38-L39`` on 40L; ``first + last`` on miniature checkpoints < 8 layers).
+    """
+    n = max(1, int(num_layers))
+    if n >= 8:
+        p_n = min(int(prelude_layers), max(1, n // 4))
+        c_n = min(int(coda_layers), max(1, n // 4))
+    elif n >= 2:
+        p_n, c_n = 1, 1
+    else:
+        return [0], []
+    prelude = list(range(p_n))
+    coda = list(range(n - c_n, n))
+    # Avoid overlap
+    coda = [idx for idx in coda if idx not in set(prelude)]
+    return prelude, coda
+
+
+def compute_layer_merge_schedule(
+    num_layers: int,
+    *,
+    base_cluster_ratio: float = 0.50,
+    early_cluster_ratio: float = 0.35,
+    base_submoe_rank: int = 24,
+    deep_submoe_rank: int = 32,
+    prelude_layers: int = 2,
+    coda_layers: int = 2,
+) -> Dict[int, Dict[str, Any]]:
+    """
+    Builds per-layer ``Tying the Loop`` + ``MoRE`` schedule:
+      - Keeps ``2 + 2`` untied prelude/coda on 40L (first/last on miniature models).
+      - Concentrates stronger expert merging in over-retained early GDN triplets
+        (first 30% of layers, e.g. ``218`` experts/layer in ``L0-L11`` on 40L).
+      - Preserves higher low-rank delta capacity (``r=32``) in deep layers (top 40%).
+    """
+    n = max(1, int(num_layers))
+    prelude, coda = resolve_untied_prelude_coda_layers(
+        n, prelude_layers=prelude_layers, coda_layers=coda_layers
+    )
+    untied_set = set(prelude) | set(coda)
+    early_end = 12 if n >= 40 else max(1, int(math.ceil(n * 0.30)))
+    deep_start = 24 if n >= 40 else max(early_end, int(math.floor(n * 0.60)))
+    schedule: Dict[int, Dict[str, Any]] = {}
+    for l_idx in range(n):
+        is_prelude = l_idx in prelude
+        is_coda = l_idx in coda
+        is_early = (l_idx < early_end) and (not is_prelude) and (not is_coda)
+        is_deep = l_idx >= deep_start
+        schedule[l_idx] = {
+            "untied_guard": l_idx in untied_set,
+            "role": "prelude" if is_prelude else ("coda" if is_coda else ("early_gdn_heavy_merge" if is_early else ("deep_high_rank" if is_deep else "mid_tied"))),
+            "cluster_ratio": float(min(base_cluster_ratio, early_cluster_ratio)) if is_early else float(base_cluster_ratio),
+            "submoe_delta_rank": int(deep_submoe_rank) if is_deep else int(base_submoe_rank),
+            "csmoe_eligible": (l_idx not in untied_set),
+        }
+    return schedule
+
+
+def scale_shared_basis_grad_value(grad: torch.Tensor, group_size: int) -> torch.Tensor:
+    """Scales gradient flowing into a shared basis / Meta-Expert by ``1 / sqrt(g)``."""
+    g = max(1, int(group_size))
+    return grad * (1.0 / math.sqrt(float(g)))
+
+
+def register_shared_basis_grad_scaler(param: torch.Tensor, group_size: int) -> Optional[Any]:
+    """Attaches a backward hook scaling ``param`` gradients by ``1 / sqrt(g)`` (arXiv:2606.16825)."""
+    g = max(1, int(group_size))
+    if g <= 1 or not param.requires_grad:
+        return None
+    inv_sqrt_g = 1.0 / math.sqrt(float(g))
+    return param.register_hook(lambda grad: grad * inv_sqrt_g)
+
+
+class PreRouterDepthEmbedding(nn.Module):
+    """
+    Lightweight per-layer pre-router depth embedding ``d_l in R^H`` applying
+    ``h(x_l + d_l)`` so tied/shared routers retain layer-depth identity (arXiv:2606.16825).
+    """
+
+    def __init__(self, base_gate: nn.Module, hidden_size: int, *, init_emb: Optional[torch.Tensor] = None) -> None:
+        super().__init__()
+        self.base_gate = base_gate
+        self.hidden_size = int(hidden_size)
+        if init_emb is not None:
+            self.depth_emb = nn.Parameter(init_emb.detach().clone().to(torch.float32))
+        else:
+            self.depth_emb = nn.Parameter(torch.zeros(self.hidden_size, dtype=torch.float32))
+
+    @property
+    def weight(self) -> Optional[torch.Tensor]:
+        return getattr(self.base_gate, "weight", None)
+
+    @property
+    def top_k(self) -> Optional[int]:
+        return getattr(self.base_gate, "top_k", None)
+
+    @property
+    def num_experts(self) -> Optional[int]:
+        return getattr(self.base_gate, "num_experts", None)
+
+    def forward(self, hidden_states: torch.Tensor) -> Any:
+        d = self.depth_emb.to(device=hidden_states.device, dtype=hidden_states.dtype)
+        return self.base_gate(hidden_states + d)
 
 
 def compute_sub8b_parameter_budget(cfg: Optional[Sub8BBudgetConfig] = None) -> Dict[str, Any]:
@@ -122,22 +241,48 @@ def compute_sub8b_parameter_budget(cfg: Optional[Sub8BBudgetConfig] = None) -> D
     mtp_other_p = Q35_40L_COMPONENT_PARAMS["mtp_other"]
     vit_p = int(round(Q35_40L_COMPONENT_PARAMS["visual_vit_full"] * max(0.0, min(1.0, c.vit_keep_fraction))))
 
-    # Stage B: total pre-CS-MoE bases
-    raw_bases = Q35_40L_NUM_LAYERS * int(c.submoe_bases_per_layer)
-    # Stage C: each 3-layer GDN triplet shares `k` Meta-Experts across all 3 layers (saves 2*k full bases/triplet)
-    shared_meta_k = min(int(c.csmoe_shared_meta_per_gdn_triplet), int(c.submoe_bases_per_layer))
-    bases_saved_csmoe = Q35_40L_NUM_GDN_TRIPLETS * 2 * shared_meta_k
+    # Stage B: total pre-CS-MoE bases with stronger merging on early GDN triplets (L2-L11)
+    prelude_40, coda_40 = resolve_untied_prelude_coda_layers(
+        Q35_40L_NUM_LAYERS,
+        prelude_layers=c.untied_prelude_layers,
+        coda_layers=c.untied_coda_layers,
+    )
+    untied_40 = set(prelude_40) | set(coda_40)
+    early_merged_layers = [l for l in range(12) if l not in untied_40]
+    raw_bases = (
+        len(early_merged_layers) * min(int(c.submoe_bases_per_layer), int(c.early_submoe_bases_per_layer))
+        + (Q35_40L_NUM_LAYERS - len(early_merged_layers)) * int(c.submoe_bases_per_layer)
+    )
+    # Stage C: keep 2+2 untied prelude/coda (L0-L1, L38-L39); tie interior GDN triplets
+    eligible_gdn_triplets = [
+        [start, start + 1, start + 2]
+        for start in range(0, Q35_40L_NUM_LAYERS - 2, 4)
+        if not any(lid in untied_40 for lid in (start, start + 1, start + 2))
+    ]
+    n_tied_triplets = len(eligible_gdn_triplets)
+    shared_meta_k = min(
+        int(c.csmoe_shared_meta_per_gdn_triplet),
+        int(c.submoe_bases_per_layer),
+        int(c.early_submoe_bases_per_layer),
+    )
+    bases_saved_csmoe = n_tied_triplets * 2 * shared_meta_k
     physical_bases = max(1, raw_bases - bases_saved_csmoe)
 
     routed_basis_p = physical_bases * p_exp
-    delta_p_per_exp = lowrank_delta_params_per_expert(h, inter, c.submoe_delta_rank)
-    routed_delta_p = int(c.active_experts_after_reap) * delta_p_per_exp
+    # Preserve higher rank-r=deep_submoe_delta_rank in deep layers (top 40%) vs base rank elsewhere
+    deep_frac = 0.40
+    delta_p_base = lowrank_delta_params_per_expert(h, inter, c.submoe_delta_rank)
+    delta_p_deep = lowrank_delta_params_per_expert(h, inter, max(c.submoe_delta_rank, c.deep_submoe_delta_rank))
+    routed_delta_p = int(
+        round(int(c.active_experts_after_reap) * ((1.0 - deep_frac) * delta_p_base + deep_frac * delta_p_deep))
+    )
     adapter_p_per_slot = lowrank_delta_params_per_expert(h, inter, c.csmoe_adapter_rank)
-    csmoe_adapter_slots = Q35_40L_NUM_GDN_TRIPLETS * 3 * shared_meta_k
+    csmoe_adapter_slots = n_tied_triplets * 3 * shared_meta_k
     csmoe_adapter_p = csmoe_adapter_slots * adapter_p_per_slot
+    depth_emb_p = (Q35_40L_NUM_LAYERS * h) if c.enable_pre_router_depth_embedding else 0
 
     total_routed_p = routed_basis_p + routed_delta_p + csmoe_adapter_p
-    total_physical_p = non_routed_lm + mtp_routed_p + mtp_other_p + vit_p + total_routed_p
+    total_physical_p = non_routed_lm + mtp_routed_p + mtp_other_p + vit_p + total_routed_p + depth_emb_p
 
     # Exact Option-A uint8 byte projection
     bytes_routed_basis = (routed_basis_p * c.routed_basis_bpw) / 8.0
@@ -160,6 +305,7 @@ def compute_sub8b_parameter_budget(cfg: Optional[Sub8BBudgetConfig] = None) -> D
         + Q35_40L_COMPONENT_PARAMS["norms"]
         + Q35_40L_COMPONENT_PARAMS["ghost_receptors"]
         + mtp_other_p
+        + depth_emb_p
     ) * c.protected_bf16_bpw / 8.0
 
     total_bytes = (
@@ -179,6 +325,13 @@ def compute_sub8b_parameter_budget(cfg: Optional[Sub8BBudgetConfig] = None) -> D
         "non_routed_lm_backbone_params": non_routed_lm,
         "mtp_compressed_params": mtp_routed_p + mtp_other_p,
         "vit_params": vit_p,
+        "depth_embedding_params": depth_emb_p,
+        "untied_prelude_layers": prelude_40,
+        "untied_coda_layers": coda_40,
+        "csmoe_tied_gdn_triplets": len(eligible_gdn_triplets),
+        "early_gdn_triplet_target_experts": int(c.early_gdn_triplet_target_experts),
+        "deep_submoe_delta_rank": int(max(c.submoe_delta_rank, c.deep_submoe_delta_rank)),
+        "shared_basis_grad_scale_rule": "1/sqrt(g)",
         "physical_shared_bases": physical_bases,
         "bases_saved_by_csmoe": bases_saved_csmoe,
         "logical_experts_represented": int(c.active_experts_after_reap),
@@ -196,7 +349,7 @@ def compute_sub8b_parameter_budget(cfg: Optional[Sub8BBudgetConfig] = None) -> D
         "projected_option_a_gib": round(gib, 4),
         "projected_option_a_gb_decimal": round(gb_dec, 4),
         "fits_2p3_gib_guard": gib <= c.max_packed_gib,
-        "delta_params_ratio_vs_full_expert": round(delta_p_per_exp / float(p_exp), 5),
+        "delta_params_ratio_vs_full_expert": round(delta_p_base / float(p_exp), 5),
         "adapter_params_ratio_vs_full_expert": round(adapter_p_per_slot / float(p_exp), 5),
         "byte_breakdown_gib": {
             "routed_basis": round(bytes_routed_basis / float(1024 ** 3), 4),
@@ -884,5 +1037,874 @@ class Sub8BStructuralMerger:
                 "cluster_ratio": self.cluster_ratio,
                 "submoe_delta_rank": self.submoe_rank,
                 "csmoe_adapter_rank": self.csmoe_adapter_rank,
+                "structural_guards": {
+                    "shared_basis_grad_scale_rule": "1/sqrt(g)",
+                    "enable_pre_router_depth_embedding": self.budget_cfg.enable_pre_router_depth_embedding,
+                    "untied_prelude_coda": resolve_untied_prelude_coda_layers(
+                        len(sorted_lids),
+                        prelude_layers=self.budget_cfg.untied_prelude_layers,
+                        coda_layers=self.budget_cfg.untied_coda_layers,
+                    ),
+                },
             },
         )
+
+    def _sub8b_plan_layers(
+        self,
+        blocks: Sequence[Tuple[int, nn.Module, nn.Module]],
+        id_to_name: Mapping[int, str],
+        raw_sd: Mapping[str, torch.Tensor],
+        schedule: Mapping[int, Mapping[str, Any]],
+        laminar_mask: Optional[BrodmannLaminarMask],
+        gen: torch.Generator,
+        calibration_tokens: int,
+        ghost_bank: Dict[str, torch.Tensor],
+    ) -> Tuple[
+        Dict[int, Dict[str, Any]],
+        Dict[int, Dict[int, Dict[str, Any]]],
+        Dict[int, Dict[str, torch.Tensor]],
+        Dict[int, int],
+        Dict[int, Any],
+        set[str],
+        Dict[str, torch.Tensor],
+        int,
+    ]:
+        from armstrong.cortex.chap_surgery import LayerMaskSpec
+
+        removed_keys: set[str] = set()
+        new_routed_sd: Dict[str, torch.Tensor] = {}
+        layer_plans: Dict[int, Dict[str, Any]] = {}
+        layer_clusters_data: Dict[int, Dict[int, Dict[str, Any]]] = {}
+        layer_meta_for_csmoe: Dict[int, Dict[str, torch.Tensor]] = {}
+        layer_num_experts: Dict[int, int] = {}
+        updated_mask_layers: Dict[int, LayerMaskSpec] = {}
+        routed_params_before = 0
+
+        for l_idx, mlp, gate in blocks:
+            mlp_prefix = id_to_name[id(mlp)]
+            gate_prefix = id_to_name[id(gate)]
+            exp_mod = getattr(mlp, "experts", None)
+            exp_prefix = id_to_name[id(exp_mod)] if isinstance(exp_mod, nn.Module) else f"{mlp_prefix}.experts"
+            gw = getattr(gate, "weight", None)
+            if not isinstance(gw, torch.Tensor):
+                continue
+            gw_cpu = gw.detach().cpu().float()
+            n_e, h_dim = int(gw_cpu.shape[0]), int(gw_cpu.shape[1])
+
+            gu_trans = False
+            dn_trans = False
+            if isinstance(exp_mod, nn.ModuleList):
+                gu_list = [
+                    torch.cat(
+                        [exp_mod[e].gate_proj.weight.detach().cpu().float(), exp_mod[e].up_proj.weight.detach().cpu().float()],
+                        dim=0,
+                    )
+                    for e in range(min(n_e, len(exp_mod)))
+                ]
+                dn_list = [exp_mod[e].down_proj.weight.detach().cpu().float() for e in range(min(n_e, len(exp_mod)))]
+                gu_all = torch.stack(gu_list, dim=0)
+                dn_all = torch.stack(dn_list, dim=0)
+                for e in range(len(exp_mod)):
+                    for pn in ("gate_proj", "up_proj", "down_proj"):
+                        removed_keys.add(f"{exp_prefix}.{e}.{pn}.weight")
+            elif isinstance(exp_mod, nn.Module):
+                if type(exp_mod).__name__ == "BitPackedExperts3D":
+                    gu_raw, dn_raw = exp_mod.dequantize_full_3d(target_dtype=torch.float32)
+                    gu_raw = gu_raw.detach().cpu()
+                    dn_raw = dn_raw.detach().cpu()
+                    gu_trans = bool(getattr(exp_mod, "gate_up_transposed", False))
+                    dn_trans = bool(getattr(exp_mod, "down_transposed", False))
+                else:
+                    gu_raw = getattr(exp_mod, "gate_up_proj").detach().cpu().float()
+                    dn_raw = getattr(exp_mod, "down_proj").detach().cpu().float()
+                if gu_raw.shape[1] == h_dim and gu_raw.shape[2] != h_dim:
+                    gu_all = gu_raw.transpose(-1, -2).contiguous()
+                    gu_trans = True
+                else:
+                    gu_all = gu_raw.contiguous()
+                if dn_raw.shape[2] == h_dim and dn_raw.shape[1] != h_dim:
+                    dn_all = dn_raw.transpose(-1, -2).contiguous()
+                    dn_trans = True
+                else:
+                    dn_all = dn_raw.contiguous()
+                for k in raw_sd:
+                    if k == f"{exp_prefix}.gate_up_proj" or k == f"{exp_prefix}.down_proj" or k.startswith(f"{exp_prefix}."):
+                        removed_keys.add(k)
+            else:
+                continue
+
+            inter_dim = int(dn_all.shape[2])
+            routed_params_before += int(gu_all.numel()) + int(dn_all.numel())
+
+            g_key = f"layer_{l_idx}.full_router_weight"
+            if g_key not in ghost_bank or int(gw_cpu.shape[0]) > int(ghost_bank[g_key].shape[0]):
+                ghost_bank[g_key] = gw.detach().cpu().contiguous()
+
+            x_h = torch.randn((calibration_tokens, h_dim), generator=gen, dtype=torch.float32)
+            z_in = torch.randn((calibration_tokens, inter_dim), generator=gen, dtype=torch.float32)
+            r_probs = F.softmax(x_h @ gw_cpu.T, dim=-1)
+            exp_outs = torch.stack([z_in @ dn_all[e].T for e in range(n_e)], dim=0)
+            saliency = compute_reap_saliency(r_probs, exp_outs.norm(dim=-1).T)
+            orig_spec = laminar_mask.layers.get(l_idx) if laminar_mask is not None else None
+            prot = [
+                p for p in ((set(orig_spec.super_experts) | set(orig_spec.outlier_experts)) if orig_spec is not None else set())
+                if 0 <= int(p) < n_e
+            ]
+            keep_k = max(2, min(n_e, int(round(n_e * self.reap_keep_fraction))))
+            kept_ids, pruned_ids = select_reap_survivors(saliency, keep_k, protected_ids=prot)
+            layer_num_experts[l_idx] = len(kept_ids)
+
+            gate_key = f"{gate_prefix}.weight"
+            removed_keys.add(gate_key)
+            new_routed_sd[gate_key] = gw.detach().cpu()[kept_ids].contiguous()
+
+            depth_emb_key: Optional[str] = None
+            if self.budget_cfg.enable_pre_router_depth_embedding:
+                depth_emb_key = f"{mlp_prefix}.router_depth_emb"
+                new_routed_sd[depth_emb_key] = torch.zeros(h_dim, dtype=torch.bfloat16)
+
+            sch = schedule[l_idx]
+            n_clusters = max(1, min(len(kept_ids) // 2 if len(kept_ids) >= 2 else 1, int(round(len(kept_ids) * sch["cluster_ratio"]))))
+            layer_seed = int(self.calibration_seed - l_idx * 17)
+            if layer_seed < 0:
+                layer_seed = int(abs(layer_seed) % 1900)
+            local_clusters = cluster_experts_by_output_cosine(exp_outs[kept_ids], n_clusters, seed=layer_seed)
+            eff_rank = max(1, min(int(sch["submoe_delta_rank"]), max(1, min(h_dim, inter_dim) // 8)))
+            act_sqrt_dn = z_in.pow(2).mean(dim=0).clamp_min(1e-6).sqrt()
+
+            cl_map: Dict[int, Dict[str, Any]] = {}
+            for c_idx, local_members in enumerate(local_clusters):
+                orig_members = [kept_ids[p] for p in local_members]
+                gu_w = {local_pos: gu_all[orig_e] for local_pos, orig_e in zip(local_members, orig_members)}
+                dn_w = {local_pos: dn_all[orig_e] for local_pos, orig_e in zip(local_members, orig_members)}
+                cl_imp = {local_pos: float(saliency[orig_e].item()) for local_pos, orig_e in zip(local_members, orig_members)}
+                cl_map[c_idx] = {
+                    "expert_ids": [int(p) for p in local_members],
+                    "orig_expert_ids": [int(e) for e in orig_members],
+                    "sub_gu": build_submoe_shared_basis(gu_w, expert_weights=cl_imp, rank=eff_rank),
+                    "sub_dn": build_submoe_shared_basis(dn_w, expert_weights=cl_imp, act_gram_sqrt=act_sqrt_dn, rank=eff_rank),
+                    "rank": eff_rank,
+                    "grad_scale_group_size": len(local_members),
+                }
+            layer_clusters_data[l_idx] = cl_map
+            layer_meta_for_csmoe[l_idx] = {
+                "gu": cl_map[0]["sub_gu"].shared_base.detach().clone(),
+                "dn": cl_map[0]["sub_dn"].shared_base.detach().clone(),
+            }
+            layer_plans[l_idx] = {
+                "layer_idx": l_idx,
+                "exp_prefix": exp_prefix,
+                "mlp_prefix": mlp_prefix,
+                "gate_prefix": gate_prefix,
+                "depth_emb_key": depth_emb_key,
+                "num_experts": len(kept_ids),
+                "orig_num_experts": n_e,
+                "hidden_dim": h_dim,
+                "intermediate_dim": inter_dim,
+                "gate_up_transposed": gu_trans,
+                "down_transposed": dn_trans,
+                "role": sch["role"],
+                "untied_guard": bool(sch["untied_guard"]),
+                "delta_rank": eff_rank,
+                "kept_orig_ids": [int(e) for e in kept_ids],
+                "pruned_orig_ids": [int(e) for e in pruned_ids],
+                "groups": {},
+            }
+            new_sup = [kept_ids.index(e) for e in (orig_spec.super_experts if orig_spec is not None else [kept_ids[0]]) if e in kept_ids] or [0]
+            new_out = [kept_ids.index(e) for e in (orig_spec.outlier_experts if orig_spec is not None else []) if e in kept_ids]
+            updated_mask_layers[l_idx] = LayerMaskSpec(
+                layer_idx=l_idx,
+                active_experts=list(kept_ids),
+                super_experts=[kept_ids[i] for i in new_sup],
+                outlier_experts=[kept_ids[i] for i in new_out],
+                ghost_fact_experts=list(orig_spec.ghost_fact_experts) if orig_spec is not None else [],
+                ghost_calc_experts=list(orig_spec.ghost_calc_experts) if orig_spec is not None else [],
+                ghost_dormant_experts=list(orig_spec.ghost_dormant_experts) if orig_spec is not None else [],
+                chap_scores=[float(saliency[e].item()) for e in range(n_e)],
+            )
+
+        return (
+            layer_plans,
+            layer_clusters_data,
+            layer_meta_for_csmoe,
+            layer_num_experts,
+            updated_mask_layers,
+            removed_keys,
+            new_routed_sd,
+            routed_params_before,
+        )
+
+    def _sub8b_build_csmoe_ties(
+        self,
+        layer_plans: Mapping[int, Mapping[str, Any]],
+        layer_meta_for_csmoe: Mapping[int, Mapping[str, torch.Tensor]],
+        untied_set: set[int],
+    ) -> Tuple[List[Dict[str, Any]], Dict[int, Dict[str, Any]]]:
+        eligible_lids = [l for l in sorted(layer_plans.keys()) if l not in untied_set]
+        csmoe_tied_groups: List[Dict[str, Any]] = []
+        borrowed_basis_info: Dict[int, Dict[str, Any]] = {}
+        for start in range(0, len(eligible_lids) - 1, 3):
+            group_lids = eligible_lids[start : start + 3]
+            if len(group_lids) < 2:
+                continue
+            ref_h = layer_plans[group_lids[0]]["hidden_dim"]
+            ref_i = layer_plans[group_lids[0]]["intermediate_dim"]
+            if not all(
+                layer_plans[l]["hidden_dim"] == ref_h and layer_plans[l]["intermediate_dim"] == ref_i
+                for l in group_lids
+            ):
+                continue
+            eff_ad_r = max(1, min(self.csmoe_adapter_rank, max(1, min(ref_h, ref_i) // 16)))
+            meta_gu = build_csmoe_meta_expert(
+                {l: layer_meta_for_csmoe[l]["gu"] for l in group_lids}, adapter_rank=eff_ad_r
+            )
+            meta_dn = build_csmoe_meta_expert(
+                {l: layer_meta_for_csmoe[l]["dn"] for l in group_lids}, adapter_rank=eff_ad_r
+            )
+            owner_l = group_lids[0]
+            owner_base_key_prefix = f"{layer_plans[owner_l]['exp_prefix']}.submoe.g0"
+            for lid in group_lids:
+                pos = meta_gu._l_to_pos[lid]
+                borrowed_basis_info[lid] = {
+                    "owner_layer": owner_l,
+                    "owner_group": 0,
+                    "owner_key_prefix": owner_base_key_prefix,
+                    "is_owner": (lid == owner_l),
+                    "group_size": len(group_lids),
+                    "adapter_rank": eff_ad_r,
+                    "gu_meta": meta_gu.meta_weight.detach().clone() if lid == owner_l else None,
+                    "dn_meta": meta_dn.meta_weight.detach().clone() if lid == owner_l else None,
+                    "gu_ad_a": meta_gu.adapters_a[pos].detach().clone(),
+                    "gu_ad_b": meta_gu.adapters_b[pos].detach().clone(),
+                    "dn_ad_a": meta_dn.adapters_a[pos].detach().clone(),
+                    "dn_ad_b": meta_dn.adapters_b[pos].detach().clone(),
+                }
+            csmoe_tied_groups.append({
+                "owner_layer": owner_l,
+                "member_layers": group_lids,
+                "adapter_rank": eff_ad_r,
+                "basis_stored_once_at": owner_base_key_prefix,
+                "grad_scale_factor": round(1.0 / math.sqrt(float(len(group_lids))), 6),
+            })
+        return csmoe_tied_groups, borrowed_basis_info
+
+    def _sub8b_serialize_routed_tensors(
+        self,
+        layer_plans: Mapping[int, Mapping[str, Any]],
+        layer_clusters_data: Mapping[int, Mapping[int, Mapping[str, Any]]],
+        borrowed_basis_info: Mapping[int, Mapping[str, Any]],
+        new_routed_sd: Dict[str, torch.Tensor],
+        *,
+        use_bitpack: bool,
+        pack_group_size: int,
+        pack_use_hadamard: bool,
+    ) -> Tuple[Dict[str, Any], int, int]:
+        from armstrong.cortex.compression_resilience import pack_tensor_by_codec
+
+        sub8b_layers_meta: Dict[str, Any] = {}
+        csmoe_bases_deduplicated = 0
+        routed_logical_after = 0
+
+        def _store_mat(key_base: str, mat: torch.Tensor, codec: str, use_had: bool, seed_val: int) -> Dict[str, Any]:
+            nonlocal routed_logical_after
+            t_cpu = mat.detach().cpu().contiguous()
+            routed_logical_after += int(t_cpu.numel())
+            if use_bitpack:
+                pk, sc, meta = pack_tensor_by_codec(
+                    t_cpu,
+                    codec,
+                    group_size=pack_group_size,
+                    use_hadamard=use_had,
+                    hadamard_seed=seed_val,
+                )
+                new_routed_sd[f"{key_base}_packed"] = pk
+                new_routed_sd[f"{key_base}_scales"] = sc
+                return {"packed": True, "codec": codec, "meta": meta, "orig_numel": int(t_cpu.numel())}
+            t_bf = t_cpu.to(dtype=torch.bfloat16)
+            new_routed_sd[key_base] = t_bf
+            return {"packed": False, "orig_shape": list(t_bf.shape), "orig_numel": int(t_cpu.numel())}
+
+        for l_idx in sorted(layer_plans.keys()):
+            lp = layer_plans[l_idx]
+            exp_prefix = lp["exp_prefix"]
+            groups_meta: Dict[str, Any] = {}
+            for c_idx, cd in sorted(layer_clusters_data[l_idx].items()):
+                g_name = f"g{c_idx}"
+                g_prefix = f"{exp_prefix}.submoe.{g_name}"
+                sub_gu: SubMoeSharedBasisMatrix = cd["sub_gu"]
+                sub_dn: SubMoeSharedBasisMatrix = cd["sub_dn"]
+                seed_g = self.calibration_seed + l_idx * 1009 + c_idx * 31
+                g_entry: Dict[str, Any] = {
+                    "expert_ids": cd["expert_ids"],
+                    "rank": cd["rank"],
+                    "grad_scale_group_size": cd["grad_scale_group_size"],
+                    "shared_meta_ref": None,
+                    "adapter": None,
+                }
+                b_info = borrowed_basis_info.get(l_idx) if c_idx == 0 else None
+                if b_info is not None and not b_info["is_owner"]:
+                    csmoe_bases_deduplicated += 1
+                    g_entry["shared_meta_ref"] = {
+                        "owner_layer": b_info["owner_layer"],
+                        "owner_group": f"g{b_info['owner_group']}",
+                        "owner_key_prefix": b_info["owner_key_prefix"],
+                    }
+                    g_entry["grad_scale_group_size"] = int(b_info["group_size"])
+                else:
+                    gu_base_t = b_info["gu_meta"] if (b_info is not None and b_info["gu_meta"] is not None) else sub_gu.shared_base
+                    dn_base_t = b_info["dn_meta"] if (b_info is not None and b_info["dn_meta"] is not None) else sub_dn.shared_base
+                    if b_info is not None:
+                        g_entry["grad_scale_group_size"] = int(b_info["group_size"])
+                    g_entry["gu_base"] = _store_mat(f"{g_prefix}.gu_base", gu_base_t, "ternary_5per_byte", pack_use_hadamard, seed_g + 1)
+                    g_entry["dn_base"] = _store_mat(f"{g_prefix}.dn_base", dn_base_t, "ternary_5per_byte", pack_use_hadamard, seed_g + 2)
+
+                g_entry["gu_da"] = _store_mat(f"{g_prefix}.gu_da", sub_gu.deltas_a, "int4_2per_byte", False, seed_g + 3)
+                g_entry["gu_db"] = _store_mat(f"{g_prefix}.gu_db", sub_gu.deltas_b, "int4_2per_byte", False, seed_g + 4)
+                g_entry["dn_da"] = _store_mat(f"{g_prefix}.dn_da", sub_dn.deltas_a, "int4_2per_byte", False, seed_g + 5)
+                g_entry["dn_db"] = _store_mat(f"{g_prefix}.dn_db", sub_dn.deltas_b, "int4_2per_byte", False, seed_g + 6)
+
+                if b_info is not None:
+                    a_prefix = f"{exp_prefix}.csmoe.{g_name}"
+                    g_entry["adapter"] = {
+                        "key_prefix": a_prefix,
+                        "rank": int(b_info["adapter_rank"]),
+                        "gu_ad_a": _store_mat(f"{a_prefix}.gu_ad_a", b_info["gu_ad_a"], "int4_2per_byte", False, seed_g + 7),
+                        "gu_ad_b": _store_mat(f"{a_prefix}.gu_ad_b", b_info["gu_ad_b"], "int4_2per_byte", False, seed_g + 8),
+                        "dn_ad_a": _store_mat(f"{a_prefix}.dn_ad_a", b_info["dn_ad_a"], "int4_2per_byte", False, seed_g + 9),
+                        "dn_ad_b": _store_mat(f"{a_prefix}.dn_ad_b", b_info["dn_ad_b"], "int4_2per_byte", False, seed_g + 10),
+                    }
+                groups_meta[g_name] = g_entry
+
+            sub8b_layers_meta[str(l_idx)] = {
+                "layer_idx": l_idx,
+                "exp_prefix": exp_prefix,
+                "mlp_prefix": lp["mlp_prefix"],
+                "gate_prefix": lp["gate_prefix"],
+                "depth_emb_key": lp["depth_emb_key"],
+                "num_experts": lp["num_experts"],
+                "orig_num_experts": lp["orig_num_experts"],
+                "hidden_dim": lp["hidden_dim"],
+                "intermediate_dim": lp["intermediate_dim"],
+                "gate_up_transposed": lp["gate_up_transposed"],
+                "down_transposed": lp["down_transposed"],
+                "role": lp["role"],
+                "untied_guard": lp["untied_guard"],
+                "delta_rank": lp["delta_rank"],
+                "groups": groups_meta,
+            }
+        return sub8b_layers_meta, csmoe_bases_deduplicated, routed_logical_after
+
+    @staticmethod
+    def _sub8b_write_sharded_files(
+        dst: Any,
+        final_sd: Mapping[str, torch.Tensor],
+        ghost_bank: Mapping[str, torch.Tensor],
+        *,
+        max_shard_bytes: int,
+        logical_params_after: int,
+    ) -> Tuple[int, int, int]:
+        import json
+        from safetensors.torch import save_file
+
+        sorted_items = sorted(final_sd.items())
+        weight_map: Dict[str, str] = {}
+        shard_files: List[Any] = []
+        chunks: List[List[Tuple[str, torch.Tensor]]] = []
+        cur_chunk: List[Tuple[str, torch.Tensor]] = []
+        cur_bytes = 0
+        for k, t in sorted_items:
+            b = int(t.numel()) * int(t.element_size())
+            if cur_chunk and (cur_bytes + b > max_shard_bytes):
+                chunks.append(cur_chunk)
+                cur_chunk = []
+                cur_bytes = 0
+            cur_chunk.append((k, t))
+            cur_bytes += b
+        if cur_chunk:
+            chunks.append(cur_chunk)
+        n_shards = len(chunks)
+        if n_shards == 1:
+            sf = dst / "model.safetensors"
+            save_file(dict(chunks[0]), str(sf))
+            shard_files.append(sf)
+            for k, _ in chunks[0]:
+                weight_map[k] = sf.name
+        else:
+            for idx, ch in enumerate(chunks, start=1):
+                s_name = f"model-{idx:05d}-of-{n_shards:05d}.safetensors"
+                sf = dst / s_name
+                save_file(dict(ch), str(sf))
+                shard_files.append(sf)
+                for k, _ in ch:
+                    weight_map[k] = s_name
+
+        physical_model_bytes = sum(int(sf.stat().st_size) for sf in shard_files)
+        total_tensor_bytes_after = sum(int(t.numel()) * int(t.element_size()) for _, t in sorted_items)
+        (dst / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {
+                        "total_size": int(total_tensor_bytes_after),
+                        "armstrong_sub8b_enabled": True,
+                        "logical_params_after": int(logical_params_after),
+                    },
+                    "weight_map": dict(sorted(weight_map.items())),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        ghost_bytes = 0
+        if ghost_bank:
+            gf = dst / "ghost_receptors.safetensors"
+            save_file(dict(sorted(ghost_bank.items())), str(gf))
+            ghost_bytes = int(gf.stat().st_size)
+        return len(shard_files), physical_model_bytes, ghost_bytes
+
+    @torch.no_grad()
+    def materialize_and_export_checkpoint(
+        self,
+        substrate: CorticalSubstrate,
+        out_dir: Any,
+        *,
+        laminar_mask: Optional[BrodmannLaminarMask] = None,
+        raw_config: Optional[Dict[str, Any]] = None,
+        source_dir: Optional[Any] = None,
+        pack_format: Optional[str] = "hybrid_hub4_uint8",
+        pack_profile: str = "option_a",
+        pack_group_size: int = 128,
+        pack_use_hadamard: bool = True,
+        max_shard_bytes: int = 4_500_000_000,
+        calibration_tokens: int = 24,
+        surgery_generation: int = 3,
+    ) -> Dict[str, Any]:
+        """
+        Physically serializes a ``< 8.0B`` Sub-MoE + CS-MoE checkpoint onto disk,
+        replacing unmerged per-expert weight tensors with shared SVD bases, rank-``r``
+        deltas, cross-layer CS-MoE rank-16 adapters (skipping ``2 + 2`` prelude/coda),
+        pre-router depth embeddings ``d_l``, and intact ``ghost_receptors.safetensors``.
+        """
+        import json
+        from pathlib import Path
+        import shutil
+
+        from armstrong.cortex.compression_resilience import BitPackedSafetensorsCodec
+        from armstrong.cortex.packer import ANCILLARY_FILENAMES
+
+        dst = Path(out_dir)
+        dst.mkdir(parents=True, exist_ok=True)
+        substrate.clear_hooks()
+
+        blocks = substrate.discover_moe_blocks()
+        if not blocks:
+            raise ValueError("No MoE blocks discovered in substrate for Sub-8B export.")
+        num_layers = len(blocks)
+        schedule = compute_layer_merge_schedule(
+            num_layers,
+            base_cluster_ratio=self.cluster_ratio,
+            early_cluster_ratio=min(self.cluster_ratio, 0.35),
+            base_submoe_rank=self.submoe_rank,
+            deep_submoe_rank=max(self.submoe_rank, self.budget_cfg.deep_submoe_delta_rank),
+            prelude_layers=self.budget_cfg.untied_prelude_layers,
+            coda_layers=self.budget_cfg.untied_coda_layers,
+        )
+        prelude_ids, coda_ids = resolve_untied_prelude_coda_layers(
+            num_layers,
+            prelude_layers=self.budget_cfg.untied_prelude_layers,
+            coda_layers=self.budget_cfg.untied_coda_layers,
+        )
+        id_to_name = {id(m): n for n, m in substrate.model.named_modules()}
+        raw_sd: Dict[str, torch.Tensor] = {
+            k: v.detach().cpu().contiguous() for k, v in substrate.model.state_dict().items()
+        }
+        for k, v in (getattr(substrate, "preserved_mtp_state_dict", None) or {}).items():
+            if k not in raw_sd:
+                raw_sd[k] = v.detach().cpu().contiguous()
+
+        logical_params_before = sum(int(t.numel()) for t in raw_sd.values())
+        bytes_before = sum(int(t.numel()) * int(t.element_size()) for t in raw_sd.values())
+        ghost_bank: Dict[str, torch.Tensor] = {}
+        if getattr(substrate, "ghost_router_weights", None):
+            for l_k, gw_t in sorted(substrate.ghost_router_weights.items()):
+                ghost_bank[f"layer_{int(l_k)}.full_router_weight"] = gw_t.detach().cpu().contiguous()
+
+        gen = torch.Generator(device="cpu").manual_seed(self.calibration_seed)
+        (
+            layer_plans,
+            layer_clusters_data,
+            layer_meta_for_csmoe,
+            layer_num_experts,
+            updated_mask_layers,
+            removed_keys,
+            new_routed_sd,
+            routed_params_before,
+        ) = self._sub8b_plan_layers(blocks, id_to_name, raw_sd, schedule, laminar_mask, gen, calibration_tokens, ghost_bank)
+        csmoe_tied_groups, borrowed_basis_info = self._sub8b_build_csmoe_ties(
+            layer_plans, layer_meta_for_csmoe, set(prelude_ids) | set(coda_ids)
+        )
+        use_bitpack = pack_format is not None
+        sub8b_layers_meta, csmoe_bases_deduplicated, routed_logical_after = self._sub8b_serialize_routed_tensors(
+            layer_plans,
+            layer_clusters_data,
+            borrowed_basis_info,
+            new_routed_sd,
+            use_bitpack=use_bitpack,
+            pack_group_size=pack_group_size,
+            pack_use_hadamard=pack_use_hadamard,
+        )
+
+        non_routed_sd = {k: v for k, v in raw_sd.items() if k not in removed_keys}
+        export_mask = BrodmannLaminarMask(
+            model_id=f"sub8b-merged-{num_layers}l",
+            num_layers=num_layers,
+            num_experts_per_layer=len(next(iter(updated_mask_layers.values())).chap_scores) if updated_mask_layers else 1,
+            layers=updated_mask_layers,
+            surgery_generation=surgery_generation,
+        )
+        bitpack_meta: Optional[Dict[str, Any]] = None
+        bitpack_stats: Optional[Dict[str, Any]] = None
+        if use_bitpack:
+            codec = BitPackedSafetensorsCodec(
+                pack_format=pack_format,
+                pack_profile=pack_profile,
+                group_size=pack_group_size,
+                use_hadamard=pack_use_hadamard,
+                hadamard_seed=self.calibration_seed,
+            )
+            non_routed_sd, bitpack_meta, bitpack_stats = codec.pack_expert_state_dict(non_routed_sd, export_mask)
+
+        final_sd: Dict[str, torch.Tensor] = {}
+        final_sd.update(non_routed_sd)
+        final_sd.update(new_routed_sd)
+        non_routed_logical = sum(
+            int(v.get("meta", {}).get("orig_numel", 0))
+            for v in ((bitpack_meta or {}).get("entries", {}) or {}).values()
+            if isinstance(v, dict)
+        )
+        non_routed_unpacked_logical = sum(
+            int(t.numel()) for k, t in non_routed_sd.items()
+            if not k.endswith(("_packed", "_scales", ".qweight_packed", ".weight_scales"))
+        )
+        logical_params_after = non_routed_logical + non_routed_unpacked_logical + routed_logical_after
+        raw_tensor_numel_after = sum(int(t.numel()) for t in final_sd.values())
+        param_reduction_pct = ((logical_params_before - logical_params_after) / max(logical_params_before, 1)) * 100.0
+        routed_reduction_pct = ((routed_params_before - routed_logical_after) / max(routed_params_before, 1)) * 100.0
+
+        shard_count, physical_model_bytes, ghost_bytes = self._sub8b_write_sharded_files(
+            dst, final_sd, ghost_bank, max_shard_bytes=max_shard_bytes, logical_params_after=logical_params_after
+        )
+
+        budget_40l = compute_sub8b_parameter_budget(self.budget_cfg)
+        shard_manifest_40l = build_40l_physical_shard_manifest(self.budget_cfg)
+        sub8b_meta: Dict[str, Any] = {
+            "enabled": True,
+            "schema": "armstrong_sub8b_physical_v1",
+            "pack_format": pack_format or "bf16_factorized",
+            "pack_profile": pack_profile,
+            "packed_routed_submoe": bool(use_bitpack),
+            "group_size": int(pack_group_size),
+            "shared_basis_grad_scale_rule": "1/sqrt(g)",
+            "untied_prelude_layers": prelude_ids,
+            "untied_coda_layers": coda_ids,
+            "csmoe_tied_groups": csmoe_tied_groups,
+            "csmoe_bases_deduplicated": int(csmoe_bases_deduplicated),
+            "logical_params_before": int(logical_params_before),
+            "logical_params_after": int(logical_params_after),
+            "raw_tensor_numel_after": int(raw_tensor_numel_after),
+            "param_reduction_pct": round(param_reduction_pct, 4),
+            "routed_params_before": int(routed_params_before),
+            "routed_params_after": int(routed_logical_after),
+            "routed_param_reduction_pct": round(routed_reduction_pct, 4),
+            "budget_40l": budget_40l,
+            "layers": sub8b_layers_meta,
+        }
+        (dst / "sub8b_manifest.json").write_text(
+            json.dumps({**sub8b_meta, "shard_manifest_40l": shard_manifest_40l}, indent=2),
+            encoding="utf-8",
+        )
+        if bitpack_meta is not None:
+            (dst / "bitpack_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "armstrong_bitpack_manifest_v2" if pack_profile == "option_a" else "armstrong_bitpack_manifest_v1",
+                        "pack_format": pack_format,
+                        "pack_profile": pack_profile,
+                        "group_size": pack_group_size,
+                        "use_hadamard": pack_use_hadamard,
+                        "hadamard_seed": self.calibration_seed,
+                        "stats": bitpack_stats,
+                        "metadata": bitpack_meta,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+        cfg_out = json.loads(json.dumps(raw_config)) if raw_config is not None else {}
+        sub_cfg_node = cfg_out.get("text_config", cfg_out)
+        if len(set(layer_num_experts.values())) == 1:
+            uni_k = next(iter(layer_num_experts.values()))
+            sub_cfg_node["num_experts"] = int(uni_k)
+            sub_cfg_node["num_experts_per_tok"] = min(int(sub_cfg_node.get("num_experts_per_tok", 2)), int(uni_k))
+        surgery_meta = dict(cfg_out.get("armstrong_surgery", {}) or {})
+        surgery_meta.update({
+            "is_uniform_expert_count": len(set(layer_num_experts.values())) == 1,
+            "layer_num_experts": {str(k): int(v) for k, v in sorted(layer_num_experts.items())},
+            "ghost_receptors_file": "ghost_receptors.safetensors",
+            "laminar_mask_file": "armstrong_laminar_mask.json",
+            "surgery_generation": int(surgery_generation),
+            "sub8b": sub8b_meta,
+        })
+        if bitpack_meta is not None:
+            surgery_meta["bitpack"] = bitpack_meta
+        cfg_out["armstrong_surgery"] = surgery_meta
+        (dst / "config.json").write_text(json.dumps(cfg_out, indent=2), encoding="utf-8")
+        export_mask.save_json(dst / "armstrong_laminar_mask.json")
+
+        if source_dir is not None:
+            src_p = Path(source_dir)
+            if src_p.is_dir():
+                for fname in ANCILLARY_FILENAMES:
+                    cand = src_p / fname
+                    if cand.is_file() and cand.resolve() != (dst / fname).resolve():
+                        shutil.copy2(cand, dst / fname)
+
+        pack_rep = {
+            "sub8b_enabled": True,
+            "pack_format": pack_format or "bf16_factorized",
+            "pack_profile": pack_profile,
+            "shard_count": shard_count,
+            "physical_model_safetensors_bytes": physical_model_bytes,
+            "physical_ghost_safetensors_bytes": ghost_bytes,
+            "physical_total_safetensors_bytes": physical_model_bytes + ghost_bytes,
+            "bytes_before": int(bytes_before),
+            "logical_params_before": int(logical_params_before),
+            "logical_params_after": int(logical_params_after),
+            "raw_tensor_numel_after": int(raw_tensor_numel_after),
+            "param_reduction_pct": round(param_reduction_pct, 4),
+            "routed_params_before": int(routed_params_before),
+            "routed_params_after": int(routed_logical_after),
+            "routed_param_reduction_pct": round(routed_reduction_pct, 4),
+            "csmoe_bases_deduplicated": int(csmoe_bases_deduplicated),
+            "csmoe_tied_groups_count": len(csmoe_tied_groups),
+            "untied_prelude_layers": prelude_ids,
+            "untied_coda_layers": coda_ids,
+            "budget_40l": budget_40l,
+            "bitpack_stats": bitpack_stats,
+        }
+        (dst / "armstrong_pack_report.json").write_text(json.dumps(pack_rep, indent=2), encoding="utf-8")
+        return pack_rep
+
+
+def build_40l_physical_shard_manifest(cfg: Optional[Sub8BBudgetConfig] = None) -> Dict[str, Any]:
+    """
+    Constructs an exact 40-layer Qwen3.5-35B-A3B physical shard manifest proving
+    shard-level parameter sums stay strictly ``<= 7.60B`` (``< 8.0B``) and ``<= 2.30 GiB``
+    Option-A ``uint8`` disk bytes with ``2 + 2`` untied prelude/coda and ``r=32`` deep deltas.
+    """
+    c = cfg if cfg is not None else Sub8BBudgetConfig()
+    b = compute_sub8b_parameter_budget(c)
+    shards = [
+        {"shard": "model-00001-of-00004.safetensors", "group": "non_routed_lm_backbone_and_depth_emb", "params": int(b["non_routed_lm_backbone_params"] + b["depth_embedding_params"])},
+        {"shard": "model-00002-of-00004.safetensors", "group": "routed_submoe_and_csmoe_shared_bases", "params": int(b["routed_basis_params"])},
+        {"shard": "model-00003-of-00004.safetensors", "group": "routed_submoe_deltas_and_csmoe_adapters", "params": int(b["routed_submoe_delta_params"] + b["routed_csmoe_adapter_params"])},
+        {"shard": "model-00004-of-00004.safetensors", "group": "mtp_compressed_and_factorized_vit", "params": int(b["mtp_compressed_params"] + b["vit_params"])},
+    ]
+    total_manifest_params = sum(int(s["params"]) for s in shards)
+    return {
+        "schema": "armstrong_40l_sub8b_shard_manifest_v1",
+        "shards": shards,
+        "total_manifest_params": total_manifest_params,
+        "total_manifest_params_b": round(total_manifest_params / 1e9, 4),
+        "matches_budget_exact": total_manifest_params == int(b["total_physical_params"]),
+        "under_7p6b": total_manifest_params <= c.hard_param_ceiling,
+        "under_8p0b": total_manifest_params < 8_000_000_000,
+        "projected_option_a_gib": b["projected_option_a_gib"],
+        "fits_2p3_gib_guard": b["fits_2p3_gib_guard"],
+    }
+
+
+class SubMoeFactorizedExperts3D(nn.Module):
+    """
+    Physically factorized runtime replacement for ``Qwen3_5MoeExperts`` holding ONLY
+    shared SVD bases ``W_base`` (or a non-duplicated reference to an owner layer's
+    CS-MoE Meta-Expert basis!), per-expert low-rank deltas ``A_i, B_i``, and optional
+    CS-MoE per-layer rank-16 adapters (either BF16 or Option-A ``uint8`` packed).
+    """
+
+    def __init__(
+        self,
+        *,
+        layer_idx: int,
+        num_experts: int,
+        hidden_dim: int,
+        intermediate_dim: int,
+        groups_meta: Mapping[str, Mapping[str, Any]],
+        tensors: Mapping[str, torch.Tensor],
+        exp_prefix: str,
+        owner_lookup: Optional[Mapping[int, "SubMoeFactorizedExperts3D"]] = None,
+        gate_up_transposed: bool = False,
+        down_transposed: bool = False,
+        compute_dtype: torch.dtype = torch.float32,
+    ) -> None:
+        super().__init__()
+        self.layer_idx = int(layer_idx)
+        self.num_experts = int(num_experts)
+        self.hidden_dim = int(hidden_dim)
+        self.intermediate_dim = int(intermediate_dim)
+        self.gate_up_transposed = bool(gate_up_transposed)
+        self.down_transposed = bool(down_transposed)
+        self.compute_dtype = compute_dtype
+        self.groups_meta: Dict[str, Dict[str, Any]] = {}
+        self.expert_to_group: Dict[int, Tuple[str, int]] = {}
+        self._owner_refs: Dict[str, Tuple[SubMoeFactorizedExperts3D, str]] = {}
+        self._grad_hook_handles: List[Any] = []
+
+        for g_name in sorted(groups_meta.keys()):
+            gm = dict(groups_meta[g_name])
+            g_prefix = f"{exp_prefix}.submoe.{g_name}"
+            for pos, eid in enumerate(gm["expert_ids"]):
+                self.expert_to_group[int(eid)] = (g_name, pos)
+            self.groups_meta[g_name] = gm
+
+            def _reg_mat(buf_key: str, src_key: str, info: Mapping[str, Any]) -> None:
+                if info.get("packed", False):
+                    self.register_buffer(f"{buf_key}_packed", tensors[f"{src_key}_packed"].to(torch.uint8).contiguous())
+                    self.register_buffer(f"{buf_key}_scales", tensors[f"{src_key}_scales"].to(torch.float16).contiguous())
+                else:
+                    val = tensors[src_key].detach().clone()
+                    self.register_buffer(buf_key, val)
+
+            if gm.get("shared_meta_ref") is None:
+                _reg_mat(f"{g_name}_gu_base", f"{g_prefix}.gu_base", gm["gu_base"])
+                _reg_mat(f"{g_name}_dn_base", f"{g_prefix}.dn_base", gm["dn_base"])
+            elif owner_lookup is not None:
+                ref = gm["shared_meta_ref"]
+                owner_mod = owner_lookup.get(int(ref["owner_layer"]))
+                if owner_mod is not None:
+                    self._owner_refs[g_name] = (owner_mod, str(ref["owner_group"]))
+
+            _reg_mat(f"{g_name}_gu_da", f"{g_prefix}.gu_da", gm["gu_da"])
+            _reg_mat(f"{g_name}_gu_db", f"{g_prefix}.gu_db", gm["gu_db"])
+            _reg_mat(f"{g_name}_dn_da", f"{g_prefix}.dn_da", gm["dn_da"])
+            _reg_mat(f"{g_name}_dn_db", f"{g_prefix}.dn_db", gm["dn_db"])
+
+            if gm.get("adapter") is not None:
+                ad = gm["adapter"]
+                ap = str(ad["key_prefix"])
+                _reg_mat(f"{g_name}_gu_ad_a", f"{ap}.gu_ad_a", ad["gu_ad_a"])
+                _reg_mat(f"{g_name}_gu_ad_b", f"{ap}.gu_ad_b", ad["gu_ad_b"])
+                _reg_mat(f"{g_name}_dn_ad_a", f"{ap}.dn_ad_a", ad["dn_ad_a"])
+                _reg_mat(f"{g_name}_dn_ad_b", f"{ap}.dn_ad_b", ad["dn_ad_b"])
+
+    def bind_shared_owner_ref(self, g_name: str, owner_mod: "SubMoeFactorizedExperts3D", owner_group: str) -> None:
+        self._owner_refs[str(g_name)] = (owner_mod, str(owner_group))
+
+    def _get_mat(self, buf_key: str, info: Mapping[str, Any], target_dtype: torch.dtype) -> torch.Tensor:
+        if info.get("packed", False):
+            from armstrong.cortex.compression_resilience import unpack_tensor_by_codec
+
+            pk = getattr(self, f"{buf_key}_packed")
+            sc = getattr(self, f"{buf_key}_scales")
+            return unpack_tensor_by_codec(pk, sc, info["meta"]).to(device=pk.device, dtype=target_dtype)
+        return getattr(self, buf_key).to(dtype=target_dtype)
+
+    def _resolve_bases(self, g_name: str, target_dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+        gm = self.groups_meta[g_name]
+        if gm.get("shared_meta_ref") is None:
+            return (
+                self._get_mat(f"{g_name}_gu_base", gm["gu_base"], target_dtype),
+                self._get_mat(f"{g_name}_dn_base", gm["dn_base"], target_dtype),
+            )
+        owner_mod, owner_grp = self._owner_refs[g_name]
+        return owner_mod._resolve_bases(owner_grp, target_dtype)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        orig_dtype = hidden_states.dtype
+        final_hidden = torch.zeros_like(hidden_states)
+        with torch.no_grad():
+            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts).permute(2, 1, 0)
+            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero(as_tuple=False).reshape(-1)
+        hit_ids = [int(x.item()) for x in expert_hit]
+        if not hit_ids:
+            return final_hidden
+
+        # Cache decoded group bases & deltas only for groups with active experts
+        group_cache: Dict[str, Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]]] = {}
+        for eid in hit_ids:
+            if eid not in self.expert_to_group:
+                continue
+            g_name, _ = self.expert_to_group[eid]
+            if g_name in group_cache:
+                continue
+            gm = self.groups_meta[g_name]
+            gu_b, dn_b = self._resolve_bases(g_name, orig_dtype)
+            gu_da = self._get_mat(f"{g_name}_gu_da", gm["gu_da"], orig_dtype)
+            gu_db = self._get_mat(f"{g_name}_gu_db", gm["gu_db"], orig_dtype)
+            dn_da = self._get_mat(f"{g_name}_dn_da", gm["dn_da"], orig_dtype)
+            dn_db = self._get_mat(f"{g_name}_dn_db", gm["dn_db"], orig_dtype)
+            ad_tuple = None
+            if gm.get("adapter") is not None:
+                ad = gm["adapter"]
+                ad_tuple = (
+                    self._get_mat(f"{g_name}_gu_ad_a", ad["gu_ad_a"], orig_dtype),
+                    self._get_mat(f"{g_name}_gu_ad_b", ad["gu_ad_b"], orig_dtype),
+                    self._get_mat(f"{g_name}_dn_ad_a", ad["dn_ad_a"], orig_dtype),
+                    self._get_mat(f"{g_name}_dn_ad_b", ad["dn_ad_b"], orig_dtype),
+                )
+            group_cache[g_name] = (gu_b, dn_b, gu_da, gu_db, dn_da, dn_db, ad_tuple)
+
+        for eid in sorted(hit_ids):
+            if eid not in self.expert_to_group:
+                continue
+            g_name, pos = self.expert_to_group[eid]
+            gu_b, dn_b, gu_da, gu_db, dn_da, dn_db, ad_tuple = group_cache[g_name]
+            top_k_pos, token_idx = torch.where(expert_mask[eid])
+            x = hidden_states[token_idx]
+
+            # Dynamic input-dependent factorized gate_up: x @ W_base^T + (x @ B_i) @ A_i^T (+ CS-MoE adapter)
+            gu_out = F.linear(x, gu_b) + F.linear(F.linear(x, gu_db[pos].T), gu_da[pos])
+            if ad_tuple is not None:
+                gu_out = gu_out + F.linear(F.linear(x, ad_tuple[1].T), ad_tuple[0])
+            gate, up = gu_out.chunk(2, dim=-1)
+            mid = F.silu(gate) * up
+
+            dn_out = F.linear(mid, dn_b) + F.linear(F.linear(mid, dn_db[pos].T), dn_da[pos])
+            if ad_tuple is not None:
+                dn_out = dn_out + F.linear(F.linear(mid, ad_tuple[3].T), ad_tuple[2])
+            dn_out = dn_out * top_k_weights[token_idx, top_k_pos, None].to(dtype=dn_out.dtype)
+            final_hidden.index_add_(0, token_idx, dn_out.to(dtype=final_hidden.dtype))
+        return final_hidden
+
+    def logical_factorized_numel(self) -> int:
+        total = 0
+        for gm in self.groups_meta.values():
+            if gm.get("shared_meta_ref") is None:
+                total += int(gm["gu_base"]["orig_numel"]) + int(gm["dn_base"]["orig_numel"])
+            for k in ("gu_da", "gu_db", "dn_da", "dn_db"):
+                total += int(gm[k]["orig_numel"])
+            if gm.get("adapter") is not None:
+                for k in ("gu_ad_a", "gu_ad_b", "dn_ad_a", "dn_ad_b"):
+                    total += int(gm["adapter"][k]["orig_numel"])
+        return total
+
+    def attach_shared_basis_grad_scalers(self) -> int:
+        """Attaches ``1 / sqrt(g)`` backward gradient scalers to owned shared bases."""
+        attached = 0
+        for g_name, gm in self.groups_meta.items():
+            if gm.get("shared_meta_ref") is not None:
+                continue
+            g_sz = int(gm.get("grad_scale_group_size", 1))
+            for suf in ("gu_base", "dn_base"):
+                buf = getattr(self, suf if hasattr(self, suf) else f"{g_name}_{suf}", None)
+                if isinstance(buf, nn.Parameter):
+                    h = register_shared_basis_grad_scaler(buf, g_sz)
+                    if h is not None:
+                        self._grad_hook_handles.append(h)
+                        attached += 1
+        return attached

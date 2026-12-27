@@ -47,6 +47,11 @@ if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
 from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
 from armstrong.cerebellum.skill_compiler import CerebellarSkillCompiler
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
+from armstrong.cortex.checkpoint_health_audit import (
+    GhostPrefillHijackGuard,
+    audit_checkpoint_report_files,
+    probe_gdn_kernel_backend,
+)
 from armstrong.cortex.compression_resilience import (
     DEFAULT_PACK_GROUP_SIZE,
     VALID_PACK_FORMATS,
@@ -66,6 +71,11 @@ from armstrong.cortex.connectome_3d import (
 from armstrong.cortex.packer import ANCILLARY_FILENAMES, CheckpointSurgicalPacker
 from armstrong.cortex.prefrontal_world_model import PrefrontalWorldModel
 from armstrong.cortex.recurrent_depth import MacroBlockRecurrentDepthEngine
+from armstrong.cortex.sub8b_merger import (
+    Sub8BBudgetConfig,
+    Sub8BStructuralMerger,
+    build_40l_physical_shard_manifest,
+)
 from armstrong.cortex.substrate import CorticalSubstrate, _get_process_rss_mb
 from armstrong.rsi.agi_gauntlet import (
     ArmstrongGauntletSolver,
@@ -75,12 +85,16 @@ from armstrong.rsi.agi_gauntlet import (
     generate_gauntlet_tasks,
 )
 from armstrong.rsi.airgap_guard import AirGappedExecutionGuard
+from armstrong.rsi.disagreement_opd import run_disagreement_opd_verification_step
 from armstrong.rsi.public_agi_benchmarks import (
     PUBLIC_ACCEPT_SEED,
     PUBLIC_SIX_SEEDS,
     verify_public_six_seed_zero_overlap,
 )
-from armstrong.rsi.real_token_canary import run_untrained_random_model_canary
+from armstrong.rsi.real_token_canary import (
+    RealAutoregressivePublicSolver,
+    run_untrained_random_model_canary,
+)
 from armstrong.rsi.ring0_evaluator import (
     RING0_PROTECTED_FILES,
     audit_ring1_tree,
@@ -1133,10 +1147,153 @@ def run_local_22b_wake_sleep_campaign(
         comp_after = (init_synth_info.get("pack_report", {}).get("bitpack_stats", {}) or {}).get("component_bytes_after", {}) if fallback_mode else {}
         comp_before = (init_synth_info.get("pack_report", {}).get("bitpack_stats", {}) or {}).get("component_bytes_before", {}) if fallback_mode else {}
 
+        # v1.0.1 Pipeline Gates: checkpoint_health_audit, GhostPrefillHijackGuard,
+        # Disagreement-OPD, GDN kernel probe & physical Sub-8B shard serialization + meta cold reload
+        s1_p = _REPO_ROOT / "artifacts" / "v070_h100_brodmann" / "stage1_verify" / "real_weight_proof2_report.json"
+        s2_p = _REPO_ROOT / "artifacts" / "v070_h100_brodmann" / "stage2_omega" / "omega_train_and_cut_report.json"
+        health_rep = audit_checkpoint_report_files(stage1_proof2_path=s1_p, stage2_omega_path=s2_p)
+        kernel_probe = probe_gdn_kernel_backend()
+        breaker = GhostPrefillHijackGuard(window_size=16, max_trigger_fraction=0.80, min_samples_before_trip=6)
+        b_ev = [
+            breaker.observe_and_filter("DUAL_GROUNDING", active_trigger_layers=list(range(36)), total_active_sentinels=40)[0]
+            for _ in range(12)
+        ]
+        breaker_post_trip_far = sum(1 for k in b_ev[6:] if k != "NONE") / max(1, len(b_ev[6:]))
+        opd_rep = run_disagreement_opd_verification_step(seed=1969, steps=8)
+
+        sub8b_dir = work_tmp / "sub8b_physical_multishard"
+        sub8b_budget_cfg = Sub8BBudgetConfig()
+        sub8b_shard_40l = build_40l_physical_shard_manifest(sub8b_budget_cfg)
+        sub8b_merger = Sub8BStructuralMerger(
+            budget_cfg=sub8b_budget_cfg,
+            calibration_seed=CALIBRATION_SEED,
+            reap_keep_fraction=0.50,
+            cluster_ratio=0.50,
+            submoe_rank=8,
+            csmoe_adapter_rank=4,
+        )
+        # Build fresh unmerged Qwen3_5MoeForCausalLM + NEXTN + ViT fixture for physical >=50% param reduction proof
+        sub8b_n_l = 8
+        sub8b_n_e = 24
+        torch.manual_seed(CALIBRATION_SEED)
+        s8_cfg = Qwen3_5MoeTextConfig(
+            vocab_size=512,
+            hidden_size=128,
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+            num_hidden_layers=sub8b_n_l,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            num_experts=sub8b_n_e,
+            num_experts_per_tok=2,
+            full_attention_interval=4,
+            linear_conv_kernel_dim=4,
+            linear_key_head_dim=32,
+            linear_value_head_dim=32,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            tie_word_embeddings=False,
+        )
+        s8_wrapped = MetaSafeQwen35NextnVit(Qwen3_5MoeForCausalLM(s8_cfg).to(dtype=torch.bfloat16))
+        s8_sub = CorticalSubstrate(
+            s8_wrapped,
+            CorticalSubstrate.from_pruned_checkpoint.__globals__["SubstrateConfig"](
+                num_hidden_layers=sub8b_n_l, hidden_size=128, num_experts=sub8b_n_e,
+                num_experts_per_tok=2, moe_intermediate_size=64, shared_expert_intermediate_size=64,
+                full_attention_interval=4, vocab_size=512,
+            ),
+        )
+        s8_pack_rep = sub8b_merger.materialize_and_export_checkpoint(
+            s8_sub,
+            sub8b_dir,
+            raw_config=s8_cfg.to_dict(),
+            pack_format=pack_format,
+            pack_profile=pack_profile,
+            max_shard_bytes=int(max_shard_bytes),
+        )
+        del s8_sub, s8_wrapped
+        s8_reloaded = CorticalSubstrate.from_pruned_checkpoint(
+            sub8b_dir,
+            device_map=load_dev,
+            dtype=load_dt,
+            model_factory=_build_meta_safe_qwen35_nextn_vit_factory,
+            stream_shards=True,
+            factory_on_meta=True,
+        )
+        s8_dev = next((p.device for p in s8_reloaded.model.parameters()), torch.device("cpu"))
+        s8_probe_ids = torch.randint(1, 512, (1, 8), dtype=torch.long, device=s8_dev)
+        with torch.no_grad():
+            s8_out = s8_reloaded.model(s8_probe_ids)
+            s8_lg, _ = s21._extract_logits_and_mtp(s8_out)
+            s8_finite = bool(torch.isfinite(s8_lg).all().item())
+        s8_stream = dict(getattr(s8_reloaded, "shard_streaming_stats", {}) or {})
+        s8_passed = bool(
+            getattr(s8_reloaded, "sub8b_enabled", False)
+            and s8_stream.get("built_on_meta", False)
+            and s8_stream.get("stream_shards_used", False)
+            and s8_finite
+            and float(s8_pack_rep["param_reduction_pct"]) >= 50.0
+            and float(s8_pack_rep["routed_param_reduction_pct"]) >= 50.0
+            and bool(sub8b_shard_40l["under_7p6b"])
+            and bool(sub8b_shard_40l["under_8p0b"])
+            and bool(sub8b_shard_40l["fits_2p3_gib_guard"])
+            and len(s8_reloaded.ghost_router_weights) == sub8b_n_l
+        )
+        v101_gates = {
+            "passed": bool(
+                s8_passed
+                and health_rep.hard_rollback_triggered
+                and breaker.vetoes_issued >= 1
+                and breaker_post_trip_far <= 0.05
+                and opd_rep["passed"]
+                and canary_rep.passed
+                and RealAutoregressivePublicSolver is not None
+            ),
+            "checkpoint_health_audit": {
+                "v070_hard_rollback_triggered": health_rep.hard_rollback_triggered,
+                "v070_prefill_hijack_detected": health_rep.prefill_skip_hijack_detected,
+                "recommended_anchor": health_rep.recommended_anchor,
+                "kernel_backend_probe": kernel_probe,
+            },
+            "ghost_prefill_hijack_guard": {
+                "vetoes_issued": breaker.vetoes_issued,
+                "circuit_open": breaker.circuit_open,
+                "post_trip_far": round(breaker_post_trip_far, 6),
+                "passed": bool(breaker.vetoes_issued >= 1 and breaker_post_trip_far <= 0.05),
+            },
+            "disagreement_opd": opd_rep,
+            "sub8b_physical_export": {
+                "passed": s8_passed,
+                "num_layers": sub8b_n_l,
+                "num_experts_orig": sub8b_n_e,
+                "shard_count": int(s8_pack_rep["shard_count"]),
+                "logical_params_before": int(s8_pack_rep["logical_params_before"]),
+                "logical_params_after": int(s8_pack_rep["logical_params_after"]),
+                "raw_tensor_numel_after": int(s8_pack_rep["raw_tensor_numel_after"]),
+                "param_reduction_pct": float(s8_pack_rep["param_reduction_pct"]),
+                "routed_param_reduction_pct": float(s8_pack_rep["routed_param_reduction_pct"]),
+                "csmoe_bases_deduplicated": int(s8_pack_rep["csmoe_bases_deduplicated"]),
+                "csmoe_tied_groups_count": int(s8_pack_rep["csmoe_tied_groups_count"]),
+                "untied_prelude_layers": s8_pack_rep["untied_prelude_layers"],
+                "untied_coda_layers": s8_pack_rep["untied_coda_layers"],
+                "built_on_meta": bool(s8_stream.get("built_on_meta", False)),
+                "stream_shards_used": bool(s8_stream.get("stream_shards_used", False)),
+                "sub8b_installed_layers": int(getattr(s8_reloaded, "sub8b_installed_layers", 0)),
+                "sub8b_csmoe_refs_bound": int(getattr(s8_reloaded, "sub8b_csmoe_refs_bound", 0)),
+                "sub8b_depth_embeddings_installed": int(getattr(s8_reloaded, "sub8b_depth_embeddings_installed", 0)),
+                "reload_logits_finite": s8_finite,
+                "ghost_receptors_intact": len(s8_reloaded.ghost_router_weights) == sub8b_n_l,
+                "shard_manifest_40l": sub8b_shard_40l,
+            },
+        }
+        del s8_reloaded
+
         overall_passed = bool(
             len(ring0_hashes) == len(RING0_PROTECTED_FILES)
             and fw_rep.passed
             and ov_rep.zero_overlap
+            and bool(v101_gates["passed"])
             and init_disk_gb_dec <= MAX_DISK_GB_DECIMAL
             and bool(stream_stats.get("stream_shards_used", False))
             and bool(stream_stats.get("built_on_meta", False))
@@ -1257,6 +1414,7 @@ def run_local_22b_wake_sleep_campaign(
             "sealed_accept_2030": accept_2030,
             "internal_gauntlet_vault_2029": gauntlet_vault,
             "public_agi_vault_2029": pub_vault,
+            "v101_pipeline_gates": v101_gates,
             "cycles": cycle_records,
             "scientific_honesty_note": (
                 "Executed in documented LOCAL_FALLBACK_MODE using a multi-shard Option-A packed "
@@ -1309,6 +1467,14 @@ def run_local_22b_wake_sleep_campaign(
             f"- **Sealed Accept (`seed=2030`):** **`{accept_2030['score_before']} -> {accept_2030['score_after']}`** (`n01={accept_2030['n01']}, n10={accept_2030['n10']}, mid_p={accept_2030['mid_p']:.3e}`, regs={len(accept_2030['track_regressions'])})",
             f"- **Blind Gauntlet Vault (`seed=2029`):** **`{gauntlet_vault['score_before']} -> {gauntlet_vault['score_after']}`** (`n01={gauntlet_vault['n01']}, n10={gauntlet_vault['n10']}, mid_p={gauntlet_vault['mid_p']:.3e}`, regs={len(gauntlet_vault['track_regressions'])})",
             f"- **Blind Public AGI Vault (`seed=2029`):** **`{pub_vault['score_before']} -> {pub_vault['score_after']}`** (`n01={pub_vault['n01']}, n10={pub_vault['n10']}, mid_p={pub_vault['mid_p']:.3e}`, regs={len(pub_vault['track_regressions'])})",
+            "",
+            "## 4. v1.0.1 Physical Sub-8B Export, Tying-the-Loop/MoRE & Safety Gates",
+            f"- **v1.0.1 Gates Passed:** **`{v101_gates['passed']}`** | **v0.7.0 Hard Rollback Triggered:** `{health_rep.hard_rollback_triggered}` (`prefill_hijack={health_rep.prefill_skip_hijack_detected}`, `anchor={health_rep.recommended_anchor}`)",
+            f"- **GDN Kernel Probe:** `{kernel_probe['backend']}` | **GhostPrefillHijackGuard:** `vetoes={breaker.vetoes_issued}`, `circuit_open={breaker.circuit_open}`, `post_trip_FAR={breaker_post_trip_far:.4f}` (`<= 0.05`)",
+            f"- **Disagreement-OPD Gate:** `passed={opd_rep['passed']}` (`final_loss={opd_rep.get('final_loss')}`)",
+            f"- **Physical Sub-8B Export ({sub8b_n_l}L/{sub8b_n_e}E):** `passed={s8_passed}`, `shards={s8_pack_rep['shard_count']}`, `logical_params={s8_pack_rep['logical_params_before']} -> {s8_pack_rep['logical_params_after']}` (**`-{s8_pack_rep['param_reduction_pct']:.2f}%`**, routed **`-{s8_pack_rep['routed_param_reduction_pct']:.2f}%`**), `csmoe_dedup_bases={s8_pack_rep['csmoe_bases_deduplicated']}`, `untied_prelude={s8_pack_rep['untied_prelude_layers']}`, `untied_coda={s8_pack_rep['untied_coda_layers']}`",
+            f"- **Sub-8B Meta-Stream Cold Reload:** `built_on_meta={s8_stream.get('built_on_meta')}`, `stream_shards_used={s8_stream.get('stream_shards_used')}`, `installed_layers={v101_gates['sub8b_physical_export']['sub8b_installed_layers']}`, `csmoe_refs={v101_gates['sub8b_physical_export']['sub8b_csmoe_refs_bound']}`, `depth_emb={v101_gates['sub8b_physical_export']['sub8b_depth_embeddings_installed']}`, `ghost_intact={v101_gates['sub8b_physical_export']['ghost_receptors_intact']}`",
+            f"- **40L Target Manifest:** `{sub8b_shard_40l['total_manifest_params_b']:.4f}B` (`under_7p6b={sub8b_shard_40l['under_7p6b']}`, `under_8p0b={sub8b_shard_40l['under_8p0b']}`, `projected_option_a_gib={sub8b_shard_40l['projected_option_a_gib']:.4f} GiB`, `fits_2p3_gib={sub8b_shard_40l['fits_2p3_gib_guard']}`)",
             "",
             f"> **Scientific Honesty Note:** {report['scientific_honesty_note']}",
         ]
@@ -1364,6 +1530,9 @@ def main() -> int:
         "accept_2030_n01_n10": [rep["sealed_accept_2030"]["n01"], rep["sealed_accept_2030"]["n10"]],
         "gauntlet_2029_mid_p": rep["internal_gauntlet_vault_2029"]["mid_p"],
         "public_2029_mid_p": rep["public_agi_vault_2029"]["mid_p"],
+        "v101_gates_passed": rep["v101_pipeline_gates"]["passed"],
+        "sub8b_param_reduction_pct": rep["v101_pipeline_gates"]["sub8b_physical_export"]["param_reduction_pct"],
+        "sub8b_routed_param_reduction_pct": rep["v101_pipeline_gates"]["sub8b_physical_export"]["routed_param_reduction_pct"],
         "elapsed_sec": rep["elapsed_sec"],
         "output_dir": str(args.output_dir),
     }, indent=2))

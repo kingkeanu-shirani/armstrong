@@ -336,6 +336,125 @@ def _assign_tensor_to_model(
     return False
 
 
+def _sub8b_required_keys_for_layer(l_info: Dict[str, Any]) -> Tuple[List[str], Optional[str]]:
+    exp_prefix = str(l_info["exp_prefix"])
+    req: List[str] = []
+    for g_name, gm in (l_info.get("groups", {}) or {}).items():
+        g_prefix = f"{exp_prefix}.submoe.{g_name}"
+        if gm.get("shared_meta_ref") is None:
+            for mat_k in ("gu_base", "dn_base"):
+                m_info = gm[mat_k]
+                if m_info.get("packed", False):
+                    req.extend([f"{g_prefix}.{mat_k}_packed", f"{g_prefix}.{mat_k}_scales"])
+                else:
+                    req.append(f"{g_prefix}.{mat_k}")
+        for mat_k in ("gu_da", "gu_db", "dn_da", "dn_db"):
+            m_info = gm[mat_k]
+            if m_info.get("packed", False):
+                req.extend([f"{g_prefix}.{mat_k}_packed", f"{g_prefix}.{mat_k}_scales"])
+            else:
+                req.append(f"{g_prefix}.{mat_k}")
+        ad = gm.get("adapter")
+        if ad is not None:
+            ap = str(ad["key_prefix"])
+            for mat_k in ("gu_ad_a", "gu_ad_b", "dn_ad_a", "dn_ad_b"):
+                m_info = ad[mat_k]
+                if m_info.get("packed", False):
+                    req.extend([f"{ap}.{mat_k}_packed", f"{ap}.{mat_k}_scales"])
+                else:
+                    req.append(f"{ap}.{mat_k}")
+    depth_k = l_info.get("depth_emb_key")
+    return req, (str(depth_k) if depth_k else None)
+
+
+def _set_module_by_dotted_path(root: nn.Module, dotted: str, new_mod: nn.Module) -> bool:
+    parts = dotted.split(".")
+    parent: Any = root
+    for seg in parts[:-1]:
+        if not hasattr(parent, seg):
+            return False
+        parent = getattr(parent, seg)
+    if not hasattr(parent, parts[-1]):
+        return False
+    setattr(parent, parts[-1], new_mod)
+    return True
+
+
+def _install_sub8b_layers_into_model(
+    model: nn.Module,
+    sub8b_meta: Dict[str, Any],
+    sub8b_tensors: Dict[str, torch.Tensor],
+    target_dev: torch.device,
+) -> Tuple[int, int, int]:
+    """
+    Replaces each layer's ``mlp.experts`` with ``SubMoeFactorizedExperts3D``,
+    binds cross-layer CS-MoE shared Meta-Expert owner references (zero duplication),
+    and wraps ``mlp.gate`` with ``PreRouterDepthEmbedding`` (``h(x_l + d_l)``).
+    Returns ``(installed_layers, csmoe_refs_bound, depth_embeddings_installed)``.
+    """
+    from armstrong.cortex.sub8b_merger import PreRouterDepthEmbedding, SubMoeFactorizedExperts3D
+
+    layers_meta = sub8b_meta.get("layers", {}) or {}
+    installed_mods: Dict[int, SubMoeFactorizedExperts3D] = {}
+    depth_installed = 0
+
+    for l_key in sorted(layers_meta.keys(), key=lambda x: int(x)):
+        l_info = layers_meta[l_key]
+        l_idx = int(l_info["layer_idx"])
+        exp_prefix = str(l_info["exp_prefix"])
+        mod = SubMoeFactorizedExperts3D(
+            layer_idx=l_idx,
+            num_experts=int(l_info["num_experts"]),
+            hidden_dim=int(l_info["hidden_dim"]),
+            intermediate_dim=int(l_info["intermediate_dim"]),
+            groups_meta=l_info["groups"],
+            tensors=sub8b_tensors,
+            exp_prefix=exp_prefix,
+            gate_up_transposed=bool(l_info.get("gate_up_transposed", False)),
+            down_transposed=bool(l_info.get("down_transposed", False)),
+        )
+        if target_dev.type != "cpu":
+            mod.to(target_dev)
+        if not _set_module_by_dotted_path(model, exp_prefix, mod):
+            raise RuntimeError(f"Failed to install SubMoeFactorizedExperts3D at {exp_prefix}")
+        installed_mods[l_idx] = mod
+
+        depth_k = l_info.get("depth_emb_key")
+        if depth_k and depth_k in sub8b_tensors:
+            gate_prefix = str(l_info["gate_prefix"])
+            gate_cur: Any = model
+            for seg in gate_prefix.split("."):
+                gate_cur = getattr(gate_cur, seg, None)
+                if gate_cur is None:
+                    break
+            if isinstance(gate_cur, nn.Module):
+                wrapped_gate = PreRouterDepthEmbedding(
+                    gate_cur,
+                    int(l_info["hidden_dim"]),
+                    init_emb=sub8b_tensors[depth_k],
+                )
+                if target_dev.type != "cpu":
+                    wrapped_gate.to(target_dev)
+                if _set_module_by_dotted_path(model, gate_prefix, wrapped_gate):
+                    depth_installed += 1
+
+    # Resolve cross-layer CS-MoE shared owner references (independent of shard order)
+    csmoe_refs = 0
+    for l_idx, mod in sorted(installed_mods.items()):
+        for g_name, gm in mod.groups_meta.items():
+            ref = gm.get("shared_meta_ref")
+            if ref is None:
+                continue
+            owner_l = int(ref["owner_layer"])
+            owner_g = str(ref["owner_group"])
+            if owner_l not in installed_mods:
+                raise RuntimeError(f"Sub-8B CS-MoE layer {l_idx} references missing owner layer {owner_l}")
+            mod.bind_shared_owner_ref(g_name, installed_mods[owner_l], owner_g)
+            csmoe_refs += 1
+
+    return len(installed_mods), csmoe_refs, depth_installed
+
+
 def _stream_shards_into_model(
     model: nn.Module,
     shard_paths: List[Path],
@@ -345,11 +464,14 @@ def _stream_shards_into_model(
     stream_device: str,
     dtype: Optional[torch.dtype],
     has_meta_params: bool,
+    sub8b_enabled: bool = False,
+    sub8b_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, Dict[str, torch.Tensor], set[str], Dict[str, Any]]:
     """
     Streams `.safetensors` shards one file at a time via `safetensors.safe_open`,
-    instantiating `BitPacked*` modules directly on `stream_device` as soon as each
-    entry's tensors arrive and assigning dense tensors directly into `model`.
+    instantiating `BitPacked*` and `SubMoeFactorizedExperts3D` modules directly on
+    `stream_device` as soon as each entry's tensors arrive and assigning dense tensors
+    directly into `model`.
     Returns `(bitpack_installed, preserved_mtp_state_dict, loaded_keys, streaming_stats)`.
     """
     from safetensors import safe_open
@@ -392,6 +514,20 @@ def _stream_shards_into_model(
         for rk in needed:
             key_to_bp_target[rk] = target_path
 
+    # Pre-index Sub-8B Sub-MoE / CS-MoE / depth_emb keys when enabled
+    sub8b_key_set: set[str] = set()
+    sub8b_exp_prefixes: Tuple[str, ...] = ()
+    sub8b_tensors: Dict[str, torch.Tensor] = {}
+    if sub8b_enabled and isinstance(sub8b_meta, dict):
+        s_prefixes: List[str] = []
+        for l_info in (sub8b_meta.get("layers", {}) or {}).values():
+            req_k, depth_k = _sub8b_required_keys_for_layer(l_info)
+            sub8b_key_set.update(req_k)
+            if depth_k:
+                sub8b_key_set.add(depth_k)
+            s_prefixes.append(f"{l_info['exp_prefix']}.")
+        sub8b_exp_prefixes = tuple(s_prefixes)
+
     # Record expected parameter/buffer keys so we can detect missing keys accurately
     expected_keys: set[str] = {
         name for name, p in model.named_parameters() if p is not None
@@ -416,6 +552,12 @@ def _stream_shards_into_model(
                 t = fh.get_tensor(key)
                 tensors_streamed += 1
                 bytes_streamed += int(t.numel()) * int(t.element_size())
+
+                if sub8b_enabled and key in sub8b_key_set:
+                    t_s = t.to(device=target_dev) if target_dev.type != "cpu" else t
+                    sub8b_tensors[key] = t_s
+                    loaded_keys.add(key)
+                    continue
 
                 bp_target = key_to_bp_target.get(key)
                 if bp_target is not None:
@@ -480,19 +622,38 @@ def _stream_shards_into_model(
                     unexpected_other.append(lk)
         pending_bp.clear()
 
+    # Install Sub-8B factorized experts & pre-router depth embeddings after streaming all shards
+    sub8b_layers_inst = 0
+    sub8b_csmoe_refs = 0
+    sub8b_depth_inst = 0
+    if sub8b_enabled and isinstance(sub8b_meta, dict):
+        missing_s8 = sorted(k for k in sub8b_key_set if k not in sub8b_tensors)
+        if missing_s8:
+            raise RuntimeError(f"Missing Sub-8B factorized tensor(s) in shards: {missing_s8[:10]}")
+        sub8b_layers_inst, sub8b_csmoe_refs, sub8b_depth_inst = _install_sub8b_layers_into_model(
+            model, sub8b_meta, sub8b_tensors, target_dev
+        )
+        sub8b_tensors.clear()
+
     if unexpected_other:
         raise RuntimeError(
             f"Unexpected key(s) in pruned checkpoint state_dict: {unexpected_other[:10]}"
         )
 
-    # Compute missing keys against original model parameter/buffer keys minus installed bitpack targets
+    # Compute missing keys against original model parameter/buffer keys minus installed bitpack/sub8b targets
     missing_keys: List[str] = []
-    if bitpack_enabled:
-        installed_prefixes = tuple(f"{p}." for p in bp_entry_info.keys() if f"{p}.qweight_packed" in loaded_keys or any(k.startswith(f"{p}.") for k in loaded_keys))
+    installed_prefixes: Tuple[str, ...] = (
+        tuple(f"{p}." for p in bp_entry_info.keys() if f"{p}.qweight_packed" in loaded_keys or any(k.startswith(f"{p}.") for k in loaded_keys))
+        if bitpack_enabled
+        else ()
+    )
+    if sub8b_enabled and sub8b_exp_prefixes:
+        installed_prefixes = installed_prefixes + sub8b_exp_prefixes
+    if installed_prefixes:
         for ek in sorted(expected_keys):
             if ek in loaded_keys:
                 continue
-            if installed_prefixes and ek.startswith(installed_prefixes):
+            if ek.startswith(installed_prefixes):
                 continue
             missing_keys.append(ek)
     else:
@@ -550,6 +711,9 @@ def _stream_shards_into_model(
         "bytes_streamed": int(bytes_streamed),
         "peak_rss_mb": _get_process_rss_mb(),
         "peak_vram_mb": peak_vram_mb,
+        "sub8b_layers_installed": int(sub8b_layers_inst),
+        "sub8b_csmoe_refs_bound": int(sub8b_csmoe_refs),
+        "sub8b_depth_embeddings_installed": int(sub8b_depth_inst),
     }
     return bitpack_installed, preserved_mtp_state_dict, loaded_keys, stats
 
@@ -1069,10 +1233,12 @@ class CorticalSubstrate:
 
         bitpack_meta = surgery_meta.get("bitpack") if isinstance(surgery_meta, dict) else None
         bitpack_enabled = bool(isinstance(bitpack_meta, dict) and bitpack_meta.get("enabled", False))
+        sub8b_meta = surgery_meta.get("sub8b") if isinstance(surgery_meta, dict) else None
+        sub8b_enabled = bool(isinstance(sub8b_meta, dict) and sub8b_meta.get("enabled", False))
         use_stream = (
             bool(stream_shards)
             if stream_shards is not None
-            else (bitpack_enabled or len(shard_paths) > 1)
+            else (bitpack_enabled or sub8b_enabled or len(shard_paths) > 1)
         )
         has_meta_params = built_on_meta or any(p.is_meta for p in model.parameters())
         bitpack_installed = 0
@@ -1089,6 +1255,8 @@ class CorticalSubstrate:
                 stream_device=stream_device,
                 dtype=dtype,
                 has_meta_params=has_meta_params,
+                sub8b_enabled=sub8b_enabled,
+                sub8b_meta=sub8b_meta,
             )
             streaming_stats["built_on_meta"] = bool(built_on_meta)
             if has_meta_params:
@@ -1220,6 +1388,18 @@ class CorticalSubstrate:
         inst.bitpack_installed_modules = bitpack_installed
         inst.bitpack_format = str(bitpack_meta.get("pack_format")) if bitpack_enabled else None
         inst.bitpack_profile = str(bitpack_meta.get("pack_profile", "routed_only_bf16")) if bitpack_enabled else None
+        inst.sub8b_enabled = sub8b_enabled
+        inst.sub8b_installed_layers = int(streaming_stats.get("sub8b_layers_installed", 0))
+        inst.sub8b_csmoe_refs_bound = int(streaming_stats.get("sub8b_csmoe_refs_bound", 0))
+        inst.sub8b_depth_embeddings_installed = int(streaming_stats.get("sub8b_depth_embeddings_installed", 0))
+        inst.sub8b_param_reduction_pct = float(sub8b_meta.get("param_reduction_pct", 0.0)) if sub8b_enabled and isinstance(sub8b_meta, dict) else 0.0
+        inst.sub8b_logical_params_after = int(sub8b_meta.get("logical_params_after", 0)) if sub8b_enabled and isinstance(sub8b_meta, dict) else 0
+        try:
+            from armstrong.cortex.checkpoint_health_audit import probe_gdn_kernel_backend
+
+            inst.kernel_backend_probe = probe_gdn_kernel_backend()
+        except Exception:
+            inst.kernel_backend_probe = {"backend": "reference_pytorch_fallback", "cuda_available": bool(torch.cuda.is_available())}
         inst.shard_streaming_stats = streaming_stats
         if bitpack_enabled:
             bp_entries = bitpack_meta.get("entries", {}) or {}
