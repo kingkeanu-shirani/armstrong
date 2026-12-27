@@ -807,12 +807,15 @@ def build_live_ssh_remote_runner(
     hf_token: str,
     local_output_dir: Path,
     max_runtime_sec: int,
+    ssh_ready_timeout_sec: int = 240,
+    ssh_poll_interval_sec: float = 5.0,
     subprocess_run: Callable[..., Any] = subprocess.run,
     repo_root: Path = _REPO_ROOT,
 ) -> Callable[[str, str], Dict[str, Any]]:
     """
     Constructs a live OpenSSH/SCP remote runner that:
-      1. Queries `runpodctl ssh info <pod_id> -o json`.
+      1. Polls `runpodctl ssh info <pod_id> -o json` until container & SSH port are ready
+         (handling RunPod v3.2 `initializing -> running` races up to `ssh_ready_timeout_sec`).
       2. Bundles git HEAD (`git bundle create`) and uploads via `scp`.
       3. Pipes `HF_TOKEN` strictly via SSH stdin into a remote `chmod 0600` file (never in argv/logs).
       4. Executes the remote command string under the `< $6.00` runtime watchdog timeout.
@@ -822,10 +825,39 @@ def build_live_ssh_remote_runner(
     remote_repo_dir = "/workspace/armstrong"
 
     def _run(pod_id: str, remote_script: str) -> Dict[str, Any]:
-        info_res = runpod_cli(["ssh", "info", pod_id, "-o", "json"], env=sub_env)
-        if int(getattr(info_res, "returncode", 1)) != 0:
-            raise RuntimeError(f"runpodctl ssh info failed for {pod_id}: {str(getattr(info_res, 'stderr', ''))[:240]}")
-        ssh_info = parse_ssh_info_payload(str(getattr(info_res, "stdout", "") or "{}"))
+        deadline = time.monotonic() + max(10, int(ssh_ready_timeout_sec))
+        ssh_info: Optional[Dict[str, Any]] = None
+        last_info_blob = ""
+        retry_markers = (
+            "pod not ready",
+            "no container reported",
+            "initializing",
+            "starting",
+            "creating",
+            "pulling",
+            "waiting for ssh",
+            "port not allocated",
+        )
+        while True:
+            info_res = runpod_cli(["ssh", "info", pod_id, "-o", "json"], env=sub_env)
+            info_rc = int(getattr(info_res, "returncode", 1))
+            info_out = str(getattr(info_res, "stdout", "") or "")
+            info_err = str(getattr(info_res, "stderr", "") or "")
+            last_info_blob = (info_out + "\n" + info_err).strip()
+            if info_rc == 0:
+                try:
+                    ssh_info = parse_ssh_info_payload(info_out or "{}")
+                    break
+                except ValueError:
+                    pass
+            low_blob = last_info_blob.lower()
+            is_transient = any(m in low_blob for m in retry_markers)
+            if (not is_transient) or time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"runpodctl ssh info not ready for {pod_id} (rc={info_rc}): {last_info_blob[:300]}"
+                )
+            time.sleep(max(0.1, float(ssh_poll_interval_sec)))
+        assert ssh_info is not None
         if not ssh_info.get("key_path"):
             for cand_key in (Path.home() / ".runpod" / "ssh" / "runpodctl-ssh-key", Path.home() / ".ssh" / "armstrong_runpod"):
                 if cand_key.is_file():
@@ -842,10 +874,21 @@ def build_live_ssh_remote_runner(
             if int(getattr(b_res, "returncode", 1)) != 0:
                 raise RuntimeError(f"git bundle create failed: {str(getattr(b_res, 'stderr', ''))[:200]}")
 
-            # 1. Prepare remote dirs + upload git bundle
-            prep_cmd = build_ssh_command(ssh_info, f"mkdir -p /workspace /root/.config/armstrong /tmp/armstrong_v080_out")
-            p_res = subprocess_run(prep_cmd, capture_output=True, text=True, check=False, timeout=90)
-            if int(getattr(p_res, "returncode", 1)) != 0:
+            # 1. Prepare remote dirs (retry briefly while sshd finishes booting) + upload git bundle
+            prep_cmd = build_ssh_command(ssh_info, "mkdir -p /workspace /root/.config/armstrong /tmp/armstrong_v080_out")
+            p_res = None
+            for attempt in range(12):
+                p_res = subprocess_run(prep_cmd, capture_output=True, text=True, check=False, timeout=90)
+                if int(getattr(p_res, "returncode", 1)) == 0:
+                    break
+                p_err = str(getattr(p_res, "stderr", "") or "").lower()
+                transient_ssh = any(
+                    m in p_err for m in ("connection refused", "connection closed", "kex_exchange", "banner", "timed out", "reset by peer")
+                )
+                if (not transient_ssh) or attempt == 11:
+                    break
+                time.sleep(max(0.1, float(ssh_poll_interval_sec)))
+            if p_res is None or int(getattr(p_res, "returncode", 1)) != 0:
                 raise RuntimeError(f"Remote mkdir failed: {str(getattr(p_res, 'stderr', ''))[:200]}")
 
             scp_up = build_scp_command(ssh_info, str(bundle_path), f"{remote_target}:/tmp/armstrong.bundle")
@@ -1277,6 +1320,7 @@ def run_cloud_driver(
                 hf_token=creds["_hf_token"],
                 local_output_dir=output_dir,
                 max_runtime_sec=int(selected_candidate["max_runtime_sec"]),
+                ssh_ready_timeout_sec=max(wait_timeout_sec, 300),
             )
         if remote_runner is None:
             raise RuntimeError(
