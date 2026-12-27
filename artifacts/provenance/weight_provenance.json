@@ -130,7 +130,10 @@
           "bytes": 2231416848,
           "header_sha256": "6f2afede1820106eca9e38a4c24f8da679a79dc841a94a30d90ab32a16f402ec"
         }
-      }
+      },
+      "header_total_param_count": 35951822704,
+      "header_total_params_b": 35.952,
+      "total_safetensors_gb_decimal": 71.9
     },
     "armstrong_brodmann_22p895b": {
       "local_path": "/home/keanu/armstrong_recovery/checkpoints/armstrong-18b-a3b-brodmann",
@@ -260,7 +263,10 @@
           "bytes": 2096936944,
           "header_sha256": "9081e02ac6cc346ada3c702ee90bbcd06cfaec09359d270ec4652a0bc1a1caeb"
         }
-      }
+      },
+      "header_total_param_count": 22915819376,
+      "header_total_params_b": 22.916,
+      "total_safetensors_gb_decimal": 45.83
     },
     "armstrong_uniform128_19p835b": {
       "local_path": "/home/keanu/armstrong_recovery/checkpoints/armstrong-18b-a3b-uniform128",
@@ -390,7 +396,10 @@
           "bytes": 1962457072,
           "header_sha256": "f9e8911327ce9f80f8e00387134f24b580a1c6faa39e0e2b36df72157f1dcf09"
         }
-      }
+      },
+      "header_total_param_count": 19856181104,
+      "header_total_params_b": 19.856,
+      "total_safetensors_gb_decimal": 39.71
     }
   }
 }

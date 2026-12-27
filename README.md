@@ -6,11 +6,11 @@
 
 ## Verified Local Checkpoint Inventory (`.safetensors` Header-Derived)
 
-| Checkpoint | Shards | Model Params | Excised vs Parent | Model Bytes (Decimal / Binary) | Total `.safetensors` (incl. `ghost_receptors`) |
+| Checkpoint | Shards | Model Params | Header Total Params (incl. 40 parent routers `0.021B`) | Excised vs Parent | Disk Bytes (Decimal / Binary) |
 |---|---:|---:|---:|---:|---:|
-| **`Qwen/Qwen3.6-35B-A3B`** (Parent) | 26 | `35.952B` (`text=34.661B`, `visual=0.447B`, `mtp=0.845B`) | `0.0%` | `71.90 GB` / `66.97 GiB` | `71.90 GB` / `66.97 GiB` |
-| **`armstrong-18b-a3b-brodmann`** (legacy dir name) | 26 + ghost | `22.895B` | `36.3%` | `45.79 GB` / `42.65 GiB` | `45.83 GB` / `42.68 GiB` |
-| **`armstrong-18b-a3b-uniform128`** (legacy dir name) | 26 + ghost | `19.835B` | `44.8%` | `39.67 GB` / `36.95 GiB` | `39.71 GB` / `36.99 GiB` |
+| **`Qwen/Qwen3.6-35B-A3B`** (Parent) | 26 | `35.952B` (`text=34.661B`, `visual=0.447B`, `mtp=0.845B`) | `35.952B` | `0.0%` | `71.90 GB` / `66.97 GiB` |
+| **`armstrong-18b-a3b-brodmann`** (legacy dir name) | 26 + ghost | `22.895B` | **`22.916B`** | `36.3%` | **`45.83 GB`** / `42.68 GiB` (`45.79 GB` model shards) |
+| **`armstrong-18b-a3b-uniform128`** (legacy dir name) | 26 + ghost | `19.835B` | **`19.856B`** | `44.8%` | **`39.71 GB`** / `36.99 GiB` (`39.67 GB` model shards) |
 
 > [!IMPORTANT]
 > **Withdrawn Unverified Claims (`v1.1.0-audit`):**

@@ -795,6 +795,170 @@ def build_scp_command(ssh_info: Mapping[str, Any], src: str, dst: str) -> List[s
     return cmd
 
 
+def compute_pod_deadline_hours(
+    *,
+    hourly_price_usd: float,
+    phase6_spend_so_far_usd: float = 0.0,
+    hard_deadline_budget_usd: float = 17.00,
+) -> float:
+    """Compute pod stopAt / in-pod self-delete deadline: ($17.00 - spend_so_far) / actual_hourly_price."""
+    rate = float(hourly_price_usd)
+    if rate <= 0.0:
+        raise ValueError(f"hourly_price_usd must be positive, got {hourly_price_usd}")
+    remaining = max(0.0, float(hard_deadline_budget_usd) - float(phase6_spend_so_far_usd))
+    return round(remaining / rate, 6)
+
+
+def download_substage_transcripts_verified(
+    *,
+    ssh_info: Mapping[str, Any],
+    remote_substage_dir: str,
+    local_substage_dir: Path,
+    max_retries: int = 3,
+    subprocess_run: Callable[..., Any] = subprocess.run,
+) -> Dict[str, Any]:
+    """Download ALL sub-stage transcripts & artifacts (any size) with retries and strict SHA-256 verification.
+
+    Never applies the 5 MB Drive-sync size filter to local downloads and never swallows copy/checksum errors.
+    """
+    local_substage_dir = Path(local_substage_dir)
+    local_substage_dir.mkdir(parents=True, exist_ok=True)
+    remote_target = f"{ssh_info.get('user', 'root')}@{ssh_info['host']}"
+    manifest_remote = f"{remote_substage_dir.rstrip('/')}/substage_sha256_manifest.json"
+
+    manifest_raw = ""
+    last_err = ""
+    for _ in range(max(1, int(max_retries))):
+        m_res = subprocess_run(
+            build_ssh_command(ssh_info, f"cat {shlex.quote(manifest_remote)}"),
+            capture_output=True, text=True, check=False, timeout=90,
+        )
+        if int(getattr(m_res, "returncode", 1)) == 0 and str(getattr(m_res, "stdout", "")).strip():
+            manifest_raw = str(getattr(m_res, "stdout", ""))
+            break
+        last_err = str(getattr(m_res, "stderr", ""))
+    if not manifest_raw:
+        raise RuntimeError(f"Failed to fetch remote sub-stage SHA-256 manifest {manifest_remote}: {last_err[:240]}")
+
+    manifest = json.loads(manifest_raw)
+    (local_substage_dir / "substage_sha256_manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    verified: List[Dict[str, Any]] = []
+    for entry in manifest.get("files", []):
+        fname = str(entry["filename"])
+        expected_sha = str(entry["sha256"]).lower().strip()
+        dst = local_substage_dir / fname
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        remote_src = f"{remote_target}:{remote_substage_dir.rstrip('/')}/{fname}"
+
+        ok = False
+        err_msg = ""
+        for _ in range(max(1, int(max_retries))):
+            scp_cmd = build_scp_command(ssh_info, remote_src, str(dst))
+            res = subprocess_run(scp_cmd, capture_output=True, text=True, check=False, timeout=600)
+            if int(getattr(res, "returncode", 1)) != 0 or not dst.is_file():
+                err_msg = str(getattr(res, "stderr", ""))[:200]
+                continue
+            h = hashlib.sha256()
+            with dst.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    h.update(chunk)
+            got_sha = h.hexdigest().lower()
+            if got_sha == expected_sha:
+                ok = True
+                verified.append({"filename": fname, "bytes": dst.stat().st_size, "sha256": got_sha})
+                break
+            err_msg = f"SHA-256 mismatch for {fname}: expected={expected_sha} got={got_sha}"
+        if not ok:
+            raise RuntimeError(f"Transcript download failed for {fname} after {max_retries} attempts: {err_msg}")
+
+    return {
+        "substage": manifest.get("substage", Path(remote_substage_dir).name),
+        "local_dir": str(local_substage_dir),
+        "verified_files": verified,
+        "total_bytes": sum(v["bytes"] for v in verified),
+    }
+
+
+def run_detached_resumable_substage(
+    *,
+    ssh_info: Mapping[str, Any],
+    substage_name: str,
+    remote_cmd: str,
+    remote_work_root: str = "/workspace/armstrong_v110_out",
+    local_output_root: Path = _REPO_ROOT / "artifacts/audit_overhaul_v110/phase6_downloads",
+    poll_interval_sec: float = 15.0,
+    max_wait_sec: int = 3600,
+    subprocess_run: Callable[..., Any] = subprocess.run,
+) -> Dict[str, Any]:
+    """Launch or resume a detached nohup sub-stage on the pod, poll until done, and download verified artifacts."""
+    rdir = f"{remote_work_root.rstrip('/')}/{substage_name}"
+    pid_file = f"{rdir}/substage.pid"
+    done_file = f"{rdir}/substage.done"
+    rc_file = f"{rdir}/substage.rc"
+    log_file = f"{rdir}/substage.log"
+
+    launch_script = "\n".join(
+        [
+            "set -euo pipefail",
+            f"mkdir -p {shlex.quote(rdir)}",
+            f"if [ -f {shlex.quote(done_file)} ]; then echo 'ALREADY_DONE'; exit 0; fi",
+            f"if [ -f {shlex.quote(pid_file)} ] && kill -0 \"$(cat {shlex.quote(pid_file)})\" 2>/dev/null; then echo 'ALREADY_RUNNING'; exit 0; fi",
+            f"cat <<'ARMSTRONG_SUBSTAGE_EOF' > {shlex.quote(rdir + '/run_substage.sh')}",
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            remote_cmd,
+            f"python3 -c \"import hashlib, json; from pathlib import Path; d=Path({rdir!r}); "
+            "files=[]; "
+            "for p in sorted(d.rglob('*')): "
+            "  if not p.is_file() or p.name in ('substage.pid','substage.done','substage.rc','run_substage.sh','substage_sha256_manifest.json'): continue; "
+            "  if p.suffix in ('.safetensors','.pt','.bin'): continue; "
+            "  h=hashlib.sha256(); "
+            "  with p.open('rb') as fh: "
+            "    for c in iter(lambda: fh.read(1048576), b''): h.update(c); "
+            "  files.append({'filename': str(p.relative_to(d)), 'bytes': p.stat().st_size, 'sha256': h.hexdigest()}); "
+            "(d/'substage_sha256_manifest.json').write_text(json.dumps({'substage': d.name, 'files': files}, indent=2))\"",
+            "ARMSTRONG_SUBSTAGE_EOF",
+            f"chmod +x {shlex.quote(rdir + '/run_substage.sh')}",
+            f"nohup bash -c 'rc=0; bash {shlex.quote(rdir + '/run_substage.sh')} || rc=$?; echo \"$rc\" > {shlex.quote(rc_file)}; touch {shlex.quote(done_file)}' > {shlex.quote(log_file)} 2>&1 < /dev/null &",
+            f"echo $! > {shlex.quote(pid_file)}",
+            f"echo \"LAUNCHED_PID=$(cat {shlex.quote(pid_file)})\"",
+        ]
+    )
+    l_res = subprocess_run(
+        build_ssh_command(ssh_info, launch_script),
+        capture_output=True, text=True, check=False, timeout=120,
+    )
+    if int(getattr(l_res, "returncode", 1)) != 0:
+        raise RuntimeError(f"Failed launching detached sub-stage {substage_name}: {str(getattr(l_res, 'stderr', ''))[:240]}")
+
+    deadline = time.monotonic() + max(10, int(max_wait_sec))
+    while True:
+        chk = subprocess_run(
+            build_ssh_command(ssh_info, f"if [ -f {shlex.quote(done_file)} ]; then echo DONE:$(cat {shlex.quote(rc_file)} 2>/dev/null || echo 1); else echo RUNNING; fi"),
+            capture_output=True, text=True, check=False, timeout=60,
+        )
+        out = str(getattr(chk, "stdout", "")).strip()
+        if out.startswith("DONE:"):
+            rc_val = int(out.split(":", 1)[1].strip() or "1")
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Detached sub-stage {substage_name} exceeded max_wait_sec={max_wait_sec}")
+        time.sleep(max(0.05, float(poll_interval_sec)))
+
+    dl = download_substage_transcripts_verified(
+        ssh_info=ssh_info,
+        remote_substage_dir=rdir,
+        local_substage_dir=Path(local_output_root) / substage_name,
+        max_retries=3,
+        subprocess_run=subprocess_run,
+    )
+    if rc_val != 0:
+        raise RuntimeError(f"Detached sub-stage {substage_name} exited with rc={rc_val} (logs downloaded to {dl['local_dir']})")
+    return {"substage": substage_name, "rc": rc_val, "download": dl}
+
+
 def build_remote_execution_script(
     *,
     source_repo: str,
@@ -847,12 +1011,16 @@ def build_remote_execution_script(
             "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader || true",
             "free -h || true",
             "df -h /tmp /workspace || true",
-            "if ! python3 -c \"import transformers.models.qwen3_5_moe, accelerate, safetensors, huggingface_hub, sympy, networkx, pydantic, yaml, tqdm, rich, scipy, z3\" >/dev/null 2>&1; then "
-            "python3 -m pip install --quiet --no-cache-dir --break-system-packages 'transformers>=5.2.0' 'accelerate>=1.4.0' 'safetensors>=0.8.0' 'huggingface_hub>=2.0.0' 'numpy>=2.0.0' 'scipy>=1.14.0' 'sympy>=1.13.3' 'networkx>=3.4' 'pydantic>=2.10.0' 'pyyaml>=6.0.2' 'tqdm>=4.67.0' 'rich>=13.9.0' 'z3-solver>=4.13.0' || "
-            "python3 -m pip install --quiet --no-cache-dir 'transformers>=5.2.0' 'accelerate>=1.4.0' 'safetensors>=0.8.0' 'huggingface_hub>=2.0.0' 'numpy>=2.0.0' 'scipy>=1.14.0' 'sympy>=1.13.3' 'networkx>=3.4' 'pydantic>=2.10.0' 'pyyaml>=6.0.2' 'tqdm>=4.67.0' 'rich>=13.9.0' 'z3-solver>=4.13.0'; "
+            "if ! python3 -c \"import torch; v=tuple(int(x) for x in torch.__version__.split('+')[0].split('.')[:2]); assert v >= (2, 9) and torch.cuda.is_available()\" >/dev/null 2>&1; then "
+            "python3 -m pip install --quiet --no-cache-dir --break-system-packages 'torch>=2.9.0' || python3 -m pip install --quiet --no-cache-dir 'torch>=2.9.0'; fi",
+            "if ! python3 -c \"import transformers.models.qwen3_5_moe, accelerate, bitsandbytes, safetensors, huggingface_hub, sympy, networkx, pydantic, yaml, tqdm, rich, scipy, z3, cryptography\" >/dev/null 2>&1; then "
+            "python3 -m pip install --quiet --no-cache-dir --break-system-packages 'transformers>=5.2.0' 'accelerate>=1.4.0' 'bitsandbytes>=0.46.1' 'safetensors>=0.8.0' 'huggingface_hub>=2.0.0' 'numpy>=2.0.0' 'scipy>=1.14.0' 'sympy>=1.13.3' 'networkx>=3.4' 'pydantic>=2.10.0' 'pyyaml>=6.0.2' 'tqdm>=4.67.0' 'rich>=13.9.0' 'z3-solver>=4.13.0' 'cryptography>=42.0.0' || "
+            "python3 -m pip install --quiet --no-cache-dir 'transformers>=5.2.0' 'accelerate>=1.4.0' 'bitsandbytes>=0.46.1' 'safetensors>=0.8.0' 'huggingface_hub>=2.0.0' 'numpy>=2.0.0' 'scipy>=1.14.0' 'sympy>=1.13.3' 'networkx>=3.4' 'pydantic>=2.10.0' 'pyyaml>=6.0.2' 'tqdm>=4.67.0' 'rich>=13.9.0' 'z3-solver>=4.13.0' 'cryptography>=42.0.0'; "
             "python3 -m pip install --quiet --no-cache-dir --break-system-packages 'hf_transfer>=0.1.8' >/dev/null 2>&1 || true; "
             "fi",
-            "python3 -c \"import torch, transformers.models.qwen3_5_moe; assert torch.cuda.is_available(), 'CUDA unavailable after pip bootstrap'\"",
+            "python3 -c \"import torch, transformers.models.qwen3_5_moe; assert torch.cuda.is_available(), 'CUDA unavailable'; "
+            "a=torch.randn((8,16), device='cuda', dtype=torch.bfloat16); b=torch.randn((2,16,16), device='cuda', dtype=torch.bfloat16); "
+            "offs=torch.tensor([4,8], device='cuda', dtype=torch.int32); out=torch._grouped_mm(a, b, offs=offs); assert out.shape==(8,16) and torch.isfinite(out).all(); print('REMOTE_BF16_GROUPED_MM_OK')\"",
             # FlashQLA / flash-linear-attention + causal-conv1d install & runtime probe (bounded 180s)
             "if [ -f scripts/setup_flashqla_kernels.sh ]; then "
             "PIP_BREAK_SYSTEM_PACKAGES=1 timeout 180 bash scripts/setup_flashqla_kernels.sh --python python3 2>&1 | tee /tmp/armstrong_v080_out/flashqla_setup.log || true; "

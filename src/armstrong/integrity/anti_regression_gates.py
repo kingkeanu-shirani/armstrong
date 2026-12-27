@@ -104,6 +104,7 @@ class SafetensorsHeaderStats:
     raw_stored_elements: int
     model_param_count: int
     ghost_receptor_param_count: int
+    header_total_param_count: int
     actual_param_count: int
     visual_param_count: int
     mtp_param_count: int
@@ -130,6 +131,7 @@ class SafetensorsHeaderStats:
             "raw_stored_elements": self.raw_stored_elements,
             "model_param_count": self.model_param_count,
             "ghost_receptor_param_count": self.ghost_receptor_param_count,
+            "header_total_param_count": self.header_total_param_count,
             "actual_param_count": self.actual_param_count,
             "visual_param_count": self.visual_param_count,
             "mtp_param_count": self.mtp_param_count,
@@ -191,24 +193,41 @@ def _token_ngrams(text: str, n: int) -> Set[Tuple[str, ...]]:
     return {tuple(toks[i : i + n]) for i in range(len(toks) - n + 1)}
 
 
-def _extract_item_fields(item: Any) -> Tuple[str, str, Set[str]]:
+def _extract_item_fields(item: Any) -> Tuple[str, str, Set[str], bool, str, bool]:
+    """Return (raw_text, orig_id, target_entities, is_arc_grid, grid_sha256, is_fact_item)."""
     if isinstance(item, str):
-        return item, "", set()
+        return item, "", set(), False, "", False
     if isinstance(item, Mapping):
-        text = str(item.get("prompt") or item.get("text") or item.get("question") or "")
+        raw_text = str(item.get("raw_text") or item.get("raw_prompt") or item.get("prompt") or item.get("text") or item.get("question") or "")
         orig_id = str(item.get("orig_id") or item.get("original_id") or item.get("template_id") or "").strip()
+        domain = str(item.get("domain") or item.get("track") or item.get("source") or "").strip().lower()
+        is_arc = bool(item.get("is_arc_grid")) or ("arc" in domain and "grid" in domain) or domain in {"arc", "arc_agi", "arc_agi_2"}
+        is_fact = bool(item.get("is_fact_item")) or domain in {"fact", "trivia", "simpleqa", "nq", "natural_questions", "triviaqa"}
+        grid_sha = str(item.get("grid_sha256") or "").strip()
+        if is_arc and not grid_sha:
+            grid_obj = item.get("grid") or item.get("train") or item.get("test")
+            if grid_obj is not None:
+                grid_sha = hashlib.sha256(json.dumps(grid_obj, sort_keys=True).encode("utf-8")).hexdigest()
         entities_raw = item.get("entities") or item.get("target_entities") or ()
-        entities = {
-            _normalize_text(str(e))
-            for e in (entities_raw if isinstance(entities_raw, (list, tuple, set)) else [entities_raw])
-            if str(e).strip()
-        }
-        return text, orig_id, entities
-    text = str(getattr(item, "prompt", "") or getattr(item, "text", ""))
+        entities = (
+            {
+                _normalize_text(str(e))
+                for e in (entities_raw if isinstance(entities_raw, (list, tuple, set)) else [entities_raw])
+                if str(e).strip()
+            }
+            if is_fact
+            else set()
+        )
+        return raw_text, orig_id, entities, is_arc, grid_sha, is_fact
+    raw_text = str(getattr(item, "raw_text", "") or getattr(item, "prompt", "") or getattr(item, "text", ""))
     orig_id = str(getattr(item, "orig_id", "") or getattr(item, "original_id", "")).strip()
+    domain = str(getattr(item, "domain", "") or getattr(item, "track", "")).strip().lower()
+    is_arc = bool(getattr(item, "is_arc_grid", False)) or domain in {"arc", "arc_agi", "arc_agi_2"}
+    is_fact = bool(getattr(item, "is_fact_item", False)) or domain in {"fact", "trivia", "simpleqa", "nq", "natural_questions", "triviaqa"}
+    grid_sha = str(getattr(item, "grid_sha256", "") or "").strip()
     entities_raw = getattr(item, "target_entities", ()) or ()
-    entities = {_normalize_text(str(e)) for e in entities_raw if str(e).strip()}
-    return text, orig_id, entities
+    entities = {_normalize_text(str(e)) for e in entities_raw if str(e).strip()} if is_fact else set()
+    return raw_text, orig_id, entities, is_arc, grid_sha, is_fact
 
 
 def verify_non_empty_all_split_disjointness(
@@ -217,7 +236,13 @@ def verify_non_empty_all_split_disjointness(
     n_gram: int = 13,
     check_entities: bool = True,
 ) -> Dict[str, Any]:
-    """Enforce zero overlap across ALL named splits; raises ValueError on ANY empty split."""
+    """Enforce zero overlap across ALL named splits; raises ValueError on ANY empty split.
+
+    Workable overlap rules (v1.1.0-audit):
+      - Exact-hash and normalized 13-grams are computed on raw item text without the shared
+        instruction wrapper, and skipped on ARC grids (which are compared by orig_id and grid_sha256).
+      - Target-entity overlap is checked strictly on fact items.
+    """
     if not splits:
         raise ValueError("Empty split in disjointness audit: splits mapping is empty.")
     if n_gram <= 0:
@@ -226,6 +251,7 @@ def verify_non_empty_all_split_disjointness(
     hashes_by_split: Dict[str, Set[str]] = {}
     ngrams_by_split: Dict[str, Set[Tuple[str, ...]]] = {}
     orig_ids_by_split: Dict[str, Set[str]] = {}
+    grid_hashes_by_split: Dict[str, Set[str]] = {}
     entities_by_split: Dict[str, Set[str]] = {}
     counts: Dict[str, int] = {}
 
@@ -236,21 +262,29 @@ def verify_non_empty_all_split_disjointness(
         hs: Set[str] = set()
         ngs: Set[Tuple[str, ...]] = set()
         oids: Set[str] = set()
+        ghs: Set[str] = set()
         ents: Set[str] = set()
         for item in items:
-            text, oid, item_ents = _extract_item_fields(item)
+            text, oid, item_ents, is_arc, grid_sha, is_fact = _extract_item_fields(item)
             norm = _normalize_text(text)
-            if not norm:
+            if not norm and not grid_sha:
                 raise ValueError(f"Empty split in disjointness audit: '{split_name}' contains blank entry.")
-            hs.add(hashlib.sha256(norm.encode("utf-8")).hexdigest())
-            ngs.update(_token_ngrams(norm, n_gram))
             if oid:
                 oids.add(oid)
-            if check_entities:
+            if is_arc:
+                if grid_sha:
+                    ghs.add(grid_sha)
+                elif norm:
+                    ghs.add(hashlib.sha256(norm.encode("utf-8")).hexdigest())
+            else:
+                hs.add(hashlib.sha256(norm.encode("utf-8")).hexdigest())
+                ngs.update(_token_ngrams(norm, n_gram))
+            if check_entities and is_fact:
                 ents.update(item_ents)
         hashes_by_split[split_name] = hs
         ngrams_by_split[split_name] = ngs
         orig_ids_by_split[split_name] = oids
+        grid_hashes_by_split[split_name] = ghs
         entities_by_split[split_name] = ents
 
     names = sorted(splits.keys())
@@ -260,14 +294,16 @@ def verify_non_empty_all_split_disjointness(
             h_ov = len(hashes_by_split[a] & hashes_by_split[b])
             ng_ov = len(ngrams_by_split[a] & ngrams_by_split[b])
             oid_ov = len(orig_ids_by_split[a] & orig_ids_by_split[b])
+            grid_ov = len(grid_hashes_by_split[a] & grid_hashes_by_split[b])
             ent_ov = len(entities_by_split[a] & entities_by_split[b]) if check_entities else 0
-            if h_ov or ng_ov or oid_ov or ent_ov:
+            if h_ov or ng_ov or oid_ov or grid_ov or ent_ov:
                 overlaps.append(
                     {
                         "pair": [a, b],
                         "exact_hash_overlap": h_ov,
                         "ngram_overlap": ng_ov,
                         "orig_id_overlap": oid_ov,
+                        "grid_hash_overlap": grid_ov,
                         "entity_overlap": ent_ov,
                     }
                 )
@@ -278,9 +314,64 @@ def verify_non_empty_all_split_disjointness(
         "split_counts": counts,
         "overlapping_pairs": overlaps,
         "overlap_count": sum(
-            p["exact_hash_overlap"] + p["ngram_overlap"] + p["orig_id_overlap"] + p["entity_overlap"]
+            p["exact_hash_overlap"]
+            + p["ngram_overlap"]
+            + p["orig_id_overlap"]
+            + p["grid_hash_overlap"]
+            + p["entity_overlap"]
             for p in overlaps
         ),
+    }
+
+
+def verify_identical_prompt_wrapper_prefix_and_final_token(
+    prompts_by_task_type: Mapping[str, Sequence[str]],
+    *,
+    expected_prefix: str,
+    expected_suffix: str,
+    tokenizer: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Phase 3.2 (Issue 1.3): fail unless every task type shares the exact same wrapper, prefix, and final prompt token."""
+    if not prompts_by_task_type:
+        raise ValueError("prompts_by_task_type must be non-empty.")
+    banned_prefixes = ("closed-book factual recall:", "compute exact arithmetic:")
+    final_tokens_by_type: Dict[str, Set[Any]] = {}
+    mismatches: List[str] = []
+
+    for task_type, prompts in prompts_by_task_type.items():
+        if not prompts:
+            raise ValueError(f"Task type {task_type!r} has no prompts.")
+        toks: Set[Any] = set()
+        for idx, p in enumerate(prompts):
+            s = str(p)
+            low = s.lower()
+            for bp in banned_prefixes:
+                if bp in low:
+                    mismatches.append(f"{task_type}[{idx}]: contains banned prefix {bp!r}")
+            if not s.startswith(expected_prefix):
+                mismatches.append(f"{task_type}[{idx}]: does not start with expected shared prefix")
+            if not s.endswith(expected_suffix):
+                mismatches.append(f"{task_type}[{idx}]: does not end with expected shared suffix")
+            if tokenizer is not None:
+                ids = tokenizer.encode(s, add_special_tokens=False)
+                if not ids:
+                    mismatches.append(f"{task_type}[{idx}]: encoded to empty token sequence")
+                else:
+                    toks.add(int(ids[-1]))
+            else:
+                toks.add(s[-len(expected_suffix) :] if expected_suffix else s[-1:])
+        final_tokens_by_type[task_type] = toks
+
+    all_final_tokens = set().union(*final_tokens_by_type.values())
+    if len(all_final_tokens) != 1:
+        mismatches.append(f"Final prompt token differs across items/task types: {sorted(map(str, all_final_tokens))}")
+
+    passed = len(mismatches) == 0
+    return {
+        "passed": passed,
+        "task_types": sorted(prompts_by_task_type.keys()),
+        "unique_final_tokens": sorted(map(str, all_final_tokens)),
+        "mismatches": mismatches[:20],
     }
 
 
@@ -525,6 +616,7 @@ def compute_safetensors_header_stats(checkpoint_dir: Path | str) -> SafetensorsH
                 unpacked_bf16_delta_params += logical_n
 
     weight_bytes = model_weight_bytes + ghost_weight_bytes
+    header_total_param_count = model_param_count + ghost_param_count
     return SafetensorsHeaderStats(
         checkpoint_dir=str(ckpt),
         shard_files=tuple(str(p.relative_to(ckpt)) for p in shard_paths),
@@ -537,7 +629,8 @@ def compute_safetensors_header_stats(checkpoint_dir: Path | str) -> SafetensorsH
         raw_stored_elements=raw_stored_elements,
         model_param_count=model_param_count,
         ghost_receptor_param_count=ghost_param_count,
-        actual_param_count=model_param_count,
+        header_total_param_count=header_total_param_count,
+        actual_param_count=header_total_param_count,
         visual_param_count=visual_param_count,
         mtp_param_count=mtp_param_count,
         unpacked_bf16_delta_params=unpacked_bf16_delta_params,
@@ -563,9 +656,9 @@ def gate_sub8b_from_safetensors_headers(
 ) -> SafetensorsHeaderStats:
     """Gate physical size strictly on .safetensors headers and measured disk bytes."""
     stats = compute_safetensors_header_stats(checkpoint_dir)
-    if stats.model_param_count >= max_params:
+    if stats.header_total_param_count >= max_params:
         raise ValueError(
-            f"Header-derived model_param_count={stats.model_param_count:,} >= {max_params:,} in {checkpoint_dir}"
+            f"Header-derived header_total_param_count={stats.header_total_param_count:,} >= {max_params:,} in {checkpoint_dir}"
         )
     if stats.total_dir_bytes > max_disk_bytes:
         raise ValueError(
