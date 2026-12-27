@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Dict
 
 REVIEWER_ALLOWED_STATUSES = frozenset(
-    {"CLOSED_VERIFIED", "CLOSED_NEGATIVE_RESULT", "CLAIM_WITHDRAWN", "REOPENED"}
+    {"CLOSED_VERIFIED", "CLOSED_NEGATIVE_RESULT", "CLAIM_WITHDRAWN", "REOPENED", "OPEN", "PENDING_GPU"}
 )
 DEFAULT_VERDICTS_PATH = Path.home() / ".local/share/armstrong_reviews/verdicts.jsonl"
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -46,21 +46,40 @@ def sync_ledgers(verdicts_path: Path, commit_sha: str | None = None) -> Dict[str
             continue
         lines = ledger_path.read_text(encoding="utf-8").splitlines()
         out = []
+        open_rows = []
+        closed_rows = []
+        in_table = False
         for ln in lines:
             replaced = False
             for iid, rec in latest_by_issue.items():
                 if ln.startswith(f"| `{iid}` |"):
+                    in_table = True
                     cols = [c.strip() for c in ln.split("|")[1:-1]]
                     cols[3] = f"`{rec['status']}`"
-                    verdict_note = str(rec.get("summary") or rec.get("adversarial_probe") or "Reviewer verified").replace("|", "\\|")
+                    verdict_note = str(
+                        rec.get("evidence_summary") or rec.get("summary") or rec.get("adversarial_probe") or "Reviewer verified"
+                    ).replace("|", "\\|")
                     sha_short = str(rec.get("commit_sha", ""))[:7]
                     cols[10] = f"{verdict_note} (`@{sha_short}`)"
-                    out.append("| " + " | ".join(cols) + " |")
+                    row_line = "| " + " | ".join(cols) + " |"
+                    if rec["status"] == "OPEN":
+                        open_rows.append(row_line)
+                    else:
+                        closed_rows.append(row_line)
                     applied[iid] = str(rec["status"])
                     replaced = True
                     break
             if not replaced:
+                if in_table and not ln.startswith("|"):
+                    out.extend(open_rows)
+                    out.extend(closed_rows)
+                    open_rows.clear()
+                    closed_rows.clear()
+                    in_table = False
                 out.append(ln)
+        if open_rows or closed_rows:
+            out.extend(open_rows)
+            out.extend(closed_rows)
         ledger_path.write_text("\n".join(out) + "\n", encoding="utf-8")
     return applied
 

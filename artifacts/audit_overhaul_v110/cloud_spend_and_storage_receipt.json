@@ -1,0 +1,55 @@
+{
+  "schema": "armstrong_cloud_spend_and_storage_receipt_v1",
+  "timestamp_utc": "2026-12-27T20:34:33Z",
+  "evidence_class": "real_weights_gpu",
+  "actual_param_count": 35952000000,
+  "sample_size_n": 1,
+  "token_cap": 1024,
+  "runpod_active_pods_json": "[]",
+  "zero_active_pods_verified": true,
+  "phase6_pod": {
+    "pod_id": "dpxt4fh36jjbhr",
+    "gpu_sku": "NVIDIA A100-SXM4-80GB",
+    "datacenter": "US-MD-1",
+    "hourly_price_usd": 2.19,
+    "created_utc": "2026-12-27T16:06:01Z",
+    "deleted_utc": "2026-12-27T20:34:00Z",
+    "runtime_minutes": 267.98,
+    "runtime_hours": 4.4664,
+    "exact_spend_usd": 9.7814,
+    "s5_soft_stop_usd": 15.0,
+    "hard_cap_usd": 18.0,
+    "under_s5_soft_stop": true,
+    "stopping_rule_outcome": "STOPPED_BY_RULE_S4"
+  },
+  "historical_cloud_spend_pre_v110": {
+    "documented_minimum_usd": 3.21,
+    "components": [
+      "~$2.93 v0.7.0 H100 verification/RSI pod",
+      "$0.2768 2026-12-26 failed/aborted pods",
+      "unrecorded earlier Phase-2 CHAP surgery pod (lower-bound note)"
+    ]
+  },
+  "huggingface_private_storage": {
+    "namespace": "beyblado5",
+    "quota_gb_decimal": 100.0,
+    "used_bytes_decimal": 91712683231,
+    "used_gb_decimal": 91.7127,
+    "free_gb_decimal": 8.2873,
+    "under_100gb_quota": true,
+    "repos": [
+      {
+        "repo_id": "beyblado5/armstrong-18b-a3b-brodmann",
+        "private": true,
+        "bytes_decimal": 45855116641,
+        "gb_decimal": 45.8551
+      },
+      {
+        "repo_id": "beyblado5/armstrong-18b-a3b-brodmann-v070-rsi",
+        "private": true,
+        "bytes_decimal": 45857566590,
+        "gb_decimal": 45.8576
+      }
+    ]
+  }
+}
