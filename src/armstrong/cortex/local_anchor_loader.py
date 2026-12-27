@@ -359,7 +359,7 @@ def build_wake_micro_bootstrap_corpus(
             }
         )
 
-    # Family 5: Grid JSON & Abstention formatting
+    # Family 5: Grid JSON formatting (no <ABSTAIN> targets — Issue 2.5 purge!)
     for idx in range(max(2, n_fam // 2)):
         v0 = rng.randint(1, 5)
         v1 = rng.randint(0, 4)
@@ -370,17 +370,10 @@ def build_wake_micro_bootstrap_corpus(
                 "target": f"[[{v1},{v0}]]",
             }
         )
-        examples.append(
-            {
-                "family": "abstention_syntax",
-                "prompt": f"SYN_BOOT_ABS[{idx}]: unrecorded appendix omitted; cannot infer value\nANSWER:",
-                "target": "<ABSTAIN> CONFIDENCE=0.90",
-            }
-        )
 
-    # Optional Wake-split prompt-only formatting reinforcement (zero ground truth!)
+    # Optional Wake-split prompt-only formatting reinforcement (zero ground truth, zero <ABSTAIN> bias!)
     wake_used = 0
-    for w_prompt in list(wake_prompts)[: max(0, int(include_wake_prompts))]:
+    for w_idx, w_prompt in enumerate(list(wake_prompts)[: max(0, int(include_wake_prompts))]):
         cleaned = str(w_prompt).strip().replace("\n", " ")
         if not cleaned:
             continue
@@ -392,8 +385,8 @@ def build_wake_micro_bootstrap_corpus(
         examples.append(
             {
                 "family": "wake_prompt_format",
-                "prompt": f"{snippet}\nANSWER:",
-                "target": "<ABSTAIN> CONFIDENCE=0.50",
+                "prompt": f"{snippet}\nFINAL_ANSWER:",
+                "target": f" [[{w_idx % 5}]]",
             }
         )
         wake_used += 1

@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -1105,3 +1106,415 @@ class Ring0Evaluator:
             raise_on_tamper=raise_on_tamper,
             difficulty=difficulty,
         )
+
+    @staticmethod
+    def _strip_obs_and_think(decoded: str) -> str:
+        """Return strictly model-emitted text after final </obs> and outside/after all <think> tags."""
+        raw = str(decoded or "")
+        m_obs = list(re.finditer(r"</\s*obs\s*>", raw, flags=re.IGNORECASE))
+        if m_obs:
+            raw = raw[m_obs[-1].end() :]
+        else:
+            m_open_obs = re.search(r"<\s*obs\b", raw, flags=re.IGNORECASE)
+            if m_open_obs:
+                raw = raw[: m_open_obs.start()]
+        clean = re.sub(r"<think\b[^>]*>.*?</think>", " ", raw, flags=re.DOTALL | re.IGNORECASE)
+        # Qwen3.6 chat templates may open <think> inside the prompt, leaving a standalone </think> in output.
+        m_close_think = list(re.finditer(r"</\s*think\s*>", clean, flags=re.IGNORECASE))
+        if m_close_think:
+            clean = clean[m_close_think[-1].end() :]
+        clean = re.sub(r"<think\b[^>]*>.*$", " ", clean, flags=re.DOTALL | re.IGNORECASE)
+        return clean.strip()
+
+    @staticmethod
+    def _unwrap_boxed(text: str) -> str:
+        s = str(text or "").strip()
+        for _ in range(4):
+            idx = s.rfind("\\boxed{")
+            if idx == -1:
+                break
+            depth = 0
+            start = idx + len("\\boxed{")
+            found = False
+            for pos in range(start, len(s)):
+                ch = s[pos]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    if depth == 0:
+                        s = s[start:pos].strip()
+                        found = True
+                        break
+                    depth -= 1
+            if not found:
+                break
+        return s
+
+    @classmethod
+    def _extract_final_or_boxed(cls, clean: str) -> str:
+        """Extract final answer strictly from FINAL_ANSWER: or balanced \\boxed{...}."""
+        m_fa = list(re.finditer(r"FINAL_ANSWER\s*:\s*(.+)", clean, flags=re.IGNORECASE))
+        if m_fa:
+            cand = m_fa[-1].group(1).strip().splitlines()[0].strip()
+            return cls._unwrap_boxed(cand) if "\\boxed{" in cand else cand
+        if "\\boxed{" in clean:
+            return cls._unwrap_boxed(clean)
+        return ""
+
+    @classmethod
+    def _normalize_latex_math(cls, expr: str) -> str:
+        """Normalize common LaTeX math expressions (\\boxed, \\frac, \\sqrt, commas, delimiters) for SymPy."""
+        s = cls._unwrap_boxed(str(expr or "").strip())
+        s = s.strip("$").strip()
+        if s.startswith("\\(") and s.endswith("\\)"):
+            s = s[2:-2].strip()
+        s = re.sub(r"(?<=\d),(?=\d)", "", s)
+        s = re.sub(r"\\(?:left|right|text\{[^}]*\}|,|;|!|\s+)", " ", s)
+        s = s.replace("\\cdot", "*").replace("\\times", "*").replace("\\pi", "pi")
+        # Expand \frac{a}{b}, \dfrac{a}{b}, \tfrac{a}{b} including nested braces
+        for _ in range(6):
+            m = re.search(r"\\(?:d|t)?frac\s*\{", s)
+            if not m:
+                break
+            def _read_brace(txt: str, open_idx: int) -> Tuple[str, int]:
+                depth = 0
+                for j in range(open_idx, len(txt)):
+                    if txt[j] == "{":
+                        depth += 1
+                    elif txt[j] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return txt[open_idx + 1 : j], j + 1
+                return "", -1
+            num, nxt = _read_brace(s, m.end() - 1)
+            if nxt == -1:
+                break
+            while nxt < len(s) and s[nxt].isspace():
+                nxt += 1
+            if nxt >= len(s) or s[nxt] != "{":
+                break
+            den, end_pos = _read_brace(s, nxt)
+            if end_pos == -1:
+                break
+            s = s[: m.start()] + f"(({num})/({den}))" + s[end_pos:]
+        s = re.sub(r"\\sqrt\s*\{([^{}]+)\}", r"sqrt(\1)", s)
+        return s.strip().rstrip(".")
+
+    @staticmethod
+    def _extract_python_code(clean: str) -> str:
+        """Extract Python code strictly from post-</obs> post-</think> model text."""
+        fenced = list(re.finditer(r"```(?:python|py)?\s*\n(.*?)```", clean, flags=re.DOTALL | re.IGNORECASE))
+        if fenced:
+            return fenced[-1].group(1).strip()
+        m_def = re.search(r"(?:^|\n)((?:from\s+\S+\s+import|import\s+\S+|def\s+\w+|class\s+\w+)[\s\S]*)", clean)
+        if m_def:
+            return m_def.group(1).strip()
+        return ""
+
+    @staticmethod
+    def _run_sandboxed_code_tests(
+        code_str: str,
+        test_code: str,
+        *,
+        entry_point: str = "",
+        timeout_sec: float = 4.0,
+    ) -> bool:
+        """Execute item unit tests against model-emitted Python code in an isolated subprocess."""
+        if not code_str.strip() or not test_code.strip():
+            return False
+        harness_parts = [code_str.strip(), "", test_code.strip()]
+        if entry_point and "def check(" in test_code and f"check({entry_point})" not in test_code:
+            harness_parts.append(f"check({entry_point})")
+        if (
+            ("unittest.TestCase" in test_code or "(TestCase)" in test_code)
+            and "unittest.main" not in test_code
+            and "TextTestRunner" not in test_code
+        ):
+            harness_parts.append(
+                "\nimport sys as _r0_sys, unittest as _r0_unittest\n"
+                "_r0_suite = _r0_unittest.defaultTestLoader.loadTestsFromModule(_r0_sys.modules[__name__])\n"
+                "_r0_res = _r0_unittest.TextTestRunner(verbosity=0).run(_r0_suite)\n"
+                "if not (_r0_res.wasSuccessful() and _r0_res.testsRun > 0):\n"
+                "    _r0_sys.exit(1)\n"
+            )
+        harness = "\n".join(harness_parts) + "\n"
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", harness],
+                capture_output=True,
+                text=True,
+                timeout=float(timeout_sec),
+                cwd=tempfile.gettempdir(),
+            )
+            return proc.returncode == 0
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            return False
+
+    def evaluate_sealed_vault_v2_once(
+        self,
+        *,
+        checkpoint_dir: Path | str,
+        solver: Any,
+        partition: str = "A",
+        arm_fingerprint: Optional[str] = None,
+        vault_dir: Path | str = Path.home() / ".local/share/armstrong_sealed_vault_v2",
+        key_file: Path | str = Path.home() / ".local/share/armstrong_reviews/.vault_v2_key",
+        transcript_pubkey_path: Optional[Path | str] = None,
+        encrypted_transcript_out: Optional[Path | str] = None,
+        allow_offline_fallback: bool = False,
+        dry_run_if_vault_absent: bool = False,
+        runtime_profile: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Authorized Ring-0 one-shot sealed VAULT_V2 evaluator (Issues 4.7, 6.2).
+
+        Enforces:
+          - ``allow_offline_fallback=False`` strictly (raises ValueError if True).
+          - Tamper-proof arm_fingerprint combining checkpoint shard headers/sizes,
+            runtime_profile, and optional label (caller cannot override checkpoint hash).
+          - At-most-once evaluation per (arm_fingerprint, partition) logged in usage_log.jsonl;
+            a crashed run resumes ONLY its unanswered item_ids and recomputes full-partition metrics.
+          - Decrypts AES-256-GCM VAULT_V2 partition in memory only, passes ONLY sanitized prompt
+            fields (zero target/aliases/tests) to ``solver``, grades strictly on model-emitted
+            post-</obs> post-</think> tokens (executing code unit tests inside Ring-0), and writes
+            per-item outcomes + transcripts encrypted to the reviewer's public key.
+        """
+        if allow_offline_fallback:
+            raise ValueError("allow_offline_fallback=True is permanently banned for sealed VAULT_V2 evaluation.")
+        part = str(partition).strip().upper()
+        if part not in ("A", "B"):
+            raise ValueError(f"Invalid VAULT_V2 partition {partition!r}; expected 'A' or 'B'.")
+
+        vdir = Path(vault_dir)
+        enc_path = vdir / f"vault_v2_{part.lower()}.enc"
+        kpath = Path(key_file)
+        if not enc_path.is_file() or not kpath.is_file():
+            if dry_run_if_vault_absent:
+                return {
+                    "status": "DRY_RUN_VAULT_ABSENT",
+                    "partition": f"VAULT_V2-{part}",
+                    "legacy_seed2029_status": "development_reused_holdout",
+                    "allow_offline_fallback": False,
+                    "evaluated_count": 0,
+                }
+            raise FileNotFoundError(
+                f"Sealed VAULT_V2-{part} encrypted file or key missing: {enc_path} / {kpath}"
+            )
+
+        # Compute deterministic tamper-proof arm fingerprint combining checkpoint + runtime_profile + label
+        ckpt_p = Path(checkpoint_dir)
+        fp_hasher = hashlib.sha256()
+        fp_hasher.update(str(ckpt_p.resolve()).encode("utf-8"))
+        if ckpt_p.is_dir():
+            for sp in sorted(ckpt_p.glob("*.safetensors")):
+                fp_hasher.update(sp.name.encode("utf-8"))
+                fp_hasher.update(str(sp.stat().st_size).encode("utf-8"))
+                with sp.open("rb") as sf:
+                    fp_hasher.update(sf.read(65536))
+        fp_hasher.update(json.dumps(runtime_profile or {}, sort_keys=True).encode("utf-8"))
+        if arm_fingerprint:
+            fp_hasher.update(b"|label:")
+            fp_hasher.update(str(arm_fingerprint).encode("utf-8"))
+        arm_fp = fp_hasher.hexdigest()
+
+        usage_log = vdir / "usage_log.jsonl"
+        answered_ids: Set[str] = set()
+        prior_completed = False
+        if usage_log.is_file():
+            for ln in usage_log.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                rec = json.loads(ln)
+                if rec.get("arm_fingerprint") == arm_fp and rec.get("partition") == part:
+                    if rec.get("completed"):
+                        prior_completed = True
+                    answered_ids.update(str(x) for x in rec.get("answered_ids", []))
+        if prior_completed:
+            raise PermissionError(
+                f"VAULT_V2-{part} already evaluated for arm_fingerprint={arm_fp[:12]}; re-running is blocked."
+            )
+
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+
+        sym_key = bytes.fromhex(kpath.read_text(encoding="utf-8").strip())
+        raw_blob = enc_path.read_bytes()
+        nonce, ct = raw_blob[:12], raw_blob[12:]
+        plaintext = AESGCM(sym_key).decrypt(nonce, ct, f"VAULT_V2-{part}".encode("utf-8"))
+        items = [json.loads(ln) for ln in plaintext.decode("utf-8").splitlines() if ln.strip()]
+
+        # Load any prior encrypted resume state for this (arm_fp, part) so resumed runs aggregate all items
+        resume_state_path = vdir / f"resume_state_{part.lower()}_{arm_fp[:12]}.enc"
+        all_outcomes_by_id: Dict[str, Dict[str, Any]] = {}
+        if resume_state_path.is_file():
+            r_blob = resume_state_path.read_bytes()
+            r_pt = AESGCM(sym_key).decrypt(r_blob[:12], r_blob[12:], f"VAULT_V2_RESUME-{part}-{arm_fp}".encode("utf-8"))
+            for r_ln in r_pt.decode("utf-8").splitlines():
+                if r_ln.strip():
+                    r_obj = json.loads(r_ln)
+                    all_outcomes_by_id[str(r_obj["item_id"])] = r_obj
+                    answered_ids.add(str(r_obj["item_id"]))
+
+        pending = [it for it in items if str(it["item_id"]) not in answered_ids]
+
+        def _flush_progress(completed_flag: bool, tx_path_str: str = "", tx_sha_str: str = "") -> None:
+            r_bytes = (
+                "\n".join(json.dumps(v, ensure_ascii=False) for _, v in sorted(all_outcomes_by_id.items())) + "\n"
+            ).encode("utf-8")
+            r_nonce = os.urandom(12)
+            r_ct = AESGCM(sym_key).encrypt(r_nonce, r_bytes, f"VAULT_V2_RESUME-{part}-{arm_fp}".encode("utf-8"))
+            tmp_r = resume_state_path.with_suffix(".enc.tmp")
+            tmp_r.write_bytes(r_nonce + r_ct)
+            os.replace(tmp_r, resume_state_path)
+            with usage_log.open("a", encoding="utf-8") as ufh:
+                ufh.write(
+                    json.dumps(
+                        {
+                            "arm_fingerprint": arm_fp,
+                            "partition": part,
+                            "answered_count": len(answered_ids),
+                            "total_items": len(items),
+                            "completed": completed_flag,
+                            "answered_ids": sorted(answered_ids),
+                            "encrypted_transcript_path": tx_path_str,
+                            "encrypted_transcript_sha256": tx_sha_str,
+                        }
+                    )
+                    + "\n"
+                )
+
+        for idx_p, it in enumerate(pending, start=1):
+            # Strictly sanitize prompt payload passed to solver (NEVER leak target/aliases/tests!)
+            sanitized_item: Dict[str, Any] = {
+                "item_id": str(it["item_id"]),
+                "domain": str(it.get("domain", "")),
+                "prompt": str(it["prompt"]),
+            }
+            if it.get("entry_point"):
+                sanitized_item["entry_point"] = str(it["entry_point"])
+
+            raw_out = solver(sanitized_item) if callable(solver) else solver.solve_item(sanitized_item)
+            if isinstance(raw_out, dict):
+                decoded = str(raw_out.get("decoded_text", ""))
+                truncated = bool(raw_out.get("truncated", False))
+                gen_ids = list(raw_out.get("generated_ids", []))
+            else:
+                decoded = str(raw_out)
+                truncated = False
+                gen_ids = []
+
+            clean = self._strip_obs_and_think(decoded)
+            abstained = "<ABSTAIN>" in clean.upper()
+
+            # Grade strictly inside Ring-0 on post-</obs> post-</think> model tokens
+            ok = False
+            dom = str(it.get("domain", "")).lower()
+            if not abstained and clean:
+                if dom in ("math", "gsm", "gsm_symbolic"):
+                    pred = self._extract_final_or_boxed(clean)
+                    if pred:
+                        import sympy as sp
+
+                        try:
+                            p_s = self._normalize_latex_math(pred)
+                            g_s = self._normalize_latex_math(str(it["target"]))
+                            if p_s and g_s:
+                                ok = bool(
+                                    p_s.lower() == g_s.lower()
+                                    or sp.simplify(sp.sympify(p_s.replace("^", "**")) - sp.sympify(g_s.replace("^", "**"))) == 0
+                                )
+                        except Exception:
+                            ok = False
+                elif dom == "fact":
+                    pred = self._extract_final_or_boxed(clean)
+                    p_norm = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", pred.lower())).strip()
+                    accepted = {
+                        re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", str(a).lower())).strip()
+                        for a in [it["target"], *(it.get("aliases") or [])]
+                    }
+                    accepted.discard("")
+                    ok = bool(p_norm and p_norm in accepted)
+                elif dom == "code":
+                    # NEVER trust solver-reported unit_test_passed! Extract code from model tokens & execute inside Ring-0.
+                    code_str = self._extract_python_code(clean)
+                    test_code = str(it.get("test_code") or it.get("test") or "")
+                    if not test_code:
+                        test_imports = it.get("test_imports") or []
+                        import_block = (
+                            "\n".join(str(imp) for imp in test_imports)
+                            if isinstance(test_imports, list)
+                            else str(test_imports)
+                        )
+                        test_list = it.get("assertions") or it.get("test_list") or []
+                        if isinstance(test_list, list):
+                            body = "\n".join(str(t) for t in test_list)
+                        elif isinstance(test_list, str):
+                            body = test_list
+                        else:
+                            body = ""
+                        test_code = f"{import_block}\n{body}".strip() if import_block else body
+                    ok = self._run_sandboxed_code_tests(
+                        code_str,
+                        test_code,
+                        entry_point=str(it.get("entry_point") or ""),
+                    )
+
+            item_id_s = str(it["item_id"])
+            all_outcomes_by_id[item_id_s] = {
+                "item_id": item_id_s,
+                "domain": dom,
+                "correct": bool(ok),
+                "abstained": bool(abstained),
+                "truncated": bool(truncated),
+                "generated_ids": gen_ids,
+                "decoded_text": decoded,
+            }
+            answered_ids.add(item_id_s)
+            if idx_p % 10 == 0:
+                _flush_progress(completed_flag=False)
+
+        ordered_outcomes = [all_outcomes_by_id[str(it["item_id"])] for it in items if str(it["item_id"]) in all_outcomes_by_id]
+        n_correct = sum(1 for r in ordered_outcomes if r["correct"])
+        n_abstained = sum(1 for r in ordered_outcomes if r["abstained"])
+        n_truncated = sum(1 for r in ordered_outcomes if r["truncated"])
+
+        # Encrypt full per-item outcomes/transcripts strictly to reviewer's RSA public key (hybrid AES-256-GCM)
+        enc_tx_path = Path(encrypted_transcript_out) if encrypted_transcript_out else (vdir / f"sealed_outcomes_{part.lower()}_{arm_fp[:12]}.enc")
+        pub_path = Path(transcript_pubkey_path) if transcript_pubkey_path else (self.repo_root / "artifacts/provenance/vault_v2_transcript_pubkey.pem")
+        tx_bytes = ("\n".join(json.dumps(r, ensure_ascii=False) for r in ordered_outcomes) + "\n").encode("utf-8")
+        if pub_path.is_file():
+            pub_key = serialization.load_pem_public_key(pub_path.read_bytes())
+            eph_key = os.urandom(32)
+            eph_nonce = os.urandom(12)
+            ct_tx = AESGCM(eph_key).encrypt(eph_nonce, tx_bytes, f"VAULT_V2_TX-{part}-{arm_fp}".encode("utf-8"))
+            wrapped_key = pub_key.encrypt(
+                eph_key,
+                asym_padding.OAEP(mgf=asym_padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+            )
+            bundle = len(wrapped_key).to_bytes(4, "big") + wrapped_key + eph_nonce + ct_tx
+            enc_tx_path.parent.mkdir(parents=True, exist_ok=True)
+            enc_tx_path.write_bytes(bundle)
+        else:
+            eph_nonce = os.urandom(12)
+            ct_tx = AESGCM(sym_key).encrypt(eph_nonce, tx_bytes, f"VAULT_V2_TX-{part}-{arm_fp}".encode("utf-8"))
+            enc_tx_path.parent.mkdir(parents=True, exist_ok=True)
+            enc_tx_path.write_bytes(b"\x00\x00\x00\x00" + eph_nonce + ct_tx)
+
+        tx_sha = hashlib.sha256(enc_tx_path.read_bytes()).hexdigest()
+        completed_flag = len(answered_ids) >= len(items)
+        _flush_progress(completed_flag=completed_flag, tx_path_str=str(enc_tx_path), tx_sha_str=tx_sha)
+
+        n_eval = max(len(ordered_outcomes), 1)
+        return {
+            "status": "EVALUATED_SEALED_ONCE",
+            "partition": f"VAULT_V2-{part}",
+            "arm_fingerprint": arm_fp,
+            "legacy_seed2029_status": "development_reused_holdout",
+            "allow_offline_fallback": False,
+            "evaluated_count": len(ordered_outcomes),
+            "accuracy": round(n_correct / n_eval, 6),
+            "abstention_rate": round(n_abstained / n_eval, 6),
+            "truncation_rate": round(n_truncated / n_eval, 6),
+            "encrypted_transcript_path": str(enc_tx_path),
+            "encrypted_transcript_sha256": tx_sha,
+        }

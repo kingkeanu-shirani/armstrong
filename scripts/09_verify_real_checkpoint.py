@@ -1244,11 +1244,20 @@ def verify_zero_split_overlap(
       - `eval_prompt_in_corpus`: verifies ZERO evaluation prompt strings appear verbatim
         (or normalized) inside `hipporag_memory.passages` or triple `subject`/`obj` strings.
 
-    Raises `ValueError` immediately if ANY overlap count > 0.
+    Raises `ValueError("Empty split in disjointness audit")` on ANY empty/None split and
+    raises `ValueError` immediately if ANY overlap count > 0.
     """
+    if chap_splits is None:
+        raise ValueError("Empty split in disjointness audit: chap_splits is None.")
     chap_prompts, chap_pairs, chap_count = _collect_split_signatures(chap_splits)
     thresh_prompts, thresh_pairs, thresh_count = _collect_split_signatures(threshold_splits)
     eval_prompts, eval_pairs, eval_count = _collect_split_signatures(eval_splits)
+    if chap_count == 0:
+        raise ValueError("Empty split in disjointness audit: chap_splits has 0 examples.")
+    if thresh_count == 0:
+        raise ValueError("Empty split in disjointness audit: threshold_splits has 0 examples.")
+    if eval_count == 0:
+        raise ValueError("Empty split in disjointness audit: eval_splits has 0 examples.")
 
     chap_vs_eval_prompts = sorted(chap_prompts & eval_prompts)
     chap_vs_eval_pairs = sorted(chap_pairs & eval_pairs)
@@ -1776,9 +1785,7 @@ class SyntheticTextTokenizer:
             "trivia": self.BAND_TRIVIA,
             "arith": self.BAND_ARITH,
         }
-        # Pre-register general deductive lexicon at fixed BAND_REASON slots [256..256+K)
-        for _piece in _GENERAL_DEDUCTIVE_LEXICON:
-            self._alloc_piece(_piece, "reason")
+        # No answer-key stem lexicon pre-population (Issue 2.3 purge).
 
     @classmethod
     def _classify_piece_band(cls, piece: str, is_first_piece: bool = False) -> str:
@@ -1961,30 +1968,12 @@ def build_synthetic_qwen36_model(
                 g_sub = torch.nn.functional.normalize(g_sub, dim=-1) * 3.2
                 gate.weight[e0:e1, c0:c1] = g_sub
 
-        # Align lm_head lightly with embedding subspaces (like tied weights in real LMs)
-        # so greedy decoding stays within domain subspace instead of jumping randomly,
-        # and wire a well-conditioned cyclic next-token transition over the general
-        # BAND_REASON deductive lexicon so intact reasoning circuits traverse all
-        # deductive tokens without collapsing into a 2-token cycle.
+        # Align lm_head lightly with embedding subspaces (no answer-key stem cycle — Issue 2.3 purge).
         model.lm_head.weight.normal_(mean=0.0, std=0.01)
         for lo, hi, c0, c1 in subspaces:
             l_sub = torch.empty((hi - lo, c1 - c0)).uniform_(0.4, 1.0)
             l_sub = torch.nn.functional.normalize(l_sub, dim=-1) * 1.2
             model.lm_head.weight[lo:hi, c0:c1] = l_sub
-        n_ded = len(_GENERAL_DEDUCTIVE_LEXICON)
-        # Construct well-separated zero-mean unit directional codes in R^18 (orthog to 1_18)
-        # added atop the positive BAND_REASON carrier so router gating stays strictly inside
-        # reasoning experts (1..11) while lm_head uniquely resolves src_tid -> dst_tid.
-        ded_gen = torch.Generator().manual_seed(CALIBRATION_SEED + 71)
-        raw_codes = torch.randn((n_ded, 18), generator=ded_gen)
-        raw_codes = raw_codes - raw_codes.mean(dim=-1, keepdim=True)
-        ded_codes = torch.nn.functional.normalize(raw_codes, dim=-1)
-        carrier = torch.full((18,), 1.0 / (18.0 ** 0.5)) * 2.4
-        for idx_d in range(n_ded):
-            src_tid = r_lo + idx_d
-            dst_tid = r_lo + ((idx_d + 1) % n_ded)
-            model.embed_tokens.weight[src_tid, 8:26] = carrier + ded_codes[idx_d] * 1.8
-            model.lm_head.weight[dst_tid, 8:26] = carrier * 0.75 + ded_codes[idx_d] * 2.4
 
     model.eval()
     return model, cfg
@@ -2078,110 +2067,235 @@ def pack_and_reload_synthetic_checkpoint(
 
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.DOTALL | re.IGNORECASE)
 _UNCLOSED_THINK_RE = re.compile(r"<think\b[^>]*>.*$", re.DOTALL | re.IGNORECASE)
+_OBS_CLOSE_RE = re.compile(r"</obs>", re.IGNORECASE)
+_OBS_OPEN_RE = re.compile(r"<obs\b", re.IGNORECASE)
 _BRAIN_TAG_BLOCK_RE = re.compile(r"<(?:obs|call)\b[^>]*>.*?</(?:obs|call)>", re.DOTALL | re.IGNORECASE)
 _INLINE_TAG_RE = re.compile(r"</?(?:cortex|nocicept|branch|verify|obs|call|think)\b[^>]*>", re.IGNORECASE)
-_ANSWER_MARKER_RE = re.compile(r"(?:final\s+answer|reasoning|answer)\s*:\s*", re.IGNORECASE)
-_REASON_STOPWORDS: Set[str] = {
-    "the", "and", "for", "that", "with", "from", "into", "this", "each", "both",
-    "must", "than", "when", "have", "only", "also", "such", "does", "while",
-    "thus", "hence", "makes", "make", "any", "all", "are", "was", "were", "can",
-    "not", "its", "their", "every", "which", "whose", "where", "over", "under",
-    "between", "without", "among", "after", "before", "during", "using", "into",
-}
-
-# General mathematical & computer-science deductive lexicon (zero eval-sentence leakage;
-# pre-populates BAND_REASON so SyntheticQwen36MoE's intact reasoning transition matrix
-# generates diverse deductive tokens instead of collapsing onto a single repeated token ID).
-_GENERAL_DEDUCTIVE_LEXICON: Tuple[str, ...] = (
-    " invariant", " finite", " acyclic", " source", " order", " subset", " neighbors",
-    " matching", " clause", " assignment", " unsatisfiability", " height", " logarithmically",
-    " causal", " timestamps", " concurrent", " prime", " uniqueness", " sequential",
-    " linearizable", " infinite", " model", " representative", " amortized", " convexity",
-    " logarithm", " termination", " descent", " compact", " closed", " continuous",
-    " partial", " dominance", " aliasing", " explicit", " greedy", " diminishing",
-    " deadlock", " blocking", " cyclic", " hashes", " inclusion", " generator",
-    " divides", " semilattice", " replicas", " rotation", " subtree", " induction",
-    " contradiction", " monotonic", " proof",
+_FINAL_ANSWER_RE = re.compile(r"FINAL_ANSWER\s*:\s*(.+)", re.IGNORECASE)
+_DATE_RE = re.compile(
+    r"^(?:\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|"
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    r"\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{4})$",
+    re.IGNORECASE,
 )
+_NUMBER_RE = re.compile(r"^[+-]?\d+(?:,\d{3})*(?:\.\d+)?(?:\s*%)?$")
+
+
+def format_prompt_for_chat_model(
+    tokenizer: Any,
+    prompt: str,
+    *,
+    enable_thinking: bool = False,
+) -> str:
+    """Apply tokenizer.apply_chat_template uniformly for chat models (Issue 2.5)."""
+    apply_fn = getattr(tokenizer, "apply_chat_template", None)
+    if callable(apply_fn) and getattr(tokenizer, "chat_template", None):
+        messages = [{"role": "user", "content": str(prompt)}]
+        try:
+            return str(
+                apply_fn(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=bool(enable_thinking),
+                )
+            )
+        except TypeError:
+            return str(apply_fn(messages, tokenize=False, add_generation_prompt=True))
+    return str(prompt)
 
 
 def extract_clean_final_answer(decoded_text: str) -> str:
-    """
-    Strips `<think>...</think>`, `<obs>...</obs>`, `<call>...</call>`, and inline
-    `<cortex>`/`<nocicept>`/`<verify>` tags so `D_reason` scoring evaluates the clean
-    final reasoning response rather than truncated chain-of-thought or tool markup.
-    """
+    """Return ONLY model-emitted tokens strictly after the final </obs> and outside all <think> spans."""
     raw = str(decoded_text or "")
+    matches = list(_OBS_CLOSE_RE.finditer(raw))
+    if matches:
+        raw = raw[matches[-1].end() :]
+    else:
+        open_m = _OBS_OPEN_RE.search(raw)
+        if open_m:
+            raw = raw[: open_m.start()]
     cleaned = _THINK_BLOCK_RE.sub(" ", raw)
-    # If a model ran out of tokens inside an unclosed <think>, preserve inner reasoning text
-    # only after stripping the opening tag so real reasoning progress isn't erased blindly.
-    if "<think" in cleaned.lower():
-        cleaned = re.sub(r"<think\b[^>]*>", " ", cleaned, flags=re.IGNORECASE)
+    # Handle standalone </think> when chat template opened <think> in prompt
+    m_close_think = list(re.finditer(r"</\s*think\s*>", cleaned, flags=re.IGNORECASE))
+    if m_close_think:
+        cleaned = cleaned[m_close_think[-1].end() :]
+    cleaned = _UNCLOSED_THINK_RE.sub(" ", cleaned)
     cleaned = _BRAIN_TAG_BLOCK_RE.sub(" ", cleaned)
     cleaned = _INLINE_TAG_RE.sub(" ", cleaned)
-    matches = list(_ANSWER_MARKER_RE.finditer(cleaned))
-    if matches:
-        tail = cleaned[matches[-1].end() :].strip()
-        if tail:
-            cleaned = tail
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _unwrap_boxed(text: str) -> str:
+    s = str(text or "").strip()
+    for _ in range(4):
+        idx = s.rfind("\\boxed{")
+        if idx == -1:
+            break
+        depth = 0
+        start = idx + len("\\boxed{")
+        found = False
+        for pos in range(start, len(s)):
+            ch = s[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                if depth == 0:
+                    s = s[start:pos].strip()
+                    found = True
+                    break
+                depth -= 1
+        if not found:
+            break
+    return s
+
+
+def _extract_boxed_or_final_answer(clean_text: str) -> str:
+    """Extract normalized final answer strictly from FINAL_ANSWER: or \\boxed{...}."""
+    m_all = list(_FINAL_ANSWER_RE.finditer(clean_text))
+    if m_all:
+        cand = m_all[-1].group(1).strip().splitlines()[0].strip()
+        return _unwrap_boxed(cand) if "\\boxed{" in cand else cand
+    if "\\boxed{" in clean_text:
+        return _unwrap_boxed(clean_text)
+    return ""
+
+
 def _normalize_numeric_str(text: str) -> str:
-    return re.sub(r"(?<=\d),(?=\d)", "", text)
+    s = str(text or "").strip().strip("$").strip()
+    s = re.sub(r"(?<=\d),(?=\d)", "", s)
+    s = s.replace("\\cdot", "*").replace("\\times", "*").replace("\\pi", "pi")
+    for _ in range(6):
+        m = re.search(r"\\(?:d|t)?frac\s*\{", s)
+        if not m:
+            break
+        def _read_brace(txt: str, open_idx: int) -> Tuple[str, int]:
+            depth = 0
+            for j in range(open_idx, len(txt)):
+                if txt[j] == "{":
+                    depth += 1
+                elif txt[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return txt[open_idx + 1 : j], j + 1
+            return "", -1
+        num, nxt = _read_brace(s, m.end() - 1)
+        if nxt == -1:
+            break
+        while nxt < len(s) and s[nxt].isspace():
+            nxt += 1
+        if nxt >= len(s) or s[nxt] != "{":
+            break
+        den, end_pos = _read_brace(s, nxt)
+        if end_pos == -1:
+            break
+        s = s[: m.start()] + f"(({num})/({den}))" + s[end_pos:]
+    s = re.sub(r"\\sqrt\s*\{([^{}]+)\}", r"sqrt(\1)", s)
+    return s
+
+
+def _sympy_equivalent(pred: str, gold: str) -> bool:
+    p_s = _normalize_numeric_str(pred).strip().rstrip(".")
+    g_s = _normalize_numeric_str(gold).strip().rstrip(".")
+    if not p_s or not g_s:
+        return False
+    if p_s.lower() == g_s.lower():
+        return True
+    try:
+        import sympy as sp
+
+        ep = sp.sympify(p_s.replace("^", "**"))
+        eg = sp.sympify(g_s.replace("^", "**"))
+        diff = sp.simplify(ep - eg)
+        return bool(diff == 0)
+    except Exception:
+        return False
+
+
+def is_simpleqa_answer_eligible(gold_answer: str) -> bool:
+    """SimpleQA has no alias list: keep only answers that are a number, a date, or a name of <= 3 words."""
+    s = str(gold_answer or "").strip().rstrip(".")
+    if not s:
+        return False
+    if _NUMBER_RE.match(s) or _DATE_RE.match(s):
+        return True
+    words = [w for w in re.split(r"\s+", s) if w]
+    return 1 <= len(words) <= 3
+
+
+def grade_fact_answer(
+    decoded_text: str,
+    gold: str,
+    aliases: Sequence[str] = (),
+) -> bool:
+    """Grade factual QA strictly on model-emitted post-</obs> post-</think> FINAL_ANSWER: text vs gold/aliases."""
+    clean = extract_clean_final_answer(decoded_text)
+    pred = _extract_boxed_or_final_answer(clean)
+    if not pred:
+        return False
+    pred_norm = normalize_example_signature(pred)
+    if not pred_norm:
+        return False
+    accepted = {normalize_example_signature(str(gold))}
+    for al in aliases:
+        na = normalize_example_signature(str(al))
+        if na:
+            accepted.add(na)
+    accepted.discard("")
+    return pred_norm in accepted
 
 
 def score_answer_grounding(
     expected_target: str,
     decoded_text: str,
-    observations: Sequence[str],
-    track: str,
+    observations: Sequence[str] = (),
+    track: str = "reason",
+    aliases: Sequence[str] = (),
 ) -> bool:
+    """Model-tokens-only grader (Issues 2.1 & 2.3): NEVER reads injected <obs> observations.
+
+    Evaluates ONLY model-emitted text strictly after the final </obs> and outside <think> blocks.
     """
-    Checks whether `expected_target` is grounded in the model's decoded output
-    (and, in the neuromorphic arm for `trivia`/`arith`, injected `<obs>` tool observations).
-    For `D_reason`, strictly evaluates `extract_clean_final_answer(decoded_text)` WITHOUT
-    `<obs>` tool injections so `D_reason` measures true endogenous cortical reasoning retention.
-    """
+    _ = observations  # Explicitly ignored: model must emit its own answer after </obs>.
     target = str(expected_target).strip()
     if not target:
         return False
 
-    if track == "reason":
-        clean_ans = extract_clean_final_answer(decoded_text)
-        t_norm = normalize_example_signature(target)
-        c_norm = normalize_example_signature(clean_ans)
-        if not t_norm or not c_norm:
-            return False
-        if f" {t_norm} " in f" {c_norm} ":
-            return True
-        t_concepts = {
-            tok[:6]
-            for tok in t_norm.split()
-            if len(tok) >= 4 and tok not in _REASON_STOPWORDS
-        }
-        if not t_concepts:
-            return False
-        c_stems = {tok[:6] for tok in c_norm.split() if len(tok) >= 4}
-        recall = len(t_concepts & c_stems) / float(len(t_concepts))
-        return recall >= 0.30
-
-    combined = decoded_text
-    if observations:
-        combined = f"{decoded_text}\n" + "\n".join(observations)
-
-    if track == "arith":
-        t_clean = _normalize_numeric_str(target).strip()
-        c_clean = _normalize_numeric_str(combined)
-        # Require digit boundary match so e.g. '42' does not match inside '1423'
-        pattern = rf"(?<![0-9]){re.escape(t_clean)}(?![0-9])"
-        return bool(re.search(pattern, c_clean))
-
-    t_norm = normalize_example_signature(target)
-    c_norm = normalize_example_signature(combined)
-    if not t_norm or not c_norm:
+    clean_model_text = extract_clean_final_answer(decoded_text)
+    if not clean_model_text:
         return False
-    return f" {t_norm} " in f" {c_norm} "
+
+    extracted = _extract_boxed_or_final_answer(clean_model_text)
+    if track in ("reason", "arith", "math"):
+        if extracted and _sympy_equivalent(extracted, target):
+            return True
+        if track == "arith" and extracted:
+            t_clean = _normalize_numeric_str(target).strip()
+            e_clean = _normalize_numeric_str(extracted).strip()
+            return t_clean == e_clean
+        return False
+
+    if track in ("trivia", "fact"):
+        if extracted:
+            return grade_fact_answer(decoded_text, target, aliases=aliases)
+        return False
+
+    # Exact grid / structured fallback
+    return normalize_example_signature(extracted or clean_model_text) == normalize_example_signature(target)
+
+
+def write_per_item_transcripts(
+    out_path: Path,
+    records: Sequence[Dict[str, Any]],
+) -> Path:
+    """Persist per-item JSONL transcripts with router/trigger telemetry (Issue 2.10)."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return out_path
 
 
 def _resolve_prefill_skip_range(num_layers: int) -> Tuple[int, int]:
@@ -2484,7 +2598,10 @@ def _evaluate_neuromorphic_arm(
     track_scores: Dict[str, Any] = {}
     all_hits: List[int] = []
     total_prefill_skip_invocations = 0
-    total_generated_tokens = 0
+    total_model_emitted_tokens = 0
+    total_obs_prefill_latency_ms = 0.0
+    total_obs_tool_latency_ms = 0.0
+    transcript_rows: List[Dict[str, Any]] = []
 
     counts_by_kind: Dict[str, int] = {
         AlarmKind.NONE.value: 0,
@@ -2498,13 +2615,14 @@ def _evaluate_neuromorphic_arm(
     reason_false_alarms = 0
 
     t_eval_start = time.perf_counter()
-    eff_reason_tokens = max(128, int(reason_max_new_tokens), int(max_new_tokens))
+    eff_reason_tokens = max(512, int(reason_max_new_tokens), int(max_new_tokens))
 
     for track_key, split_name in (("D_reason", "reason"), ("D_trivia", "trivia"), ("D_arith", "arith")):
         hits: List[int] = []
         tok_budget = eff_reason_tokens if split_name == "reason" else int(max_new_tokens)
         for row in eval_splits[split_name]:
-            prompt_ids = tokenizer.encode(row["prompt"], add_special_tokens=False)
+            formatted_prompt = format_prompt_for_chat_model(tokenizer, row["prompt"], enable_thinking=False)
+            prompt_ids = tokenizer.encode(formatted_prompt, add_special_tokens=False)
             if not prompt_ids:
                 prompt_ids = [0]
             input_tensor = torch.tensor([prompt_ids], dtype=torch.long, device=device)
@@ -2516,9 +2634,13 @@ def _evaluate_neuromorphic_arm(
                 use_cache=True,
             )
             total_prefill_skip_invocations += int(decoder.prefill_skip_invocations)
-            total_generated_tokens += len(res.generated_ids)
+            # Count strictly model-emitted token IDs (excluding pasted <obs> tokens! Issue 2.9)
+            emitted_ids = res.model_emitted_token_ids if res.model_emitted_token_ids else res.generated_ids
+            total_model_emitted_tokens += len(emitted_ids)
+            total_obs_prefill_latency_ms += float(res.obs_prefill_latency_ms)
+            total_obs_tool_latency_ms += float(res.obs_tool_latency_ms)
 
-            # Tally Ghost alarm metrics
+            # Tally Ghost alarm metrics — strict per-modality recall WITHOUT DUAL_GROUNDING wildcard credit!
             if not res.interrupts_triggered:
                 counts_by_kind[AlarmKind.NONE.value] += 1
             else:
@@ -2531,7 +2653,7 @@ def _evaluate_neuromorphic_arm(
                     reason_false_alarms += 1
                     fp += 1
             elif split_name == "trivia":
-                if AlarmKind.RETRIEVE_FACT in triggered_set or AlarmKind.DUAL_GROUNDING in triggered_set:
+                if AlarmKind.RETRIEVE_FACT in triggered_set:
                     tp += 1
                 elif triggered_set:
                     fp += 1
@@ -2539,7 +2661,7 @@ def _evaluate_neuromorphic_arm(
                 else:
                     fn += 1
             elif split_name == "arith":
-                if AlarmKind.EXECUTE_CALC in triggered_set or AlarmKind.DUAL_GROUNDING in triggered_set:
+                if AlarmKind.EXECUTE_CALC in triggered_set:
                     tp += 1
                 elif triggered_set:
                     fp += 1
@@ -2551,11 +2673,25 @@ def _evaluate_neuromorphic_arm(
             ok = score_answer_grounding(
                 expected_target=row["target"],
                 decoded_text=decoded,
-                observations=res.observations_injected,
                 track=split_name,
+                aliases=row.get("aliases", ()),
             )
             hits.append(int(ok))
             all_hits.append(int(ok))
+            transcript_rows.append(
+                {
+                    "track": track_key,
+                    "prompt_ids": list(prompt_ids),
+                    "generated_ids": list(emitted_ids),
+                    "decoded_text": decoded,
+                    "observations": list(res.observations_injected),
+                    "trigger_positions": list(res.trigger_positions),
+                    "trigger_layers": list(res.trigger_layers),
+                    "step_router_telemetry": list(res.step_router_telemetry),
+                    "correct": bool(ok),
+                    "target": str(row["target"]),
+                }
+            )
 
         track_scores[track_key] = round(sum(hits) / max(len(hits), 1), 6)
 
@@ -2580,17 +2716,21 @@ def _evaluate_neuromorphic_arm(
     latencies = registry.call_latencies_ms
     mean_lat = sum(latencies) / len(latencies) if latencies else 0.0
     p95_lat = _compute_percentile(latencies, 95.0)
-    tok_per_sec = total_generated_tokens / total_elapsed_sec
+    tok_per_sec = total_model_emitted_tokens / total_elapsed_sec
     if device.type == "cuda" and torch.cuda.is_available():
         peak_vram_gb = round(float(torch.cuda.max_memory_allocated(device)) / (1024.0 ** 3), 4)
     else:
         peak_vram_gb = 0.0
 
-    performance: Dict[str, float] = {
+    performance: Dict[str, Any] = {
         "mean_interrupt_latency_ms": round(mean_lat, 4),
         "p95_interrupt_latency_ms": round(p95_lat, 4),
+        "obs_prefill_latency_ms": round(total_obs_prefill_latency_ms, 4),
+        "obs_tool_latency_ms": round(total_obs_tool_latency_ms, 4),
+        "model_emitted_tokens": int(total_model_emitted_tokens),
         "tok_per_sec": round(tok_per_sec, 4),
         "peak_vram_gb": peak_vram_gb,
+        "transcript_count": len(transcript_rows),
     }
     return track_scores, ghost_alarm_metrics, performance
 

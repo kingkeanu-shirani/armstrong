@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import inspect
 import re
+import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 import torch
 import torch.nn as nn
@@ -208,6 +209,12 @@ class LiveDecodeResult:
     astrocyte_loop_breaks: int = 0
     amygdala_escalations: int = 0
     kv_isolated_d2_calls: int = 0
+    model_emitted_token_ids: List[int] = field(default_factory=list)
+    obs_prefill_latency_ms: float = 0.0
+    obs_tool_latency_ms: float = 0.0
+    trigger_positions: List[int] = field(default_factory=list)
+    trigger_layers: List[List[int]] = field(default_factory=list)
+    step_router_telemetry: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class ArmstrongLiveDecoder:
@@ -774,21 +781,21 @@ class ArmstrongLiveDecoder:
                     best = max(candidates, key=len)
                     return ("sympy_calc", {"expression": best})
 
-            # Deterministic synthetic fallback for raw integer token IDs (e.g. SyntheticQwen36MoE)
-            if len(context_ids) >= 2:
-                expr = f"{context_ids[-2]} + {context_ids[-1]}"
-            elif context_ids:
-                expr = f"{context_ids[-1]} * 1"
-            else:
-                expr = "0"
-            return ("sympy_calc", {"expression": expr})
+            # Issue 2.6 & Phase 3.1: unparseable calc queries return a structured parse-error no-op
+            # instead of summing the last two raw vocabulary token IDs!
+            return ("tool_parse_error_noop", {"reason": "no_parseable_expression"})
 
         if alarm_kind == AlarmKind.RETRIEVE_FACT:
             return [_extract_fact()]
         if alarm_kind == AlarmKind.EXECUTE_CALC:
-            return [_extract_calc()]
+            spec = _extract_calc()
+            return [] if spec[0] == "tool_parse_error_noop" else [spec]
         if alarm_kind == AlarmKind.DUAL_GROUNDING:
-            return [_extract_fact(), _extract_calc()]
+            calc_spec = _extract_calc()
+            specs = [_extract_fact()]
+            if calc_spec[0] != "tool_parse_error_noop":
+                specs.append(calc_spec)
+            return specs
         return []
 
     def _normalize_tool_calls(
@@ -1167,9 +1174,15 @@ class ArmstrongLiveDecoder:
             raise ValueError("input_ids must contain at least one token.")
 
         generated_ids: List[int] = []
+        model_emitted_token_ids: List[int] = []
         interrupts_triggered: List[AlarmKind] = []
         observations_injected: List[str] = []
         step_regimes: List[ComputeRegime] = []
+        trigger_positions: List[int] = []
+        trigger_layers: List[List[int]] = []
+        step_router_telemetry: List[Dict[str, Any]] = []
+        obs_prefill_latency_ms = 0.0
+        obs_tool_latency_ms = 0.0
         titans_writes = 0
         tree_searches_triggered = 0
         compiled_skills: List[str] = []
@@ -1346,11 +1359,14 @@ class ArmstrongLiveDecoder:
 
                 if should_interrupt:
                     interrupts_triggered.append(alarm.kind)
+                    trigger_positions.append(len(model_emitted_token_ids))
+                    trigger_layers.append(list(getattr(alarm, "trigger_layers", [])))
                     ctx_list = ctx[0].tolist()
                     extracted = extractor(ctx_list, alarm.kind) if extractor is not None else None
                     tool_calls = self._normalize_tool_calls(extracted, ctx_list, alarm.kind)
 
                     step_obs: List[str] = []
+                    t_tool_start = time.perf_counter()
                     for tool_name, tool_kwargs in tool_calls:
                         call_succeeded = True
                         try:
@@ -1365,6 +1381,7 @@ class ArmstrongLiveDecoder:
                         filtered_obs = self.thalamus.filter_tool_observation(tool_name, raw_output)
                         observations_injected.append(filtered_obs)
                         step_obs.append(filtered_obs)
+                    obs_tool_latency_ms += (time.perf_counter() - t_tool_start) * 1000.0
 
                     _maybe_auto_compile()
 
@@ -1381,6 +1398,7 @@ class ArmstrongLiveDecoder:
                         # Passive observation ingestion with Thalamus late-layer MoE prefill-skip
                         skip_layers = self.thalamus.prefill_skip_layers()
                         self._in_passive_prefill = True
+                        t_prefill_start = time.perf_counter()
                         try:
                             if cache_active:
                                 prefill_outputs = self._forward_model(
@@ -1397,6 +1415,7 @@ class ArmstrongLiveDecoder:
                                 )
                         finally:
                             self._in_passive_prefill = False
+                            obs_prefill_latency_ms += (time.perf_counter() - t_prefill_start) * 1000.0
                         prefill_logits, prefill_mtp_logits, post_obs_hidden = self._extract_outputs(prefill_outputs)
                         if cache_active:
                             post_obs_pkv = self._extract_past_key_values(prefill_outputs)
@@ -1537,10 +1556,26 @@ class ArmstrongLiveDecoder:
 
                 prev_mtp_logits = mtp_logits
                 next_token_id = int(torch.argmax(logits[:, -1, :], dim=-1).item())
+                with torch.no_grad():
+                    step_probs = torch.softmax(logits[:, -1, :].float(), dim=-1)
+                    max_p = float(step_probs.max().item())
+                    tok_ent = float((-(step_probs * torch.log(step_probs.clamp_min(1e-12))).sum()).item())
+                step_router_telemetry.append(
+                    {
+                        "step": len(model_emitted_token_ids),
+                        "token_id": next_token_id,
+                        "token_entropy": round(tok_ent, 6),
+                        "max_prob": round(max_p, 6),
+                        "mtp_kl": round(float(fe.kl_divergence), 6),
+                        "peak_fact_mass": round(float(alarm.peak_fact_mass), 6),
+                        "peak_calc_mass": round(float(alarm.peak_calc_mass), 6),
+                    }
+                )
                 next_tok = torch.tensor([[next_token_id]], dtype=torch.long, device=device)
                 ctx = torch.cat([ctx, next_tok], dim=1)
                 next_input_ids = next_tok if cache_active else None
                 generated_ids.append(next_token_id)
+                model_emitted_token_ids.append(next_token_id)
                 emitted_greedy_tokens += 1
 
                 # Brain Layout 4.0: Astrocyte cyclic futility loop-break
@@ -1719,4 +1754,10 @@ class ArmstrongLiveDecoder:
             astrocyte_loop_breaks=astrocyte_loop_breaks,
             amygdala_escalations=amygdala_escalations,
             kv_isolated_d2_calls=kv_isolated_d2_calls,
+            model_emitted_token_ids=model_emitted_token_ids,
+            obs_prefill_latency_ms=round(obs_prefill_latency_ms, 4),
+            obs_tool_latency_ms=round(obs_tool_latency_ms, 4),
+            trigger_positions=trigger_positions,
+            trigger_layers=trigger_layers,
+            step_router_telemetry=step_router_telemetry,
         )

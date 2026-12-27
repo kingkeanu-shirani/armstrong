@@ -1,0 +1,84 @@
+{
+  "schema": "armstrong_vault_v2_salted_manifest_v1",
+  "generated_utc": "2026-12-27T12:11:54Z",
+  "salt": "60d64cdbb0ff425fd17b435d4396e91f34dbd6ddbbccf24134995efdec163d4a",
+  "encrypted_at_rest": true,
+  "cipher": "AES-256-GCM",
+  "arc_items_count": 0,
+  "zero_overlap_verified": true,
+  "zero_overlap_scope": {
+    "checked_splits": [
+      "VAULT_V2-A",
+      "VAULT_V2-B",
+      "clean_v110:chap_1969",
+      "clean_v110:d_fit",
+      "clean_v110:d_test",
+      "clean_v110:d_tune_quorum",
+      "clean_v110:h_select",
+      "clean_v110:h_test",
+      "clean_v110:retrieval_corpus",
+      "clean_v110:screen_2027",
+      "clean_v110:select_2028",
+      "clean_v110:sentinel_2026",
+      "clean_v110:wake",
+      "probes:D_arith",
+      "probes:D_reason",
+      "probes:D_trivia"
+    ],
+    "n_gram": 13,
+    "exact_hash_checked": true,
+    "orig_id_checked": true,
+    "fact_target_entity_checked": true,
+    "legacy_simpleqa_first_750_excluded": true,
+    "legacy_humaneval_first_95_and_probe_tasks_excluded": true,
+    "gsm_symbolic_max_1_per_template": true,
+    "gsm_symbolic_unique_templates_a": 34,
+    "gsm_symbolic_unique_templates_b": 66,
+    "gsm_symbolic_template_overlap_ab": 0
+  },
+  "uniform_prompt_wrapper_verified": true,
+  "uniform_prompt_prefix": "Solve the following task carefully.\n\n",
+  "uniform_prompt_suffix": "\n\nRespond with your final answer after FINAL_ANSWER:",
+  "transcript_pubkey_path": "artifacts/provenance/vault_v2_transcript_pubkey.pem",
+  "transcript_pubkey_sha256": "75027a9964cd0320cc221b16c08c69cdb410517438becec8f4ff0735dbf9b5ad",
+  "partitions": {
+    "VAULT_V2-A": {
+      "filename": "vault_v2_a.enc",
+      "count": 320,
+      "domain_counts": {
+        "code": 105,
+        "fact": 105,
+        "math": 110
+      },
+      "source_counts": {
+        "DigitalLearningGmbH/MATH-lighteval:test": 76,
+        "apple/GSM-Symbolic:main:test": 34,
+        "basicv8vc/SimpleQA:test": 105,
+        "bigcode/bigcodebench:v0.1.4": 60,
+        "evalplus/humanevalplus:test": 7,
+        "evalplus/mbppplus:test": 38
+      },
+      "salted_sha256": "6c75eb9e559fd0331128b242ce3eacdafa688b9705447a264224c7793d74dd86",
+      "encrypted_bytes": 1685248
+    },
+    "VAULT_V2-B": {
+      "filename": "vault_v2_b.enc",
+      "count": 640,
+      "domain_counts": {
+        "code": 210,
+        "fact": 210,
+        "math": 220
+      },
+      "source_counts": {
+        "DigitalLearningGmbH/MATH-lighteval:test": 154,
+        "apple/GSM-Symbolic:main:test": 66,
+        "basicv8vc/SimpleQA:test": 210,
+        "bigcode/bigcodebench:v0.1.4": 120,
+        "evalplus/humanevalplus:test": 14,
+        "evalplus/mbppplus:test": 76
+      },
+      "salted_sha256": "1465e8dca0f71f9ab089c49b59cc1335e1a794ac7ef85a58b9bf13bfce8bb2f4",
+      "encrypted_bytes": 2642593
+    }
+  }
+}

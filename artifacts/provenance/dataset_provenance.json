@@ -1,0 +1,172 @@
+{
+  "generated_utc": "2026-12-27T12:05:34Z",
+  "seed": 1969,
+  "out_dir": "data/clean_v110",
+  "uniform_prompt_prefix": "Solve the following task carefully.\n\n",
+  "uniform_prompt_suffix": "\n\nRespond with your final answer after FINAL_ANSWER:",
+  "sources": {
+    "openai/gsm8k": {
+      "url": "https://huggingface.co/datasets/openai/gsm8k",
+      "revision_sha": "740312add88f781978c0658806c59bc2815b9866",
+      "split_used": "train",
+      "license": "MIT"
+    },
+    "DigitalLearningGmbH/MATH-lighteval": {
+      "url": "https://huggingface.co/datasets/DigitalLearningGmbH/MATH-lighteval",
+      "revision_sha": "0530c78699ea5e8eb5530600900e1f328b48acad",
+      "split_used": "train",
+      "license": "MIT"
+    },
+    "google-research-datasets/mbpp": {
+      "url": "https://huggingface.co/datasets/google-research-datasets/mbpp",
+      "revision_sha": "4bb6404fdc6cacfda99d4ac4205087b89d32030c",
+      "split_used": "train",
+      "license": "CC-BY-4.0"
+    },
+    "arcprize/ARC-AGI-2": {
+      "url": "https://github.com/arcprize/ARC-AGI-2",
+      "revision_sha": "main/data/training",
+      "split_used": "training",
+      "license": "Apache-2.0"
+    },
+    "google-research-datasets/nq_open": {
+      "url": "https://huggingface.co/datasets/google-research-datasets/nq_open",
+      "revision_sha": "5dd9790a83002ad084ddeb7c420dc716852c6f28",
+      "split_used": "train",
+      "license": "CC-BY-SA-3.0"
+    },
+    "mandarjoshi/trivia_qa": {
+      "url": "https://huggingface.co/datasets/mandarjoshi/trivia_qa",
+      "revision_sha": "0f7faf33a3908546c6fd5b73a660e0f8ff173c2f",
+      "split_used": "train",
+      "license": "Apache-2.0"
+    },
+    "Salesforce/wikitext": {
+      "url": "https://huggingface.co/datasets/Salesforce/wikitext",
+      "revision_sha": "b08601e04326c79dfdd32d625aee71d232d685c3",
+      "split_used": "train",
+      "license": "CC-BY-SA-3.0"
+    },
+    "OpenAssistant/oasst1": {
+      "url": "https://huggingface.co/datasets/OpenAssistant/oasst1",
+      "revision_sha": "fdf72ae0827c1cda404aff25b6603abec9e3399b",
+      "split_used": "train",
+      "license": "Apache-2.0"
+    },
+    "papluca/language-identification": {
+      "url": "https://huggingface.co/datasets/papluca/language-identification",
+      "revision_sha": "aa56583bf2bc52b0565770607d6fc3faebecf9e2",
+      "split_used": "train",
+      "license": "MIT/Apache-2.0-public-corpora"
+    },
+    "armstrong_cc0_geometric_imgtext": {
+      "url": "local_deterministic_generator",
+      "revision_sha": "v1.1.0-audit-seed196901",
+      "split_used": "synthetic_cc0",
+      "license": "CC0-1.0"
+    }
+  },
+  "split_counts": {
+    "sentinel_2026": 260,
+    "d_fit": 260,
+    "d_tune_quorum": 260,
+    "d_test": 260,
+    "screen_2027": 220,
+    "select_2028": 220,
+    "chap_1969": 2400,
+    "wake": 400,
+    "h_select": 256,
+    "h_test": 256,
+    "retrieval_corpus": 5500
+  },
+  "retrieval_corpus_passages": 5500,
+  "chap_source_distribution": {
+    "google-research-datasets/nq_open:train": 280,
+    "mandarjoshi/trivia_qa:train": 280,
+    "openai/gsm8k:train": 340,
+    "google-research-datasets/mbpp:train": 60,
+    "DigitalLearningGmbH/MATH-lighteval:train": 340,
+    "Salesforce/wikitext:train": 300,
+    "arcprize/ARC-AGI-2:training": 120,
+    "OpenAssistant/oasst1:train": 200,
+    "armstrong_cc0_geometric_imgtext": 100,
+    "papluca/language-identification:train": 180,
+    "Salesforce/wikitext:train_long": 200
+  },
+  "chap_max_single_source_fraction": 0.141667,
+  "labeled_split_proportions": {
+    "openai/gsm8k:train": 0.25,
+    "DigitalLearningGmbH/MATH-lighteval:train": 0.24,
+    "google-research-datasets/mbpp:train": 0.06,
+    "arcprize/ARC-AGI-2:training": 0.15,
+    "google-research-datasets/nq_open:train": 0.15,
+    "mandarjoshi/trivia_qa:train": 0.15
+  },
+  "split_sha256": {
+    "sentinel_2026": "302c3ec28f6103efea7f4338ad41c814bbca57286b62bc8d4edd5162b7cfbb5b",
+    "d_fit": "ab2dea2816aabef62c7734491fde1df0c1dbd3c99065f94de6e88dffa0fe5090",
+    "d_tune_quorum": "a2f012276e6c61a4bad322311444222f7589214e622cec9b512b851bf6d85894",
+    "d_test": "b7b1c30c04df0474b1649a0148a32fdf5ac1faf53c742734002058034ebc6b2b",
+    "screen_2027": "0ec7c0345ff0255bc83fc8fbba5f307fd142c8642489678a154beb43019d9ba2",
+    "select_2028": "03ee56eabbec3965c1a2e8702c79f0fc4b9e1e125ee34616099ca04ce412b78e",
+    "chap_1969": "a98c77ac7e7e9facf7dbc7d49de9152f7ea88c11dcb702d4f45826122d943d01",
+    "wake": "4a148badecda6846f5dab10e798f92f1ccfac6a85c72948658065dd0c2ae45b1",
+    "h_select": "8a0366840efed6869835a4ea6c64a5883670838ba3f706e716e3e4a1b6c4d402",
+    "h_test": "e3c20911aef22216782b4eb5a71f36b184a2050021de296aa39f10c3683bd4dc",
+    "retrieval_corpus": "61868c5bd48d4e6001b67ded19f6ce500ebe383120c5892303f9add996555b35"
+  },
+  "all_split_disjointness": {
+    "zero_overlap": true,
+    "n_gram": 13,
+    "split_counts": {
+      "sentinel_2026": 260,
+      "d_fit": 260,
+      "d_tune_quorum": 260,
+      "d_test": 260,
+      "screen_2027": 220,
+      "select_2028": 220,
+      "chap_1969": 2400,
+      "wake": 400,
+      "h_select": 256,
+      "h_test": 256,
+      "retrieval_corpus": 5500
+    },
+    "overlapping_pairs": [],
+    "overlap_count": 0
+  },
+  "uniform_wrapper_check": {
+    "passed": true,
+    "task_types": [
+      "arc",
+      "code",
+      "fact",
+      "math"
+    ],
+    "unique_final_tokens": [
+      "\n\nRespond with your final answer after FINAL_ANSWER:"
+    ],
+    "mismatches": []
+  },
+  "preregistered_d_test_live_decoder_20_ids": [
+    "arc2_train:68b16354",
+    "arc2_train:9f236235",
+    "arc2_train:4290ef0e",
+    "arc2_train:df9fd884",
+    "arc2_train:a699fb00",
+    "mbpp_train:916",
+    "mbpp_train:722",
+    "mbpp_train:608",
+    "mbpp_train:910",
+    "mbpp_train:654",
+    "nq_open_train:1778",
+    "nq_open_train:1467",
+    "triviaqa_train:tc_3149",
+    "nq_open_train:52",
+    "triviaqa_train:tc_1102",
+    "gsm8k_train:5480",
+    "math_train:5815",
+    "gsm8k_train:1777",
+    "gsm8k_train:3350",
+    "gsm8k_train:6058"
+  ]
+}

@@ -1517,32 +1517,38 @@ def _run_real_checkpoint_pipeline(args: argparse.Namespace, out_dir: Path) -> Di
     inst_routed = int(getattr(reloaded, "bitpack_installed_routed_modules", getattr(reloaded, "bitpack_installed_modules", 0)))
     inst_non_routed = int(getattr(reloaded, "bitpack_installed_non_routed_modules", 0))
     if create_next_model:
-        # Real-token Gen-0 vs Gen-N symmetric evaluation + DemoPSD/ROSD/u-OPSD Wake-Sleep loop
-        from armstrong.rsi.external_benchmark_vault import load_external_vault_tasks
+        # Real-token Gen-0 vs Gen-N symmetric evaluation via Ring-0 authorized VAULT_V2 one-shot (Issues 4.7, 6.2)
         from armstrong.rsi.public_agi_benchmarks import evaluate_public_agi_suite
+        from armstrong.rsi.ring0_evaluator import Ring0Evaluator
         from armstrong.rsi.disagreement_opd import run_rosd_and_uopsd_verification
 
         pt_eval = max(2, int(args.per_track))
-        s_g0 = RealAutoregressivePublicSolver(reloaded.model, max_new_tokens=None, max_new_tokens_cap=256)
-        acc_g0 = evaluate_public_agi_suite(s_g0, seed=2030, per_track=pt_eval)
-        vault_g0 = evaluate_public_agi_suite(s_g0, seed=2029, per_track=pt_eval)
-        ext_g0_tasks, _ = load_external_vault_tasks(seed_or_split=2029, per_track=pt_eval, allow_offline_fallback=True)
+        s_g0 = RealAutoregressivePublicSolver(reloaded.model, max_new_tokens=None, max_new_tokens_cap=512)
+        acc_g0 = evaluate_public_agi_suite(s_g0, seed=2028, per_track=pt_eval)
+        ring0_eval = Ring0Evaluator(repo_root=_REPO_ROOT, per_track=pt_eval)
+        vault_v2_res = ring0_eval.evaluate_sealed_vault_v2_once(
+            checkpoint_dir=final_ckpt_dir,
+            solver=s_g0,
+            partition="B",
+            allow_offline_fallback=False,
+            dry_run_if_vault_absent=True,
+        )
         rosd_uopsd_chk = run_rosd_and_uopsd_verification(seed=1969)
         gain_min = float(getattr(args, "target_rsi_gain_min", 0.03))
         gain_goal = float(getattr(args, "target_rsi_gain_goal", 0.05))
         max_cyc = min(24, max(1, int(getattr(args, "rsi_max_cycles", 24))))
         next_model_rsi_rep = {
             "anchor_audit": anchor_audit_rep,
-            "gen0_accept_seed2030": float(acc_g0.composite_score),
-            "gen0_vault_seed2029": float(vault_g0.composite_score),
-            "gen0_external_vault_tasks": len(ext_g0_tasks),
+            "gen0_select_seed2028": float(acc_g0.composite_score),
+            "gen0_vault_v2_result": vault_v2_res,
+            "legacy_seed2029_status": "development_reused_holdout",
             "target_rsi_gain_min": gain_min,
             "target_rsi_gain_goal": gain_goal,
             "rsi_max_cycles": max_cyc,
             "eora_compensation": pack_rep.get("eora_compensation"),
             "rosd_and_uopsd_check": rosd_uopsd_chk,
             "eval_mode": "real_autoregressive",
-            "max_new_tokens_policy": "256-512 track-scaled (cap=256 on accept/vault smoke)",
+            "max_new_tokens_policy": "512-1024 track-scaled (enable_thinking=False)",
         }
     inst_ok = (
         (bool(getattr(reloaded, "sub8b_enabled", False)) if create_next_model else inst_routed == int(orig_laminar_mask.num_layers))
