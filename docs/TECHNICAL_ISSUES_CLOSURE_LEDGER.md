@@ -3,6 +3,7 @@
 - **Baseline Commit:** `df11903` (`v1.0.9`)
 - **Canonical Register:** `docs/AUDIT_ISSUES_REGISTER_DF11903.md`
 - **Initialized UTC:** `2026-12-27T11:43:57Z`
+- **Consolidation Audit (`TASK-20261228-16D`, `2026-12-28`):** `60/60` closed (`40 CLOSED_VERIFIED`, `7 CLOSED_NEGATIVE_RESULT`, `13 CLAIM_WITHDRAWN`, `0 OPEN`, `0 PENDING_GPU`, `0 REOPENED`); `60/60` non-empty Reviewer evidence paths verified on disk; both ledger copies byte-identical.
 - **Status Governance:** Implementer may set ONLY `OPEN`, `READY_FOR_REVIEW`, `PENDING_GPU`, or `BLOCKED`. ONLY the independent reviewer sets `CLOSED_VERIFIED`, `CLOSED_NEGATIVE_RESULT`, `CLAIM_WITHDRAWN`, or `REOPENED`.
 
 | ID | Sev | Category | Status | Root Cause (`df11903`) | Files Changed | Regression Test | Evidence Class | n | Raw Evidence Path | Reviewer Verdict |
