@@ -65,3 +65,31 @@
 - Candidates are serialized to distinct `checkpoint_genk/` directories (`model-base-*.safetensors` byte-identical; only `model-deltas-*.safetensors` updated) and cold-reloaded into a fresh `CorticalSubstrate`.
 - Exact per-item paired `(y_incumbent[i], y_genk[i])` evaluated on `Select (seed=2028, n >= 200)`: promote ONLY if exact one-sided McNemar binomial test passes $\alpha = 0.05$ with Holm-Bonferroni correction across all candidates tried AND `H_select` perplexity is non-degraded relative to BOTH incumbent and `Gen-0` (with immediate in-step abort + on-disk rollback if `H_select` perplexity rises `> 5%` above `Gen-0` or `approx_kl > 0.05`).
 - If nothing is promoted, `Gen-N` is `Gen-0` and `VAULT_V2-B` is NOT re-run.
+
+---
+
+## Dated Amendment `2026-12-27` — Grader Remediation, `GRADER_ERROR` Exclusion Rule & S2 Seed Correction (Pre-Regrade)
+
+- **Frozen Ring-0 Grader Commit:** `f522cda213678b5d6b1d5753d31da080dfc54569` (`src/armstrong/rsi/ring0_evaluator.py` SHA-256 `e6f705666d2303b1efb447ac68dc3a51b63a0950a9b456dc81a660fcdb5e8289`; resealed in `artifacts/ring0_sha256_manifest.json` and `artifacts/provenance/ring0_reseal_v111_step2.json`).
+- **Scope & Timing:** Committed **before** decrypting or regrading any of the three saved `VAULT_V2-A` encrypted transcripts (`parent`, `winner`, `random_4101`). `VAULT_V2-B` remains completely sealed and untouched; no new completions are generated on `VAULT_V2-A`.
+- **1. Unified Ring-0 Grader Fixes (`2.3`, `3.1`):**
+  1. Final-answer extraction unwraps Markdown emphasis, backticks, display math (`$$...$$`, `\[...\]`), and `\boxed{...}` (`**FINAL_ANSWER:** 42`, `FINAL_ANSWER: **42**`, `$$42$$`, `\boxed{42}` all yield `42`).
+  2. Multi-block code extraction selects the code block whose AST defines the required entry point (falling back to function/class-defining blocks) and accepts `python3` fences.
+  3. Code unit tests are written to a temporary file (`$WORK/test_file.py`) inside a fresh per-item directory rather than passed as a single CLI argument (eliminating the 128 KiB `ARG_MAX` failure).
+  4. Code passes only if the harness prints a random per-run sentinel token (popped from `os.environ` before candidate execution) after all tests succeed; `sys.exit(0)` and `os._exit(0)` cannot pass.
+  5. BigCodeBench items execute in a dedicated pinned Python 3.10.22 environment (`ARMSTRONG_BCB_PY310_PYTHON`, 168 packages from BigCodeBench `requirements-eval.txt`, 70/70 top-level imports verified inside `bwrap`).
+  6. All model code executes exclusively inside a `bwrap` sandbox hiding `/home`, `/mnt`, `/tmp`, `/run`, network (`--unshare-all`), and host environment secrets (`--clearenv`), with a 60 s wall-clock timeout, physical RSS watchdog (`4 GiB`), `RLIMIT_AS = 16 GiB`, single-threaded BLAS, and a strict AST-whitelisted SymPy math parser (zero `eval` / `sympy.sympify`, exact rational equality without float tolerance for distinct exact rationals). Split graders in `scripts/34` and `scripts/35` were removed in favor of this single shared Ring-0 grader.
+- **2. Pre-Regrade Public Validation (`artifacts/provenance/grader_v111_public_validation.json`):**
+  - Hand-formatted math (`n=60`): `60/60` (`100.0%`) reference pass, `0/60` (`0.0%`) matched wrong pass.
+  - Hand-formatted fact (`n=60`): `60/60` (`100.0%`) reference pass, `0/60` (`0.0%`) matched wrong pass.
+  - Public `HumanEval+` (`n=164`): `163/164` (`99.39%`) reference pass, `0/30` wrong pass (only failure is upstream `evalplus/humanevalplus` test typo in `HumanEval/32`: `_poly(*candidate(*inp), inp)`).
+  - Public `MBPP+` (`n=378`): `378/378` (`100.0%`) reference pass, `0/30` wrong pass.
+  - Public `BigCodeBench v0.1.4` (`n=1,140`): `1,131/1,135` (`99.65%`) non-excluded reference pass, `0/30` wrong pass. Offline/internet-dependent items excluded strictly from reference-solution sandbox telemetry: `BigCodeBench/101`, `BigCodeBench/314`, `BigCodeBench/590`, `BigCodeBench/1005`, `BigCodeBench/1012` (DNS resolution under `--unshare-all`), plus `BigCodeBench/176` (reverse DNS lookup of `8.8.4.4`; 3 remaining items `461`, `1040`, `1104` timed out at 60 s).
+- **3. `GRADER_ERROR` Exclusion Protocol for `VAULT_V2-A` Regrade:**
+  - Any `GRADER_ERROR` exclusion is decided **before** reading any model transcript, strictly from each vault item's metadata and reference solution via `decide_item_grader_exclusion` inside the `bwrap` sandbox (never from what a model imported or generated).
+  - The exact same excluded item set is dropped across all three arms (`parent`, `winner`, `random_4101`). Any other failed import in model output is graded incorrect.
+  - Regraded scores are reported side by side with the prior unreliable scores (`32.5%`, `28.75%`, `9.06%`, `88.46%` retention), broken out separately by domain (`fact`, `code`, `math`) with truncated-response counts per arm and domain.
+- **4. S2 Paired Bootstrap Seed Correction:**
+  - `scripts/34_run_phase6_audit_pod.py` previously hard-coded `seed=2027` in `paired_bootstrap_mean_diff_ci` instead of the pre-registered `seed=20261227`. This amendment records the correction to `seed=20261227` (`B=10,000`) for the `VAULT_V2-A` regrade and all subsequent S2 computations.
+- **5. Vault One-Shot Keying (`4.7`):**
+  - One-shot `VAULT_V2` usage tracking is keyed strictly on `SHA256(vault_partition_sha256 : weights_digest : mask_hash)` rather than directory names, labels, or runtime profiles. The three already-run `VAULT_V2-A` arms are backfilled under this key so they remain blocked on `VAULT_V2-A` without blocking the unpruned parent reference on `VAULT_V2-B`.
