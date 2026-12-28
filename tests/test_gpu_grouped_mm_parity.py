@@ -1,46 +1,104 @@
-"""GPU-tier MoE grouped_mm dispatch parity tests (Audit Issue 7.4 GPU tier).
+"""Project Armstrong MoE `grouped_mm` parity tests (Audit Issue 7.4).
 
-Skipped on CPU hosts and explicitly reported by tests/conftest.py as UNTESTED_NO_CUDA.
-Executed in Phase 6A via `pytest -m gpu -v` before downloading 35.952B weights.
+Compares the project's OWN `ChapSaliencyProfiler._compute_active_expert_swiglu_norms_grouped_mm`
+against an independent per-expert SwiGLU reference loop on both CPU and CUDA BF16.
+The CUDA test is marked `@pytest.mark.gpu` and reported as `UNTESTED_NO_CUDA` on CPU hosts
+(Issue 7.4 remains PENDING_GPU until run on a CUDA GPU).
 """
 from __future__ import annotations
 
 import pytest
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
+
+from armstrong.cortex.chap_surgery import ChapSaliencyProfiler, _get_grouped_mm_fn
+
+
+class _Mini3DExperts(nn.Module):
+    def __init__(self, num_experts: int, hidden_dim: int, inter_dim: int, dtype: torch.dtype, device: torch.device) -> None:
+        super().__init__()
+        gen = torch.Generator(device="cpu").manual_seed(2027)
+        self.gate_up_proj = nn.Parameter(
+            (torch.randn((num_experts, 2 * inter_dim, hidden_dim), generator=gen) * 0.05).to(device=device, dtype=dtype)
+        )
+        self.down_proj = nn.Parameter(
+            (torch.randn((num_experts, hidden_dim, inter_dim), generator=gen) * 0.05).to(device=device, dtype=dtype)
+        )
+        self.act_fn = F.silu
+
+
+class _MiniMoeBlock(nn.Module):
+    def __init__(self, num_experts: int, hidden_dim: int, inter_dim: int, dtype: torch.dtype, device: torch.device) -> None:
+        super().__init__()
+        self.experts = _Mini3DExperts(num_experts, hidden_dim, inter_dim, dtype=dtype, device=device)
+
+
+def _independent_per_expert_swiglu_norms(
+    moe_block: _MiniMoeBlock,
+    hidden_flat: torch.Tensor,
+    topk_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Independent per-expert FP32 reference loop (zero calls to grouped_mm)."""
+    h_f = hidden_flat.detach().float()
+    gu_w = moe_block.experts.gate_up_proj.detach().float()  # [E, 2I, H]
+    dn_w = moe_block.experts.down_proj.detach().float()     # [E, H, I]
+    n_tok, top_k = topk_indices.shape
+    ref = torch.zeros((n_tok, top_k), device=h_f.device, dtype=torch.float32)
+    for t in range(n_tok):
+        x = h_f[t : t + 1]
+        for k in range(top_k):
+            e = int(topk_indices[t, k].item())
+            gu = F.linear(x, gu_w[e])
+            gate, up = gu.chunk(2, dim=-1)
+            mid = F.silu(gate) * up
+            y = F.linear(mid, dn_w[e])
+            ref[t, k] = y.norm(dim=-1).item()
+    return ref
+
+
+def test_cpu_chap_grouped_mm_matches_independent_per_expert_loop() -> None:
+    """CPU parity check of `ChapSaliencyProfiler._compute_active_expert_swiglu_norms_grouped_mm`."""
+    if _get_grouped_mm_fn() is None:
+        pytest.skip("PyTorch grouped_mm unavailable in this build")
+
+    device = torch.device("cpu")
+    moe = _MiniMoeBlock(num_experts=6, hidden_dim=32, inter_dim=16, dtype=torch.float32, device=device)
+    gen = torch.Generator(device="cpu").manual_seed(2027)
+    x = torch.randn((24, 32), generator=gen, dtype=torch.float32)
+    topk = torch.randint(0, 6, (24, 2), generator=gen, dtype=torch.long)
+
+    norms_gmm, _meta = ChapSaliencyProfiler._compute_active_expert_swiglu_norms_grouped_mm(moe, x, topk)
+    norms_ref = _independent_per_expert_swiglu_norms(moe, x, topk)
+
+    assert torch.isfinite(norms_gmm).all()
+    max_abs = float((norms_gmm.float() - norms_ref).abs().max().item())
+    assert max_abs <= 1e-4, f"CPU grouped_mm diverged from per-expert loop: max_abs={max_abs}"
 
 
 @pytest.mark.gpu
 def test_gpu_bf16_grouped_mm_moe_dispatch_parity() -> None:
-    """Verify torch >= 2.9 GPU BF16 torch._grouped_mm matches FP32 per-expert reference."""
+    """Verify project's own `ChapSaliencyProfiler._compute_active_expert_swiglu_norms_grouped_mm`
+    on CUDA BF16 matches the independent per-expert FP32 loop (Issue 7.4 GPU tier).
+    """
     if not torch.cuda.is_available():
         pytest.skip("UNTESTED_NO_CUDA: requires active CUDA GPU")
 
     major, minor = (int(x) for x in torch.__version__.split("+")[0].split(".")[:2])
-    assert (major, minor) >= (2, 9), f"Phase 6 requires torch >= 2.9 for A100/H100 _grouped_mm, got {torch.__version__}"
-    assert hasattr(torch, "_grouped_mm"), "torch._grouped_mm unavailable in installed PyTorch build"
+    assert (major, minor) >= (2, 9), f"Requires torch >= 2.9 for CUDA _grouped_mm, got {torch.__version__}"
+    assert _get_grouped_mm_fn() is not None, "torch._grouped_mm unavailable in installed PyTorch build"
 
-    gen = torch.Generator(device="cuda").manual_seed(2027)
-    num_experts = 4
-    counts = [16, 16, 16, 16]
-    total_tokens = sum(counts)
-    in_dim, out_dim = 128, 64
+    device = torch.device("cuda")
+    moe = _MiniMoeBlock(num_experts=8, hidden_dim=128, inter_dim=64, dtype=torch.bfloat16, device=device)
+    gen = torch.Generator(device="cpu").manual_seed(2027)
+    x = torch.randn((64, 128), generator=gen, dtype=torch.float32).to(device=device, dtype=torch.bfloat16)
+    topk = torch.randint(0, 8, (64, 2), generator=gen, dtype=torch.long).to(device=device)
 
-    x_fp32 = torch.randn((total_tokens, in_dim), device="cuda", dtype=torch.float32, generator=gen)
-    w_fp32 = torch.randn((num_experts, in_dim, out_dim), device="cuda", dtype=torch.float32, generator=gen) * 0.05
+    norms_gmm, _meta = ChapSaliencyProfiler._compute_active_expert_swiglu_norms_grouped_mm(moe, x, topk)
+    norms_ref = _independent_per_expert_swiglu_norms(moe, x, topk)
 
-    offs = torch.tensor([16, 32, 48, 64], device="cuda", dtype=torch.int32)
-    out_grouped = torch._grouped_mm(x_fp32.to(torch.bfloat16), w_fp32.to(torch.bfloat16), offs=offs).float()
-
-    ref_chunks = []
-    start = 0
-    for e_idx, cnt in enumerate(counts):
-        ref_chunks.append(x_fp32[start : start + cnt] @ w_fp32[e_idx])
-        start += cnt
-    out_ref = torch.cat(ref_chunks, dim=0)
-
-    assert torch.isfinite(out_grouped).all(), "Non-finite output from torch._grouped_mm"
-    max_abs_diff = float((out_grouped - out_ref).abs().max().item())
-    cos_sim = float(F.cosine_similarity(out_grouped.flatten().unsqueeze(0), out_ref.flatten().unsqueeze(0)).item())
-    assert max_abs_diff <= 5e-2, f"BF16 grouped_mm max_abs_diff too high: {max_abs_diff}"
-    assert cos_sim >= 0.999, f"BF16 grouped_mm cosine similarity too low: {cos_sim}"
+    assert torch.isfinite(norms_gmm).all(), "Non-finite output from project grouped_mm path"
+    max_abs_diff = float((norms_gmm.float() - norms_ref).abs().max().item())
+    cos_sim = float(F.cosine_similarity(norms_gmm.float().flatten().unsqueeze(0), norms_ref.flatten().unsqueeze(0)).item())
+    assert max_abs_diff <= 5e-2, f"CUDA BF16 project grouped_mm max_abs_diff too high: {max_abs_diff}"
+    assert cos_sim >= 0.999, f"CUDA BF16 project grouped_mm cosine similarity too low: {cos_sim}"

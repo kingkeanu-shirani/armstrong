@@ -32,39 +32,73 @@ class NociceptiveAlarm:
 
 
 def compute_router_weights_sha256(model_or_substrate: Any) -> str:
-    """Computes a deterministic SHA-256 over all MoE router gate weights (or ghost router weights)."""
+    """Computes a canonical deterministic SHA-256 over all MoE router gate weights.
+
+    Accepts a `CorticalSubstrate`, `nn.Module`, `Mapping[int|str, Tensor]`, 3D `[L, E, H]`
+    `Tensor`, or path to a `ghost_receptors.safetensors` file.
+    """
+    import re as _re
+
     h = hashlib.sha256()
     tensors: List[Tuple[int, torch.Tensor]] = []
 
-    ghost_rw = getattr(model_or_substrate, "ghost_router_weights", None)
-    if isinstance(ghost_rw, dict) and ghost_rw:
-        for l_idx in sorted(int(k) for k in ghost_rw.keys()):
-            t = ghost_rw[l_idx]
-            if isinstance(t, torch.Tensor):
-                tensors.append((l_idx, t))
+    if isinstance(model_or_substrate, (str, Path)):
+        from safetensors import safe_open
 
-    if not tensors and hasattr(model_or_substrate, "discover_moe_blocks"):
-        for l_idx, _mlp, gate in model_or_substrate.discover_moe_blocks():
-            w = getattr(gate, "weight", None)
-            if isinstance(w, torch.Tensor):
-                tensors.append((int(l_idx), w))
+        p = Path(model_or_substrate)
+        if not p.is_file():
+            raise FileNotFoundError(f"Ghost router weights file not found: {p}")
+        with safe_open(str(p), framework="pt", device="cpu") as sf:
+            for k in sf.keys():
+                m = _re.match(r"^(?:layer_)?(\d+)(?:\..+)?$", str(k))
+                if m:
+                    tensors.append((int(m.group(1)), sf.get_tensor(k)))
+    elif isinstance(model_or_substrate, torch.Tensor):
+        if model_or_substrate.ndim != 3:
+            raise ValueError(
+                f"Expected router weight tensor [num_layers, num_experts, hidden_size], got {tuple(model_or_substrate.shape)}."
+            )
+        for l_idx in range(model_or_substrate.shape[0]):
+            tensors.append((l_idx, model_or_substrate[l_idx]))
+    elif isinstance(model_or_substrate, Mapping):
+        for k, v in model_or_substrate.items():
+            if not isinstance(v, torch.Tensor):
+                continue
+            if isinstance(k, int):
+                tensors.append((k, v))
+            elif isinstance(k, str):
+                m = _re.match(r"^(?:layer_)?(\d+)(?:\..+)?$", k)
+                if m:
+                    tensors.append((int(m.group(1)), v))
+    else:
+        ghost_rw = getattr(model_or_substrate, "ghost_router_weights", None)
+        if isinstance(ghost_rw, dict) and ghost_rw:
+            for l_idx in sorted(int(k) for k in ghost_rw.keys()):
+                t = ghost_rw[l_idx]
+                if isinstance(t, torch.Tensor):
+                    tensors.append((l_idx, t))
 
-    if not tensors and hasattr(model_or_substrate, "named_parameters"):
-        for name, p in sorted(model_or_substrate.named_parameters()):
-            low = name.lower()
-            if (".mlp.gate.weight" in low or low.endswith(".gate.weight")) and p.ndim == 2:
-                h.update(name.encode("utf-8"))
-                h.update(str(tuple(p.shape)).encode("utf-8"))
-                h.update(p.detach().cpu().float().contiguous().numpy().tobytes())
-        return h.hexdigest()
+        if not tensors and hasattr(model_or_substrate, "discover_moe_blocks"):
+            for l_idx, _mlp, gate in model_or_substrate.discover_moe_blocks():
+                w = getattr(gate, "weight", None)
+                if isinstance(w, torch.Tensor):
+                    tensors.append((int(l_idx), w))
+
+        if not tensors and hasattr(model_or_substrate, "named_parameters"):
+            for name, p in sorted(model_or_substrate.named_parameters()):
+                low = name.lower()
+                if (".mlp.gate.weight" in low or low.endswith(".gate.weight")) and p.ndim == 2:
+                    m = _re.search(r"layers\.(\d+)\.", name)
+                    if m:
+                        tensors.append((int(m.group(1)), p))
 
     if not tensors:
         raise ValueError("Cannot compute router_weights_sha256: no MoE router gate tensors found.")
 
     for l_idx, w in sorted(tensors, key=lambda kv: kv[0]):
-        h.update(f"layer_{l_idx}:".encode("utf-8"))
-        h.update(str(tuple(w.shape)).encode("utf-8"))
-        h.update(w.detach().cpu().float().contiguous().numpy().tobytes())
+        t = w.detach().cpu().to(torch.float32).contiguous()
+        h.update(f"layer_{l_idx}:{tuple(t.shape)}:".encode("utf-8"))
+        h.update(t.numpy().tobytes())
     return h.hexdigest()
 
 

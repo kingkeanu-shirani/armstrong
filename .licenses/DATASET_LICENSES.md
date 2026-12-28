@@ -10,4 +10,8 @@
 | `Salesforce/wikitext` (`wikitext-103-raw-v1`) | `train` (calibration/retrieval corpus); disjoint passages for `H_select`/`H_test` | `CC-BY-SA-3.0` | Independent retrieval corpus decoupled from question generation. |
 | `OpenAssistant/oasst1` | `train` (multi-turn dialogue stratification) | `Apache-2.0` | Permissive dialogue split. |
 | `SimpleQA` / `mandarjoshi/trivia_qa` | Evaluation-only (VAULT_V2, strictly excluding 750 legacy CHAP SimpleQA IDs) | `MIT` / `Apache-2.0` | Legacy overlap purged; untouched rows only. |
+| `bigcode/bigcodebench` (`v0.1.4`) | Evaluation-only (VAULT_V2 & public grader validation) | `Apache-2.0` | Code synthesis tasks executed inside offline `bwrap` Python 3.10 sandbox. |
+| `DigitalLearningGmbH/MATH-lighteval` | `train` (calibration/Wake/Screen/Select); `test` (VAULT_V2 only) | `MIT` | Competition math problems; train and test splits kept strictly disjoint. |
+| `google-research-datasets/nq_open` | `train` (calibration/Wake/Screen/Select); `validation` (VAULT_V2 only) | `Apache-2.0` / `CC-BY-SA-3.0` | Open-domain QA derived from Natural Questions (dataset wrapper Apache-2.0; Wikipedia text CC-BY-SA-3.0). |
+| `papluca/language-identification` | `train` (multilingual calibration/Select/Test stratification) | `ODC-BY` / upstream dataset terms | Multilingual text stratification (upstream source attributions preserved; non-VAULT calibration & perplexity splits). |
 | Procedural geometric/chart image-text pairs | Local deterministic multimodal ViT+LM calibration | `CC0-1.0` | Generated deterministically via numpy/PIL. |

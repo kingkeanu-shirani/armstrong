@@ -144,7 +144,7 @@ def _inspect_candidate_model_dir(cand_dir: Path) -> Optional[Dict[str, Any]]:
 
 @dataclass
 class LocalAnchorProbe:
-    """Result of probing local caches for pretrained Qwen3 / Qwen3.5 anchor weights."""
+    """Result of probing local caches for pretrained Qwen3 / Qwen3.6 anchor weights."""
 
     selected_mode: str
     selected_path: Optional[str]
@@ -167,7 +167,7 @@ def probe_local_pretrained_anchors(
 ) -> LocalAnchorProbe:
     """
     Probes local Hugging Face / WSL2 / project checkpoint directories for complete
-    cached pretrained Qwen3 / Qwen3.5 causal or MoE anchors without any network access.
+    cached pretrained Qwen3 / Qwen3.6 causal or MoE anchors without any network access.
     """
     base_root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[3]
     cuda_status = _probe_cuda_status()

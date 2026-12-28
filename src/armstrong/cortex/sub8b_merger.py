@@ -1,9 +1,8 @@
 """
 Project Armstrong — Sub-8B Physical Parameter Structural Merger (Flaw #3 Fix).
 
-Re-architects compaction from bit-packed 22B weights to a true ``< 8.0B`` physical
-parameter model (target ``<= 7.60B`` total ``sum(p.numel())``, ``<= 2.30 GiB``
-projected Option-A ``uint8`` footprint) via three mathematically principled stages:
+Re-architects compaction into a Sub-8B structural merger (analytical projections only;
+physical size is verified solely via header-derived `.safetensors` inspection) via three stages:
 
   - **Stage A — REAP Saliency Pruning** (arXiv:2510.13999):
     Scores routed experts via router-weighted activation norm
@@ -30,7 +29,9 @@ super experts, GDN/Attn backbones, ViT, and ``NEXTN`` MTP heads.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import json
 import math
+import struct
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
@@ -60,7 +61,7 @@ from armstrong.cortex.ridge_compensation import (
 )
 from armstrong.cortex.substrate import CorticalSubstrate
 
-# Exact 40-layer Qwen3.5-35B-A3B (`beyblado5/armstrong-18b-a3b-brodmann-v070-rsi`)
+# 40-layer Qwen/Qwen3.6-35B-A3B architecture constants (upstream HF class Qwen3_5MoeForConditionalGeneration)
 # physical parameter counts verified from BF16 shard bytes / 2.
 Q35_40L_HIDDEN_SIZE: int = 2048
 Q35_40L_MOE_INTERMEDIATE: int = 512
@@ -95,26 +96,31 @@ def lowrank_delta_params_per_expert(hidden_size: int, intermediate_size: int, ra
 
 @dataclass
 class Sub8BBudgetConfig:
-    """40-layer Qwen3.5 structural compaction plan targeting ``<= 7.60B`` params & ``<= 2.30 GiB``."""
+    """Analytical 40-layer Qwen3.6-35B-A3B projection config (Issues 5.1, 5.2, 5.7).
+
+    Defaults reflect full intact Vision Tower (`vit_keep_fraction=1.0`), full 256-expert
+    MTP (`mtp_retained_experts=256`), and honest 16-bit BF16 delta pricing (`routed_delta_bpw=16.0`).
+    This formula is an analytical projection only and is NEVER a pass gate.
+    """
 
     active_experts_after_reap: int = 2560
     submoe_bases_per_layer: int = 32
     submoe_delta_rank: int = 24
     csmoe_shared_meta_per_gdn_triplet: int = 16
     csmoe_adapter_rank: int = 16
-    mtp_retained_experts: int = 48
-    vit_keep_fraction: float = 0.5  # 1.0 full ViT (0.447B), 0.5 factorized (0.223B), 0.0 text-only
-    routed_basis_bpw: float = 1.725  # ternary + FP16 group-128 scales
-    routed_delta_bpw: float = 4.125  # INT4 + FP16 group-128 scales
-    mixer_bpw: float = 4.125
+    mtp_retained_experts: int = 256
+    vit_keep_fraction: float = 1.0  # Full 0.447B Vision Tower by default (Issue 5.1)
+    routed_basis_bpw: float = 4.125  # INT4 + FP16 group-128 scales
+    routed_delta_bpw: float = 16.0  # Unpacked BF16 deltas honestly priced at 16 bits (Issue 5.2)
+    mixer_bpw: float = 8.125
     embed_lm_head_bpw: float = 4.125
     shared_expert_bpw: float = 8.125
-    vit_bpw: float = 4.125
-    mtp_routed_bpw: float = 1.725
+    vit_bpw: float = 8.125
+    mtp_routed_bpw: float = 4.125
     protected_bf16_bpw: float = 16.0
     hard_param_ceiling: int = 7_600_000_000
     max_routed_param_ceiling: int = 4_500_000_000
-    max_packed_gib: float = 2.30
+    max_packed_gib: float = 5.12  # ~5.50 GB decimal ceiling for physical checkpoints
     # Tying the Loop (arXiv:2606.16825) & MoRE (arXiv:2609.18176) structural guards
     untied_prelude_layers: int = 2
     untied_coda_layers: int = 2
@@ -218,7 +224,7 @@ class PreRouterDepthEmbedding(nn.Module):
 
 
 def compute_sub8b_parameter_budget(cfg: Optional[Sub8BBudgetConfig] = None) -> Dict[str, Any]:
-    """Computes exact 40L physical parameter counts and Option-A ``uint8`` disk bytes."""
+    """Analytical 40L parameter and byte projection (NEVER a pass gate; Issues 5.1, 5.2, 5.7)."""
     c = cfg if cfg is not None else Sub8BBudgetConfig()
     h, inter = Q35_40L_HIDDEN_SIZE, Q35_40L_MOE_INTERMEDIATE
     p_exp = Q35_40L_PARAMS_PER_EXPERT
@@ -365,6 +371,9 @@ def compute_sub8b_parameter_budget(cfg: Optional[Sub8BBudgetConfig] = None) -> D
     gb_dec = total_bytes / 1e9
 
     return {
+        "evidence_class": "projection",
+        "is_analytical_projection_only": True,
+        "is_pass_gate": False,
         "non_routed_lm_backbone_params": non_routed_lm,
         "mtp_compressed_params": mtp_routed_p + mtp_other_p,
         "vit_params": vit_p,
@@ -389,13 +398,12 @@ def compute_sub8b_parameter_budget(cfg: Optional[Sub8BBudgetConfig] = None) -> D
         "total_physical_params": total_physical_p,
         "total_physical_params_b": round(total_physical_p / 1e9, 4),
         "routed_params_b": round(total_routed_p / 1e9, 4),
-        "routed_under_4p5b": total_routed_p <= c.max_routed_param_ceiling,
-        "total_under_7p6b": total_physical_p <= c.hard_param_ceiling,
-        "total_under_8p0b": total_physical_p < 8_000_000_000,
+        "routed_delta_bpw_assumed": float(c.routed_delta_bpw),
+        "vit_keep_fraction_assumed": float(c.vit_keep_fraction),
+        "mtp_retained_experts_assumed": int(c.mtp_retained_experts),
         "projected_option_a_bytes": int(round(total_bytes)),
         "projected_option_a_gib": round(gib, 4),
         "projected_option_a_gb_decimal": round(gb_dec, 4),
-        "fits_2p3_gib_guard": gib <= c.max_packed_gib,
         "delta_params_ratio_vs_full_expert": round(delta_p_base / float(p_exp), 5),
         "adapter_params_ratio_vs_full_expert": round(adapter_p_per_slot / float(p_exp), 5),
         "byte_breakdown_gib": {
@@ -1191,11 +1199,7 @@ class Sub8BStructuralMerger:
         red_pct = ((live_before - live_after) / max(live_before, 1)) * 100.0
 
         passed = (
-            bool(budget_40l["total_under_7p6b"])
-            and bool(budget_40l["total_under_8p0b"])
-            and bool(budget_40l["routed_under_4p5b"])
-            and bool(budget_40l["fits_2p3_gib_guard"])
-            and sub_kl < hc_kl
+            sub_kl < hc_kl
             and sub_mse < hc_mse
             and ghost_ok
             and shared_ok
@@ -2212,35 +2216,111 @@ class Sub8BStructuralMerger:
 
 
 def build_40l_physical_shard_manifest(cfg: Optional[Sub8BBudgetConfig] = None) -> Dict[str, Any]:
-    """
-    Constructs an exact 40-layer Qwen3.5-35B-A3B physical shard manifest proving
-    shard-level parameter sums stay strictly ``<= 7.60B`` (``< 8.0B``) and ``<= 2.30 GiB``
-    Option-A ``uint8`` disk bytes with ``2 + 2`` untied prelude/coda and ``r=32`` deep deltas.
-    """
+    """Constructs an analytical 40-layer Qwen3.6-35B-A3B projection shard manifest (NEVER a pass gate)."""
     c = cfg if cfg is not None else Sub8BBudgetConfig()
     b = compute_sub8b_parameter_budget(c)
     shards = [
         {"shard": "model-00001-of-00004.safetensors", "group": "non_routed_lm_backbone_and_depth_emb", "params": int(b["non_routed_lm_backbone_params"] + b["depth_embedding_params"])},
         {"shard": "model-00002-of-00004.safetensors", "group": "routed_submoe_and_csmoe_shared_bases", "params": int(b["routed_basis_params"])},
         {"shard": "model-00003-of-00004.safetensors", "group": "routed_submoe_deltas_and_csmoe_adapters", "params": int(b["routed_submoe_delta_params"] + b["routed_csmoe_adapter_params"])},
-        {"shard": "model-00004-of-00004.safetensors", "group": "mtp_compressed_and_factorized_vit", "params": int(b["mtp_compressed_params"] + b["vit_params"])},
+        {"shard": "model-00004-of-00004.safetensors", "group": "mtp_and_full_vit", "params": int(b["mtp_compressed_params"] + b["vit_params"])},
     ]
     total_manifest_params = sum(int(s["params"]) for s in shards)
     return {
         "schema": "armstrong_40l_sub8b_shard_manifest_v2_projection",
         "evidence_class": "projection",
         "is_analytical_projection_only": True,
+        "is_pass_gate": False,
         "shards": shards,
         "total_manifest_params": total_manifest_params,
         "total_manifest_params_b": round(total_manifest_params / 1e9, 4),
-        "under_7p6b": total_manifest_params <= c.hard_param_ceiling,
-        "under_8p0b": total_manifest_params < 8_000_000_000,
         "projected_option_a_gib": b["projected_option_a_gib"],
-        "fits_2p3_gib_guard": b["fits_2p3_gib_guard"],
+        "projected_option_a_gb_decimal": b["projected_option_a_gb_decimal"],
     }
 
 
-_DELTA_KEY_MARKERS = ("delta_a", "delta_b", "lora_a", "lora_b", "eora_", ".adapter_")
+_DELTA_KEY_MARKERS = (
+    "gu_da",
+    "gu_db",
+    "dn_da",
+    "dn_db",
+    "_ad_a",
+    "_ad_b",
+    "delta_a",
+    "delta_b",
+    "lora_a",
+    "lora_b",
+    "eora_",
+    ".adapter_",
+)
+
+_SAFETENSORS_DTYPE_BITS: Dict[str, int] = {
+    "BOOL": 8,
+    "U8": 8,
+    "I8": 8,
+    "F8_E4M3": 8,
+    "F8_E5M2": 8,
+    "U16": 16,
+    "I16": 16,
+    "F16": 16,
+    "BF16": 16,
+    "U32": 32,
+    "I32": 32,
+    "F32": 32,
+    "U64": 64,
+    "I64": 64,
+    "F64": 64,
+}
+
+_EXTRA_WEIGHT_SUFFIXES = (".bin", ".pt", ".pth", ".ckpt")
+
+
+def _parse_and_validate_safetensors_header(path: Path) -> Tuple[Dict[str, Any], int]:
+    """Reads a `.safetensors` header and strictly rejects truncated or malformed files."""
+    fsize = int(path.stat().st_size)
+    if fsize < 8:
+        raise ValueError(f"Truncated safetensors file (< 8 bytes): {path}")
+    with path.open("rb") as fh:
+        hdr_len = struct.unpack("<Q", fh.read(8))[0]
+        if hdr_len == 0 or 8 + hdr_len > fsize:
+            raise ValueError(
+                f"Truncated safetensors header in {path}: header_len={hdr_len}, file_size={fsize}"
+            )
+        raw_hdr = fh.read(hdr_len)
+        if len(raw_hdr) != hdr_len:
+            raise ValueError(f"Truncated safetensors header read in {path}")
+    hdr = json.loads(raw_hdr.decode("utf-8"))
+    if not isinstance(hdr, dict):
+        raise ValueError(f"Invalid safetensors header JSON in {path}")
+    data_region_bytes = fsize - (8 + hdr_len)
+    for k, meta in hdr.items():
+        if k == "__metadata__":
+            continue
+        if not isinstance(meta, Mapping):
+            raise ValueError(f"Malformed tensor entry {k!r} in {path}")
+        dtype_s = str(meta.get("dtype", "")).upper()
+        if dtype_s not in _SAFETENSORS_DTYPE_BITS:
+            raise ValueError(f"Unknown safetensors dtype {dtype_s!r} for {k!r} in {path}")
+        offsets = meta.get("data_offsets")
+        if not isinstance(offsets, (list, tuple)) or len(offsets) != 2:
+            raise ValueError(f"Missing data_offsets for {k!r} in {path}")
+        start_off, end_off = int(offsets[0]), int(offsets[1])
+        shape = [int(d) for d in meta.get("shape", [])]
+        numel = 1
+        for d in shape:
+            numel *= d
+        expected_bytes = numel * (_SAFETENSORS_DTYPE_BITS[dtype_s] // 8)
+        if start_off < 0 or end_off < start_off or end_off > data_region_bytes:
+            raise ValueError(
+                f"Truncated safetensors tensor {k!r} in {path}: offsets=[{start_off}, {end_off}] "
+                f"exceeds data region {data_region_bytes} bytes."
+            )
+        if (end_off - start_off) != expected_bytes:
+            raise ValueError(
+                f"Corrupted safetensors tensor {k!r} in {path}: offset span {end_off - start_off} "
+                f"!= expected {expected_bytes} bytes ({shape}, {dtype_s})."
+            )
+    return hdr, fsize
 
 
 def verify_exported_checkpoint_physical_budget(
@@ -2251,12 +2331,12 @@ def verify_exported_checkpoint_physical_budget(
     max_delta_params: int = 650_000_000,
     max_delta_bytes_decimal: int = 1_300_000_000,
 ) -> Dict[str, Any]:
-    """Audit an exported checkpoint strictly from on-disk .safetensors headers and file sizes (Issues 5.1, 5.2, 5.7, 6.5).
+    """Audit an exported checkpoint strictly from on-disk weight files (Issues 5.1, 5.2, 5.7, 6.5).
 
-    Prices unpacked BF16 low-rank deltas honestly at 16 bits/param, enforces that all delta
-    tensors reside exclusively in dedicated ``model-deltas-*.safetensors`` shard(s) separate
-    from frozen ``model-base-*.safetensors`` shards, and verifies total logical params
-    ``< 8.0B`` and total physical bytes ``<= 5.50 GB`` decimal.
+    - Recursively searches all subfolders (`rglob`) for every weight file (`.safetensors`, `.bin`, `.pt`, `.pth`, `.ckpt`).
+    - Rejects truncated `.safetensors` files (header & tensor `data_offsets` bounds checked) and 0-byte weight files.
+    - Reads bit width directly from each tensor's actual dtype (never hard-coded).
+    - Recognizes all merger delta names (`gu_da`, `gu_db`, `dn_da`, `dn_db`, `_ad_a`, `_ad_b`, `delta_a`, `delta_b`, `lora_a`, `lora_b`, `eora_`, `.adapter_`).
     """
     from pathlib import Path
     import json
@@ -2265,22 +2345,28 @@ def verify_exported_checkpoint_physical_budget(
     root = Path(ckpt_dir)
     if not root.is_dir():
         raise FileNotFoundError(f"Checkpoint directory not found: {root}")
-    shard_paths = sorted(root.glob("*.safetensors"))
-    if not shard_paths:
-        raise FileNotFoundError(f"No .safetensors files found in {root}")
+    shard_paths = sorted(p for p in root.rglob("*.safetensors") if p.is_file())
+    extra_weight_paths = sorted(
+        p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in _EXTRA_WEIGHT_SUFFIXES
+    )
+    if not shard_paths and not extra_weight_paths:
+        raise FileNotFoundError(f"No weight files (.safetensors/.bin/.pt) found under {root}")
 
     total_disk_bytes = 0
     total_logical_params = 0
     delta_logical_params = 0
     delta_disk_bytes = 0
+    delta_tensor_bits_total = 0
     base_disk_bytes = 0
     ghost_disk_bytes = 0
+    extra_weight_bytes = 0
     deltas_in_base_violations: List[str] = []
     non_bf16_delta_violations: List[str] = []
     shard_summaries: List[Dict[str, Any]] = []
 
     for sp in shard_paths:
-        fsize = int(sp.stat().st_size)
+        rel_name = sp.relative_to(root).as_posix()
+        hdr, fsize = _parse_and_validate_safetensors_header(sp)
         total_disk_bytes += fsize
         is_delta_shard = sp.name.startswith("model-deltas-")
         is_ghost_shard = sp.name == "ghost_receptors.safetensors"
@@ -2291,43 +2377,91 @@ def verify_exported_checkpoint_physical_budget(
         else:
             base_disk_bytes += fsize
 
-        with sp.open("rb") as fh:
-            hdr_len = struct.unpack("<Q", fh.read(8))[0]
-            hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
-
         shard_logical = 0
         for k, meta in hdr.items():
             if k == "__metadata__":
                 continue
             shape = meta.get("shape", [])
-            dtype_s = str(meta.get("dtype", ""))
+            dtype_s = str(meta.get("dtype", "")).upper()
+            dtype_bits = _SAFETENSORS_DTYPE_BITS[dtype_s]
             numel = 1
             for d in shape:
                 numel *= int(d)
-            # Packed INT4 uint8 nibbles represent 2 logical parameters per stored byte
             k_low = k.lower()
             if dtype_s == "U8" and ("qweight" in k_low or "int4" in k_low):
                 logical_n = numel * 2
+                eff_bits = 4.0
+            elif dtype_s == "U8" and ("ternary" in k_low or k_low.endswith(".packed_trits")):
+                logical_n = numel * 5
+                eff_bits = 1.6
+            elif dtype_s == "U8" and ("int2" in k_low or k_low.endswith(".qweight_int2")):
+                logical_n = numel * 4
+                eff_bits = 2.0
             else:
                 logical_n = numel
+                eff_bits = float(dtype_bits)
             shard_logical += logical_n
             total_logical_params += logical_n
 
             is_delta_key = any(m in k_low for m in _DELTA_KEY_MARKERS)
             if is_delta_key or is_delta_shard:
                 delta_logical_params += logical_n
+                delta_tensor_bits_total += int(round(logical_n * eff_bits))
                 if not is_delta_shard:
-                    deltas_in_base_violations.append(f"{sp.name}:{k}")
+                    deltas_in_base_violations.append(f"{rel_name}:{k}")
                 if is_delta_key and dtype_s not in ("BF16", "F16", "F32"):
-                    non_bf16_delta_violations.append(f"{sp.name}:{k}:{dtype_s}")
+                    non_bf16_delta_violations.append(f"{rel_name}:{k}:{dtype_s}")
 
         shard_summaries.append({
-            "shard": sp.name,
+            "shard": rel_name,
             "disk_bytes": fsize,
             "logical_params": shard_logical,
             "is_delta_shard": is_delta_shard,
         })
 
+    for ep in extra_weight_paths:
+        rel_name = ep.relative_to(root).as_posix()
+        fsize = int(ep.stat().st_size)
+        if fsize <= 0:
+            raise ValueError(f"Truncated 0-byte weight file detected: {ep}")
+        total_disk_bytes += fsize
+        extra_weight_bytes += fsize
+        is_delta_bin = "delta" in ep.name.lower()
+        if is_delta_bin:
+            delta_disk_bytes += fsize
+        else:
+            base_disk_bytes += fsize
+        bin_logical = 0
+        try:
+            obj = torch.load(str(ep), map_location="cpu", weights_only=True)
+            if isinstance(obj, Mapping):
+                for tk, tv in obj.items():
+                    if isinstance(tv, torch.Tensor):
+                        n_el = int(tv.numel())
+                        bits = int(tv.element_size() * 8)
+                        bin_logical += n_el
+                        total_logical_params += n_el
+                        if is_delta_bin or any(m in str(tk).lower() for m in _DELTA_KEY_MARKERS):
+                            delta_logical_params += n_el
+                            delta_tensor_bits_total += n_el * bits
+                            if not is_delta_bin:
+                                deltas_in_base_violations.append(f"{rel_name}:{tk}")
+        except Exception:
+            # Even raw binary weight blobs still count against total_disk_bytes & conservative BF16 param floor
+            bin_logical = fsize // 2
+            total_logical_params += bin_logical
+        shard_summaries.append({
+            "shard": rel_name,
+            "disk_bytes": fsize,
+            "logical_params": bin_logical,
+            "is_delta_shard": is_delta_bin,
+        })
+
+    measured_delta_bpw = (
+        round(delta_tensor_bits_total / float(delta_logical_params), 4)
+        if delta_logical_params > 0
+        else 0.0
+    )
     under_8b = total_logical_params < int(max_logical_params)
     under_5p5gb = total_disk_bytes <= int(max_disk_bytes_decimal)
     deltas_separate = len(deltas_in_base_violations) == 0
@@ -2340,7 +2474,10 @@ def verify_exported_checkpoint_physical_budget(
         "header_derived": True,
         "evidence_class": "real_weights_cpu" if total_logical_params >= 100_000_000 else "random_mini",
         "checkpoint_dir": str(root),
-        "shard_count": len(shard_paths),
+        "shard_count": len(shard_paths) + len(extra_weight_paths),
+        "safetensors_count": len(shard_paths),
+        "extra_weight_file_count": len(extra_weight_paths),
+        "extra_weight_bytes_decimal": int(extra_weight_bytes),
         "total_logical_params": int(total_logical_params),
         "total_logical_params_b": round(total_logical_params / 1e9, 6),
         "total_disk_bytes_decimal": int(total_disk_bytes),
@@ -2350,7 +2487,8 @@ def verify_exported_checkpoint_physical_budget(
         "ghost_disk_bytes_decimal": int(ghost_disk_bytes),
         "delta_logical_params": int(delta_logical_params),
         "delta_disk_bytes_decimal": int(delta_disk_bytes),
-        "bf16_delta_bits_per_param": 16.0,
+        "delta_measured_bits_per_param": measured_delta_bpw,
+        "bf16_delta_bits_per_param": measured_delta_bpw,
         "under_8p0b_logical": under_8b,
         "under_5p50_gb_decimal": under_5p5gb,
         "deltas_separate_from_base": deltas_separate,

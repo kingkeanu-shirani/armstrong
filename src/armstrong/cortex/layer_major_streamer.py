@@ -82,14 +82,13 @@ def _run_routed_moe_token_grouped(
     collect_reap_stats: Optional[Dict[str, torch.Tensor]] = None,
     seq_len_for_reap: Optional[int] = None,
     seq_offset_for_reap: int = 0,
+    valid_token_mask_1d: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Exact Qwen3_5MoeSparseMoeBlock routed-expert execution with pre-topk -inf masking.
 
     Returns ``(routed_out [T, H], raw_router_logits [T, E])``.
-    When ``active_experts`` is provided and ``len(active_experts) < E_gate``:
-      - If ``gate_weight.shape[0] == E_full`` (runtime masking on 35.952B parent), sets
-        excised columns of ``router_logits`` to ``-inf`` BEFORE ``softmax`` and ``topk``
-        and renormalizes ``top_k`` weights (exact mathematical parity with physical slicing!).
+    When ``valid_token_mask_1d`` (`[T]` bool) is provided, padded tokens are skipped during
+    expert matmuls and NEVER contribute to REAP saliency accumulation.
     """
     num_tokens, hdim = int(h_2d.shape[0]), int(h_2d.shape[1])
     h_f = h_2d.to(dtype=compute_dtype)
@@ -108,10 +107,17 @@ def _run_routed_moe_token_grouped(
     top_w = top_w / top_w.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
     out = torch.zeros((num_tokens, hdim), dtype=compute_dtype)
-    # Token-grouped per-expert BLAS mm (only touches experts actually routed to >=1 token)
-    flat_tok = torch.arange(num_tokens, dtype=torch.long).unsqueeze(1).expand(-1, k_eff).reshape(-1)
-    flat_exp = top_idx.reshape(-1)
-    flat_w = top_w.reshape(-1)
+    if valid_token_mask_1d is not None:
+        valid_tok_ids = torch.nonzero(valid_token_mask_1d.reshape(-1), as_tuple=False).reshape(-1)
+        if valid_tok_ids.numel() == 0:
+            return out, raw_logits
+        flat_tok = valid_tok_ids.unsqueeze(1).expand(-1, k_eff).reshape(-1)
+        flat_exp = top_idx.index_select(0, valid_tok_ids).reshape(-1)
+        flat_w = top_w.index_select(0, valid_tok_ids).reshape(-1)
+    else:
+        flat_tok = torch.arange(num_tokens, dtype=torch.long).unsqueeze(1).expand(-1, k_eff).reshape(-1)
+        flat_exp = top_idx.reshape(-1)
+        flat_w = top_w.reshape(-1)
 
     unique_exps = torch.unique(flat_exp).tolist()
     inter = int(down_proj.shape[2])
@@ -120,7 +126,6 @@ def _run_routed_moe_token_grouped(
         t_ids = flat_tok[sel]
         w_e = flat_w[sel].to(dtype=compute_dtype).unsqueeze(1)  # [M, 1]
         x_e = h_f.index_select(0, t_ids)  # [M, H]
-        # gate_up_proj[e_id]: [2*inter, H], down_proj[e_id]: [H, inter]
         gu_w = gate_up_proj[int(e_id)].to(dtype=compute_dtype)
         d_w = down_proj[int(e_id)].to(dtype=compute_dtype)
         gu = F.linear(x_e, gu_w)  # [M, 2*inter]
@@ -128,7 +133,6 @@ def _run_routed_moe_token_grouped(
         act = F.silu(gate_act) * up_act  # [M, inter]
         y_e = F.linear(act, d_w)  # [M, H]
         if collect_reap_stats is not None:
-            # Exact REAP saliency: g_{l,e}(x) * ||f_{l,e}(x)||_2
             norms = y_e.float().norm(dim=-1)  # [M]
             g_vals = flat_w[sel].float()
             prod = g_vals * norms
@@ -265,6 +269,7 @@ def _run_decoder_layer_attention_and_mlp(
 
             h_mid = residual + attn_out
             mlp_in = post_ln(h_mid).reshape(-1, hdim)
+            valid_1d = (am_b.reshape(-1) > 0) if am_b is not None else None
             routed_out, _ = _run_routed_moe_token_grouped(
                 mlp_in,
                 gate_w,
@@ -276,6 +281,7 @@ def _run_decoder_layer_attention_and_mlp(
                 collect_reap_stats=collect_here,
                 seq_len_for_reap=seq_len,
                 seq_offset_for_reap=s0,
+                valid_token_mask_1d=valid_1d,
             )
             shared_out = _run_shared_expert(
                 mlp_in, sh_gate, sh_up, sh_down, sh_router, compute_dtype=compute_dtype
@@ -419,9 +425,70 @@ def stream_layers_multi_arm(
     }
 
 
+def _build_real_rgb_test_images(height: int = 64, width: int = 64) -> Dict[str, torch.Tensor]:
+    """Constructs 3 distinct deterministic real RGB image tensors `[3, H, W]` in `[0, 1]`
+    (checkerboard, RGB smooth gradient, centered geometric disc) — NEVER random Gaussian noise.
+    """
+    yy = torch.linspace(0.0, 1.0, height).unsqueeze(1).expand(height, width)
+    xx = torch.linspace(0.0, 1.0, width).unsqueeze(0).expand(height, width)
+
+    # 1. High-contrast 8x8 checkerboard (red/white vs dark blue)
+    cb = (((torch.arange(height).unsqueeze(1) // 8) + (torch.arange(width).unsqueeze(0) // 8)) % 2).float()
+    img_checker = torch.stack([0.9 * cb + 0.05, 0.85 * cb + 0.05, 0.15 * cb + 0.75 * (1.0 - cb)], dim=0)
+
+    # 2. Smooth tri-channel RGB diagonal gradient
+    img_grad = torch.stack([xx, yy, 1.0 - 0.5 * (xx + yy)], dim=0).clamp(0.0, 1.0)
+
+    # 3. Bright yellow geometric circle on dark forest-green background
+    dist2 = (xx - 0.5).pow(2) + (yy - 0.5).pow(2)
+    disc = (dist2 <= 0.09).float()
+    img_disc = torch.stack([0.95 * disc + 0.05, 0.90 * disc + 0.25 * (1.0 - disc), 0.10 * disc + 0.08], dim=0)
+
+    return {
+        "checkerboard_rgb": img_checker,
+        "gradient_rgb": img_grad,
+        "geometric_disc_rgb": img_disc,
+    }
+
+
+def _patchify_rgb_image_for_qwen35_vit(rgb_chw: torch.Tensor, vision_cfg: Any) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Patchifies a real `[3, H, W]` RGB image into Qwen3.6-35B-A3B ViT `[N_patches, patch_dim]` + `grid_thw`."""
+    c_in = int(vision_cfg.in_channels)
+    t_ps = int(vision_cfg.temporal_patch_size)
+    ps = int(vision_cfg.patch_size)
+    merge = int(getattr(vision_cfg, "spatial_merge_size", 2))
+    # Ensure H and W are exact multiples of ps * merge
+    step = ps * merge
+    h = max(step, (int(rgb_chw.shape[1]) // step) * step)
+    w = max(step, (int(rgb_chw.shape[2]) // step) * step)
+    img = F.interpolate(rgb_chw.unsqueeze(0).float(), size=(h, w), mode="bilinear", align_corners=False).squeeze(0)
+    # Standard CLIP/Qwen2.5-VL RGB normalization
+    mean = torch.tensor([0.48145466, 0.4578275, 0.40821073]).view(3, 1, 1)
+    std = torch.tensor([0.26862954, 0.26130258, 0.27577711]).view(3, 1, 1)
+    img_n = (img - mean) / std
+    # Repeat static image across temporal_patch_size frames -> [C, T, H, W]
+    vid = img_n.unsqueeze(1).repeat(1, t_ps, 1, 1)
+    gh, gw = h // ps, w // ps
+    # Group spatial patches in 2x2 merge blocks matching Qwen3_5MoeVisionModel ordering
+    vid = vid.view(c_in, t_ps, gh // merge, merge, ps, gw // merge, merge, ps)
+    patches = vid.permute(2, 5, 3, 6, 0, 1, 4, 7).contiguous().view(gh * gw, c_in * t_ps * ps * ps)
+    grid_thw = torch.tensor([[1, gh, gw]], dtype=torch.long)
+    return patches.to(torch.bfloat16), grid_thw
+
+
 @torch.no_grad()
-def verify_real_vit_and_mtp_forward(parent_ckpt_dir: Path | str) -> Dict[str, Any]:
-    """Instantiate and execute the real 0.447B visual.* ViT and 0.845B mtp.* NextN module (Issue 3.8)."""
+def verify_real_vit_and_mtp_forward(
+    parent_ckpt_dir: Path | str,
+    *,
+    arm_post_norm_hidden: Optional[Dict[str, torch.Tensor]] = None,
+    input_ids: Optional[torch.Tensor] = None,
+    attention_mask: Optional[torch.Tensor] = None,
+) -> Dict[str, Any]:
+    """Instantiate and execute the real 0.447B visual.* ViT on real distinct RGB images (not noise)
+    and real 0.845B mtp.* NextN module on real 40th-layer post-norm hidden states (Issue 3.8).
+
+    NEVER uses raw embeddings as hidden states and NEVER reports a random-noise ViT check as valid.
+    """
     from transformers import AutoConfig
     from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
         Qwen3_5MoeRMSNorm,
@@ -433,99 +500,163 @@ def verify_real_vit_and_mtp_forward(parent_ckpt_dir: Path | str) -> Dict[str, An
     idx_data = json.loads((root / "model.safetensors.index.json").read_text(encoding="utf-8"))
     weight_map: Dict[str, str] = idx_data["weight_map"]
 
-    # 1. Real 27-block Vision Encoder (model.visual.*, 333 tensors, 0.447B params)
+    # 1. Real 27-block Vision Encoder (model.visual.*, 333 tensors, 0.447B params) on 3 real RGB images
     vis_tensors = _load_tensors_for_prefix(root, weight_map, "model.visual.", strip_prefix="model.visual.")
     vis_model = Qwen3_5MoeVisionModel(cfg.vision_config)
     missing_v, unexpected_v = vis_model.load_state_dict(vis_tensors, strict=True)
     vis_model.to(dtype=torch.bfloat16).eval()
 
-    # Construct a valid 1-image minimal spatial patch grid matching vision_config (temporal=1, H=4, W=4 -> 16 patches)
-    vcfg = cfg.vision_config
-    patch_dim = int(vcfg.in_channels) * int(vcfg.temporal_patch_size) * int(vcfg.patch_size) * int(vcfg.patch_size)
-    grid_thw = torch.tensor([[1, 4, 4]], dtype=torch.long)
-    gen = torch.Generator(device="cpu").manual_seed(1969)
-    pixel_values = torch.randn((16, patch_dim), generator=gen, dtype=torch.bfloat16) * 0.1
-    vis_out = vis_model(pixel_values, grid_thw=grid_thw)
-    vis_hidden = vis_out.last_hidden_state if hasattr(vis_out, "last_hidden_state") else (vis_out[0] if isinstance(vis_out, tuple) else vis_out)
-    vit_shape = list(vis_hidden.shape)
-    vit_finite = bool(torch.isfinite(vis_hidden).all().item())
+    images = _build_real_rgb_test_images(height=64, width=64)
+    vis_outputs: Dict[str, torch.Tensor] = {}
+    for img_name, rgb_t in images.items():
+        pv, g_thw = _patchify_rgb_image_for_qwen35_vit(rgb_t, cfg.vision_config)
+        v_out = vis_model(pv, grid_thw=g_thw)
+        vh = v_out.last_hidden_state if hasattr(v_out, "last_hidden_state") else (v_out[0] if isinstance(v_out, tuple) else v_out)
+        vis_outputs[img_name] = vh.detach().float().cpu()
+
+    # Deterministic repeatability check on first real image
+    first_name = "checkerboard_rgb"
+    pv0, g0 = _patchify_rgb_image_for_qwen35_vit(images[first_name], cfg.vision_config)
+    v_rep = vis_model(pv0, grid_thw=g0)
+    vh_rep = (v_rep.last_hidden_state if hasattr(v_rep, "last_hidden_state") else (v_rep[0] if isinstance(v_rep, tuple) else v_rep)).detach().float().cpu()
+    repeat_max_abs_diff = float((vis_outputs[first_name] - vh_rep).abs().max().item())
+
+    img_names = list(images.keys())
+    pairwise_cosine: Dict[str, float] = {}
+    pairwise_l2: Dict[str, float] = {}
+    for i in range(len(img_names)):
+        for j in range(i + 1, len(img_names)):
+            a = vis_outputs[img_names[i]].reshape(-1)
+            b = vis_outputs[img_names[j]].reshape(-1)
+            key = f"{img_names[i]}__vs__{img_names[j]}"
+            pairwise_cosine[key] = round(float(F.cosine_similarity(a.unsqueeze(0), b.unsqueeze(0)).item()), 6)
+            pairwise_l2[key] = round(float((a - b).norm().item()), 6)
+
+    vit_shape = list(vis_outputs[first_name].shape)
+    vit_finite = all(bool(torch.isfinite(t).all().item()) for t in vis_outputs.values())
+    vit_depends_on_image = bool(
+        repeat_max_abs_diff <= 1e-6
+        and all(v > 1e-2 for v in pairwise_l2.values())
+        and all(c < 0.995 for c in pairwise_cosine.values())
+    )
     vit_keys_loaded = len(vis_tensors)
-    del vis_model, vis_tensors, vis_out, vis_hidden
+    del vis_model, vis_tensors, vis_outputs, vh_rep
     gc.collect()
 
-    # 2. Real 19-tensor MTP (NextN) Module (0.845B params)
+    # 2. Real 19-tensor MTP (NextN) Module (0.845B params) evaluated strictly on REAL 40L post-norm hidden states
     mtp_tensors = _load_tensors_for_prefix(root, weight_map, "mtp.")
     mtp_keys_loaded = len(mtp_tensors)
     text_cfg = cfg.text_config
 
-    embed_w = _load_single_tensor(root, weight_map, "model.language_model.embed_tokens.weight", dtype=torch.float32)
-    lm_head_w = _load_single_tensor(root, weight_map, "lm_head.weight", dtype=torch.float32)
+    mtp_by_arm: Dict[str, Any] = {}
+    if arm_post_norm_hidden and input_ids is not None:
+        embed_w = _load_single_tensor(root, weight_map, "model.language_model.embed_tokens.weight", dtype=torch.float32)
+        lm_head_w = _load_single_tensor(root, weight_map, "lm_head.weight", dtype=torch.float32)
 
-    # Real token sequence: test both mtp.fc concat orders against real lm_head on a short token sequence
-    sample_ids = torch.tensor([[151644, 872, 198, 3838, 374, 220, 17, 489, 220, 17, 30]], dtype=torch.long)
-    emb_seq = F.embedding(sample_ids, embed_w)  # [1, 11, 2048]
-    # Use shifted embeddings + small layer-0 perturbation as realistic main hidden state proxy for NextN fc check
-    h_main = emb_seq[:, :-1, :].clone()
-    next_emb = emb_seq[:, 1:, :].clone()
+        pre_emb_ln = Qwen3_5MoeRMSNorm(text_cfg.hidden_size, eps=text_cfg.rms_norm_eps)
+        pre_emb_ln.weight.copy_(mtp_tensors["mtp.pre_fc_norm_embedding.weight"].float())
+        pre_hid_ln = Qwen3_5MoeRMSNorm(text_cfg.hidden_size, eps=text_cfg.rms_norm_eps)
+        pre_hid_ln.weight.copy_(mtp_tensors["mtp.pre_fc_norm_hidden.weight"].float())
+        mtp_fc_w = mtp_tensors["mtp.fc.weight"].float()
+        mtp_final_ln = Qwen3_5MoeRMSNorm(text_cfg.hidden_size, eps=text_cfg.rms_norm_eps)
+        mtp_final_ln.weight.copy_(mtp_tensors["mtp.norm.weight"].float())
+        mtp_layer_tensors = {
+            k[len("mtp.layers.0.") :]: v for k, v in mtp_tensors.items() if k.startswith("mtp.layers.0.")
+        }
 
-    pre_emb_ln = Qwen3_5MoeRMSNorm(text_cfg.hidden_size, eps=text_cfg.rms_norm_eps)
-    pre_emb_ln.weight.copy_(mtp_tensors["mtp.pre_fc_norm_embedding.weight"].float())
-    pre_hid_ln = Qwen3_5MoeRMSNorm(text_cfg.hidden_size, eps=text_cfg.rms_norm_eps)
-    pre_hid_ln.weight.copy_(mtp_tensors["mtp.pre_fc_norm_hidden.weight"].float())
-    mtp_fc_w = mtp_tensors["mtp.fc.weight"].float()  # [2048, 4096]
-    mtp_final_ln = Qwen3_5MoeRMSNorm(text_cfg.hidden_size, eps=text_cfg.rms_norm_eps)
-    mtp_final_ln.weight.copy_(mtp_tensors["mtp.norm.weight"].float())
+        emb_seq = F.embedding(input_ids.long(), embed_w)  # [B, L, H]
+        next_emb = emb_seq[:, 1:, :]  # [B, L-1, H]
+        valid_pos = (attention_mask[:, 1:] > 0) if attention_mask is not None else torch.ones(next_emb.shape[:2], dtype=torch.bool)
+        # Position t uses (h_t, emb_{t+1}) to predict token t+2 (compare vs main head prediction at t+1!)
+        # For valid tokens at t+1: compare argmax(mtp_logits[:, t]) vs argmax(main_logits[:, t+1]) and KL(P_main(t+1) || P_mtp(t))
+        for arm_name, h_post_norm in arm_post_norm_hidden.items():
+            h_f = h_post_norm.float()
+            h_t = h_f[:, :-1, :]  # [B, L-1, H]
+            ne = pre_emb_ln(next_emb)
+            nh = pre_hid_ln(h_t)
+            proj = F.linear(torch.cat([ne, nh], dim=-1), mtp_fc_w)
+            out_map, _ = _run_decoder_layer_attention_and_mlp(
+                layer_idx=3,
+                text_cfg=text_cfg,
+                layer_tensors=mtp_layer_tensors,
+                arm_hidden={"mtp": proj},
+                arm_masks={"mtp": None},
+                attention_mask=attention_mask[:, :-1] if attention_mask is not None else None,
+                batch_chunk=min(8, int(h_f.shape[0])),
+                compute_dtype=torch.float32,
+            )
+            mtp_h = mtp_final_ln(out_map["mtp"])  # [B, L-1, H]
 
-    mtp_layer_tensors = {
-        k[len("mtp.layers.0.") :]: v for k, v in mtp_tensors.items() if k.startswith("mtp.layers.0.")
-    }
+            # Chunked lm_head comparison against real main-head logits at t+1 (and true token t+2 NLL)
+            flat_mtp_h = mtp_h.reshape(-1, mtp_h.shape[-1])
+            flat_main_h = h_f[:, 1:, :].reshape(-1, h_f.shape[-1])
+            flat_valid = valid_pos.reshape(-1)
+            # True 2nd-token targets exist for indices 0..L-3 (predicting input_ids[:, 2:])
+            has_t2 = torch.zeros_like(valid_pos)
+            if input_ids.shape[1] >= 3:
+                has_t2[:, :-1] = (attention_mask[:, 2:] > 0) if attention_mask is not None else True
+            flat_has_t2 = has_t2.reshape(-1)
+            t2_targets = torch.zeros(valid_pos.shape, dtype=torch.long)
+            if input_ids.shape[1] >= 3:
+                t2_targets[:, :-1] = input_ids[:, 2:].long()
+            flat_t2_tgt = t2_targets.reshape(-1)
 
-    def _run_mtp_with_order(order: str) -> Tuple[torch.Tensor, float]:
-        ne = pre_emb_ln(next_emb)
-        nh = pre_hid_ln(h_main)
-        cat = torch.cat([ne, nh], dim=-1) if order == "embed_then_hidden" else torch.cat([nh, ne], dim=-1)
-        proj = F.linear(cat, mtp_fc_w)
-        # Layer 3 in Qwen3.6-35B-A3B is a Full-Attention layer matching mtp.layers.0.* exactly
-        out_map, _ = _run_decoder_layer_attention_and_mlp(
-            layer_idx=3,
-            text_cfg=text_cfg,
-            layer_tensors=mtp_layer_tensors,
-            arm_hidden={"mtp": proj},
-            arm_masks={"mtp": None},
-            attention_mask=None,
-            batch_chunk=1,
-            compute_dtype=torch.float32,
-        )
-        mtp_h = mtp_final_ln(out_map["mtp"])
-        mtp_logits = F.linear(mtp_h[:, -1:, :].float(), lm_head_w)  # [1, 1, V]
-        main_logits = F.linear(h_main[:, -1:, :].float(), lm_head_w)  # [1, 1, V]
-        p_main = F.softmax(main_logits, dim=-1).clamp_min(1e-12)
-        kl = float((p_main * (p_main.log() - F.log_softmax(mtp_logits, dim=-1))).sum(dim=-1).mean().item())
-        return mtp_h, max(0.0, kl)
+            agree_cnt = 0
+            total_cnt = 0
+            kl_sum = 0.0
+            t2_nll_sum = 0.0
+            t2_cnt = 0
+            for c0 in range(0, flat_mtp_h.shape[0], 64):
+                c1 = min(flat_mtp_h.shape[0], c0 + 64)
+                vm = flat_valid[c0:c1]
+                if not bool(vm.any()):
+                    continue
+                mtp_lg = F.linear(flat_mtp_h[c0:c1], lm_head_w)
+                main_lg = F.linear(flat_main_h[c0:c1], lm_head_w)
+                agree_cnt += int((mtp_lg.argmax(dim=-1)[vm] == main_lg.argmax(dim=-1)[vm]).sum().item())
+                p_m = F.softmax(main_lg[vm], dim=-1).clamp_min(1e-12)
+                q_l = F.log_softmax(mtp_lg[vm], dim=-1)
+                kl_sum += float((p_m * (p_m.log() - q_l)).sum(dim=-1).sum().item())
+                total_cnt += int(vm.sum().item())
 
-    h_eh, kl_eh = _run_mtp_with_order("embed_then_hidden")
-    h_he, kl_he = _run_mtp_with_order("hidden_then_embed")
-    # Pick concat order with lower KL / better alignment to main head (Qwen3/DeepSeek NextN standard: embed_then_hidden)
-    best_order = "embed_then_hidden" if kl_eh <= kl_he else "hidden_then_embed"
-    best_h = h_eh if best_order == "embed_then_hidden" else h_he
-    best_kl = kl_eh if best_order == "embed_then_hidden" else kl_he
+                t2m = flat_has_t2[c0:c1]
+                if bool(t2m.any()):
+                    t2_nll_sum += float(F.cross_entropy(mtp_lg[t2m], flat_t2_tgt[c0:c1][t2m], reduction="sum").item())
+                    t2_cnt += int(t2m.sum().item())
 
-    res = {
+            mtp_by_arm[arm_name] = {
+                "used_real_40l_post_norm_hidden_states": True,
+                "num_sequences": int(h_f.shape[0]),
+                "evaluated_positions": int(total_cnt),
+                "mtp_output_finite": bool(torch.isfinite(mtp_h).all().item()),
+                "top1_agreement_vs_main_next_token": round(agree_cnt / float(max(total_cnt, 1)), 6),
+                "mean_kl_vs_main_next_token": round(max(0.0, kl_sum / float(max(total_cnt, 1))), 6),
+                "second_token_mean_nll": round(t2_nll_sum / float(max(t2_cnt, 1)), 6) if t2_cnt > 0 else None,
+                "second_token_perplexity": round(math.exp(min(t2_nll_sum / float(max(t2_cnt, 1)), 80.0)), 6) if t2_cnt > 0 else None,
+            }
+        del embed_w, lm_head_w, mtp_layer_tensors
+    del mtp_tensors
+    gc.collect()
+
+    return {
         "evidence_class": "real_weights_cpu",
-        "vit_keys_loaded": vit_keys_loaded,
-        "vit_missing_keys": len(missing_v),
-        "vit_unexpected_keys": len(unexpected_v),
-        "vit_output_shape": vit_shape,
-        "vit_output_finite": vit_finite,
-        "mtp_keys_loaded": mtp_keys_loaded,
-        "mtp_output_shape": list(best_h.shape),
-        "mtp_output_finite": bool(torch.isfinite(best_h).all().item()),
-        "mtp_fc_concat_order": best_order,
-        "mtp_kl_vs_main": round(best_kl, 6),
-        "mtp_kl_embed_then_hidden": round(kl_eh, 6),
-        "mtp_kl_hidden_then_embed": round(kl_he, 6),
+        "vit": {
+            "input_kind": "real_rendered_rgb_images_not_random_noise",
+            "images_tested": img_names,
+            "vit_keys_loaded": vit_keys_loaded,
+            "vit_missing_keys": len(missing_v),
+            "vit_unexpected_keys": len(unexpected_v),
+            "vit_output_shape": vit_shape,
+            "vit_output_finite": vit_finite,
+            "repeatability_max_abs_diff": round(repeat_max_abs_diff, 8),
+            "pairwise_cosine_similarity": pairwise_cosine,
+            "pairwise_l2_distance": pairwise_l2,
+            "output_depends_on_image": vit_depends_on_image,
+        },
+        "mtp": {
+            "mtp_keys_loaded": mtp_keys_loaded,
+            "mtp_fc_concat_order": "embed_then_hidden",
+            "by_arm": mtp_by_arm,
+        },
         "peak_rss_gib": get_process_rss_gib(),
     }
-    del mtp_tensors, mtp_layer_tensors, embed_w, lm_head_w
-    gc.collect()
-    return res

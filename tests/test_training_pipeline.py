@@ -14,16 +14,12 @@ from armstrong.memory.hipporag_graph import HippoRagMemory, KnowledgeTriple
 from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
 from armstrong.subcortical.thalamus_gate import ThalamusSensoryGate
 from armstrong.training import (
-    DistillationTrajectoryRewriter,
     GigpoAdvantageResult,
-    RewrittenToolCall,
-    RewrittenTrajectory,
     TreeBranchSample,
     TreeGrpoLoss,
     build_token_advantage_tensor,
     compute_gigpo_advantages,
     configure_qwen35_moe_checkpointing,
-    extract_obs_char_spans,
 )
 
 
@@ -114,218 +110,15 @@ class TestWave4VersionAndExports(unittest.TestCase):
         from armstrong import training
 
         expected_exports = {
-            "DistillationTrajectoryRewriter",
             "GigpoAdvantageResult",
-            "RewrittenToolCall",
-            "RewrittenTrajectory",
             "TreeBranchSample",
             "TreeGrpoLoss",
             "build_token_advantage_tensor",
             "compute_gigpo_advantages",
             "configure_qwen35_moe_checkpointing",
-            "extract_obs_char_spans",
         }
         self.assertTrue(expected_exports.issubset(set(training.__all__)))
 
-
-class TestDistillationTrajectoryRewriter(unittest.TestCase):
-    def setUp(self) -> None:
-        self.registry = _make_seeded_registry()
-        self.thalamus = ThalamusSensoryGate(max_chars=512)
-        self.rewriter = DistillationTrajectoryRewriter(self.registry, thalamus=self.thalamus)
-
-    def test_live_verification_across_all_four_mcp_tools(self):
-        teacher_trace = (
-            "Step 1: Multiply 17 by 19: <<17*19=323>>.\n"
-            "Step 2: Solve system: [Z3: x + y == 10; x - y == 2 => x=6, y=4].\n"
-            "Step 3: Double-check in Python:\n"
-            "```python\n"
-            "vals = [17, 19]\n"
-            "print(vals[0] * vals[1])\n"
-            "``` => 323\n"
-            "Step 4: Recall mission year: [FACT: Apollo 11 Moon landing => 1969].\n"
-            "Final Answer: 323."
-        )
-        traj = self.rewriter.rewrite(teacher_trace)
-        self.assertIsInstance(traj, RewrittenTrajectory)
-        self.assertTrue(traj.all_verified, msg=f"Unexpected rejections: {traj.rejection_reasons}")
-        self.assertEqual(traj.rejection_reasons, [])
-        self.assertEqual(len(traj.tool_calls), 4)
-        self.assertEqual(
-            [tc.tool_name for tc in traj.tool_calls],
-            ["sympy_calc", "z3_solve", "python_sandbox", "hipporag_query"],
-        )
-        for tc in traj.tool_calls:
-            self.assertIsInstance(tc, RewrittenToolCall)
-            self.assertTrue(tc.verified)
-            self.assertIsNone(tc.mismatch_reason)
-
-        # Verify <CALL:...> and normalized double-quoted <obs tool="...">...</obs> tags
-        self.assertIn('<CALL:sympy_calc(expression="17*19")>', traj.rewritten_text)
-        self.assertIn('<obs tool="sympy_calc">', traj.rewritten_text)
-        self.assertIn('<CALL:z3_solve(', traj.rewritten_text)
-        self.assertIn('<obs tool="z3_solve">', traj.rewritten_text)
-        self.assertIn('<CALL:python_sandbox(', traj.rewritten_text)
-        self.assertIn('<obs tool="python_sandbox">', traj.rewritten_text)
-        self.assertIn('<CALL:hipporag_query(query="Apollo 11 Moon landing")>', traj.rewritten_text)
-        self.assertIn('<obs tool="hipporag_query">', traj.rewritten_text)
-        self.assertEqual(len(traj.obs_char_spans), 4)
-
-        # Every emitted <CALL:...> tag must parse cleanly with the tree search parser
-        from armstrong.experimental.tree_search import _extract_call_tags, _parse_call_tag_kwargs
-
-        parsed_calls = _extract_call_tags(traj.rewritten_text)
-        self.assertEqual(
-            [name for name, _raw, _s, _e in parsed_calls],
-            ["sympy_calc", "z3_solve", "python_sandbox", "hipporag_query"],
-        )
-        for name, raw_args, _s, _e in parsed_calls:
-            kwargs = _parse_call_tag_kwargs(name, raw_args)
-            self.assertGreaterEqual(len(kwargs), 1)
-
-        # SFT record structure
-        rec = traj.to_sft_record(metadata={"source": "unit_test"})
-        self.assertTrue(rec["accepted"])
-        self.assertTrue(rec["all_verified"])
-        self.assertEqual(rec["text"], traj.rewritten_text)
-        self.assertEqual(rec["original_text"], teacher_trace)
-        self.assertEqual(len(rec["obs_char_spans"]), 4)
-        self.assertEqual(len(rec["tool_calls"]), 4)
-        self.assertEqual(rec["metadata"], {"source": "unit_test"})
-
-    def test_z3_unsat_xml_tag_and_bracketed_python_nested_lists(self):
-        trace = (
-            "Contradiction check: <Z3>x > 5; x < 2 => UNSAT</Z3>. "
-            "Sum check: [PYTHON: arr = [10, 20, 30]; print(sum(arr)) => 60]."
-        )
-        traj = self.rewriter.rewrite(trace)
-        self.assertTrue(traj.all_verified, msg=f"Unexpected rejections: {traj.rejection_reasons}")
-        self.assertEqual([tc.tool_name for tc in traj.tool_calls], ["z3_solve", "python_sandbox"])
-        self.assertIn("UNSAT", traj.tool_calls[0].verified_output.upper())
-        self.assertEqual(traj.tool_calls[1].verified_output, "60")
-
-    def test_rejects_hallucinated_and_mismatched_teacher_claims(self):
-        # 1. Hallucinated arithmetic claim
-        bad_math = self.rewriter.rewrite("Compute <<17*19=399>> carefully.")
-        self.assertFalse(bad_math.all_verified)
-        self.assertFalse(bad_math.to_sft_record()["accepted"])
-        self.assertEqual(len(bad_math.rejection_reasons), 1)
-        self.assertIn("399", bad_math.rejection_reasons[0])
-        self.assertIn("323", bad_math.rejection_reasons[0])
-
-        # 2. Wrong factual claim
-        bad_fact = self.rewriter.rewrite("History: [FACT: Apollo 11 Moon landing => 1975].")
-        self.assertFalse(bad_fact.all_verified)
-        self.assertEqual(len(bad_fact.rejection_reasons), 1)
-        self.assertIn("1975", bad_fact.rejection_reasons[0])
-
-        # 3. Crashing Python block
-        bad_py = self.rewriter.rewrite(
-            "Verify:\n```python\nx = 1 / 0\nprint(x)\n``` => 0\nDone."
-        )
-        self.assertFalse(bad_py.all_verified)
-        self.assertEqual(len(bad_py.rejection_reasons), 1)
-        self.assertIn("python_sandbox", bad_py.rejection_reasons[0])
-
-        # 4. Wrong Z3 model claim
-        bad_z3 = self.rewriter.rewrite("Solve [Z3: x + y == 10; x - y == 2 => x=5, y=5].")
-        self.assertFalse(bad_z3.all_verified)
-        self.assertEqual(len(bad_z3.rejection_reasons), 1)
-        self.assertIn("z3_solve", bad_z3.rejection_reasons[0])
-
-    def test_rewrite_batch_drop_rejected(self):
-        batch = [
-            "Valid math: <<17*19=323>>.",
-            "Hallucinated math: <<17*19=399>>.",
-            "Valid fact: [FACT: Apollo 11 Moon landing => 1969].",
-            "Wrong Z3: [Z3: x + y == 10; x - y == 2 => x=9, y=1].",
-            "Crashing python: ```python\nraise ValueError('boom')\n```",
-        ]
-        kept = self.rewriter.rewrite_batch(batch, drop_rejected=True)
-        self.assertEqual(len(kept), 2)
-        self.assertTrue(all(t.all_verified for t in kept))
-        self.assertEqual(kept[0].tool_calls[0].tool_name, "sympy_calc")
-        self.assertEqual(kept[1].tool_calls[0].tool_name, "hipporag_query")
-
-        kept_all = self.rewriter.rewrite_batch(batch, drop_rejected=False)
-        self.assertEqual(len(kept_all), 5)
-        self.assertEqual(sum(1 for t in kept_all if t.all_verified), 2)
-        self.assertEqual(sum(1 for t in kept_all if not t.all_verified), 3)
-
-    def test_extract_obs_char_spans_and_build_obs_token_mask(self):
-        # Single-quoted, double-quoted, and bare <obs> spans
-        mixed_text = (
-            'Think <CALL:sympy_calc(expression="2+2")>'
-            '<obs tool="sympy_calc">4</obs>'
-            " then "
-            "<obs tool='hipporag_query'>Apollo 11 -> 1969</obs>"
-            " and <obs>bare</obs> end."
-        )
-        spans = extract_obs_char_spans(mixed_text)
-        self.assertEqual(len(spans), 3)
-        self.assertEqual(mixed_text[spans[0][0] : spans[0][1]], '<obs tool="sympy_calc">4</obs>')
-        self.assertEqual(
-            mixed_text[spans[1][0] : spans[1][1]],
-            "<obs tool='hipporag_query'>Apollo 11 -> 1969</obs>",
-        )
-        self.assertEqual(mixed_text[spans[2][0] : spans[2][1]], "<obs>bare</obs>")
-
-        # Rewrite a real trace containing multi-byte UTF-8 ("π")
-        traj = self.rewriter.rewrite("Compute π: <<17*19=323>> done.")
-        text = traj.rewritten_text
-        self.assertEqual(len(traj.obs_char_spans), 1)
-        obs_start, obs_end = traj.obs_char_spans[0]
-        self.assertTrue(text[obs_start:obs_end].startswith('<obs tool="sympy_calc">'))
-        self.assertTrue(text[obs_start:obs_end].endswith("</obs>"))
-
-        # (1) Explicit offset_mapping (including special (0, 0) token and boundary-straddling tokens)
-        offsets: List[Tuple[int, int]] = [
-            (0, 0),  # BOS special token -> 1
-            (0, obs_start - 2),  # Pure reasoning + <CALL:...> -> 1
-            (obs_start - 2, obs_start + 3),  # Straddles <obs opening -> 0
-            (obs_start + 3, obs_end - 2),  # Strictly inside <obs>...</obs> -> 0
-            (obs_end - 2, obs_end + 2),  # Straddles </obs> closing -> 0
-            (obs_end + 2, len(text)),  # Trailing reasoning "one." -> 1
-            (0, 0),  # EOS special token -> 1
-        ]
-        mask_offsets = self.rewriter.build_obs_token_mask(text, offset_mapping=offsets)
-        self.assertEqual(mask_offsets, [1, 1, 0, 0, 0, 1, 1])
-
-        # Tensor offset_mapping with single-batch wrapper [1, T, 2]
-        mask_tensor = self.rewriter.build_obs_token_mask(
-            text, offset_mapping=torch.tensor([offsets], dtype=torch.long)
-        )
-        self.assertEqual(mask_tensor, mask_offsets)
-
-        # (2) Deterministic UTF-8 byte fallback (offset_mapping=None, tokenizer=None)
-        byte_mask = self.rewriter.build_obs_token_mask(text)
-        raw_bytes = text.encode("utf-8")
-        self.assertEqual(len(byte_mask), len(raw_bytes))
-        prefix_bytes_len = len(text[:obs_start].encode("utf-8"))
-        obs_bytes_len = len(text[obs_start:obs_end].encode("utf-8"))
-        suffix_bytes_len = len(text[obs_end:].encode("utf-8"))
-        self.assertTrue(all(v == 1 for v in byte_mask[:prefix_bytes_len]))
-        self.assertTrue(all(v == 0 for v in byte_mask[prefix_bytes_len : prefix_bytes_len + obs_bytes_len]))
-        self.assertTrue(all(v == 1 for v in byte_mask[prefix_bytes_len + obs_bytes_len :]))
-        self.assertEqual(prefix_bytes_len + obs_bytes_len + suffix_bytes_len, len(byte_mask))
-
-        # (3) Slow tokenizer decode-alignment fallback
-        tok = _SimpleWordTokenizer()
-        ids = tok.encode(text, add_special_tokens=True)
-        tok_mask = self.rewriter.build_obs_token_mask(text, tokenizer=tok, input_ids=ids)
-        self.assertEqual(len(tok_mask), len(ids))
-        # Special tokens at start/end are 1; reasoning prefix is 1; <obs> tokens are 0; suffix is 1
-        self.assertEqual(tok_mask[0], 1)
-        self.assertEqual(tok_mask[-1], 1)
-        self.assertIn(0, tok_mask)
-        # Verify exact parity with direct chunk-span overlap
-        expected_tok_mask = [1]  # <bos>
-        for i in range(0, len(text), 3):
-            c_start, c_end = i, min(len(text), i + 3)
-            overlaps = c_start < obs_end and obs_start < c_end
-            expected_tok_mask.append(0 if overlaps else 1)
-        expected_tok_mask.append(1)  # <eos>
-        self.assertEqual(tok_mask, expected_tok_mask)
 
 
 class TestTreeGrpoLossMasking(unittest.TestCase):

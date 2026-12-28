@@ -1,38 +1,38 @@
 {
-  "generated_utc": "2026-12-27T14:03:29Z",
+  "schema": "armstrong_feature_freeze_line_ledger_v2",
+  "generated_utc": "2026-12-28T01:48:00Z",
+  "evidence_class": "code_check",
+  "correction_note": "In v1.1.0-audit (6c448f0), src/armstrong lines were moved into experimental/ rather than deleted (total src/armstrong grew from 65,830 to 68,750). In v1.1.1 (fix/audit-gaps-v111), both experimental folders and all retired scripts/modules were permanently deleted.",
   "before_df11903": {
-    "default_prod_modules": 78,
-    "default_prod_lines": 65830,
-    "experimental_modules": 0,
-    "experimental_lines": 0,
-    "script_count": 32
+    "src_py_files": 78,
+    "src_total_lines": 65830,
+    "src_experimental_lines": 0,
+    "src_non_experimental_lines": 65830,
+    "scripts_py_files": 30,
+    "scripts_lines": 30254,
+    "src_plus_scripts_lines": 96084
   },
-  "after": {
-    "default_prod_modules": 63,
-    "default_prod_lines": 47160,
-    "experimental_modules": 20,
-    "experimental_lines": 21569,
-    "script_count": 41,
-    "delta_default_prod_lines": -18670,
-    "quarantined_modules": [
-      "armstrong.experimental.azr_self_play",
-      "armstrong.experimental.case_dynamic_k",
-      "armstrong.experimental.cognitive_grammar",
-      "armstrong.experimental.connectome_3d",
-      "armstrong.experimental.cortical_plasticity",
-      "armstrong.experimental.ephemeral_ttt",
-      "armstrong.experimental.evolve_engine",
-      "armstrong.experimental.experimental_discovery_lab",
-      "armstrong.experimental.frontier_graph",
-      "armstrong.experimental.frontier_rsi_hooks",
-      "armstrong.experimental.matryoshka_slicing",
-      "armstrong.experimental.meta_ignition",
-      "armstrong.experimental.prefrontal_world_model",
-      "armstrong.experimental.recurrent_depth",
-      "armstrong.experimental.tree_search",
-      "armstrong.experimental.venn_abers_calibration",
-      "armstrong.experimental.vllm_plugin",
-      "armstrong.experimental.wildcard_mechanisms"
-    ]
+  "v110_6c448f0_moved_not_deleted": {
+    "src_py_files": 83,
+    "src_total_lines": 68750,
+    "src_experimental_lines": 21569,
+    "src_non_experimental_lines": 47181,
+    "scripts_py_files": 35,
+    "scripts_lines": 35096,
+    "src_plus_scripts_lines": 103846
+  },
+  "after_v111": {
+    "src_py_files": 46,
+    "src_total_lines": 28066,
+    "src_experimental_lines": 0,
+    "src_non_experimental_lines": 28066,
+    "scripts_py_files": 10,
+    "scripts_lines": 8308,
+    "src_plus_scripts_lines": 36374
+  },
+  "delta_v111_vs_df11903": {
+    "src_total_lines": -37764,
+    "scripts_lines": -21946,
+    "src_plus_scripts_lines": -59710
   }
 }

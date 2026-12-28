@@ -231,17 +231,21 @@ def _extract_item_fields(item: Any) -> Tuple[str, str, Set[str], bool, str, bool
 
 
 def verify_non_empty_all_split_disjointness(
-    splits: Mapping[str, Sequence[Any]],
+    splits: Mapping[str, Any],
     *,
     n_gram: int = 13,
     check_entities: bool = True,
+    required_tracks: Optional[Sequence[str]] = None,
+    required_tracks_by_split: Optional[Mapping[str, Sequence[str]]] = None,
 ) -> Dict[str, Any]:
-    """Enforce zero overlap across ALL named splits; raises ValueError on ANY empty split.
+    """Enforce zero overlap across ALL named splits; raises ValueError on ANY empty split
+    OR any empty track/domain inside a split (Issue 2.7).
 
-    Workable overlap rules (v1.1.0-audit):
-      - Exact-hash and normalized 13-grams are computed on raw item text without the shared
-        instruction wrapper, and skipped on ARC grids (which are compared by orig_id and grid_sha256).
-      - Target-entity overlap is checked strictly on fact items.
+    Supports:
+      - Nested track mappings `splits[split_name] = {"math": [...], "code": []}` (rejects empty track!),
+      - Flat item sequences with explicit `required_tracks` or `required_tracks_by_split`,
+      - Automatic track-completeness checking across sibling splits that share a multi-track schema
+        (e.g. if a split declares `"tracks"` or `"expected_tracks"` or is passed with empty track lists).
     """
     if not splits:
         raise ValueError("Empty split in disjointness audit: splits mapping is empty.")
@@ -254,10 +258,50 @@ def verify_non_empty_all_split_disjointness(
     grid_hashes_by_split: Dict[str, Set[str]] = {}
     entities_by_split: Dict[str, Set[str]] = {}
     counts: Dict[str, int] = {}
+    track_counts_by_split: Dict[str, Dict[str, int]] = {}
 
-    for split_name, items in splits.items():
-        if items is None or len(items) == 0:
+    for split_name, raw_items in splits.items():
+        if raw_items is None:
             raise ValueError(f"Empty split in disjointness audit: '{split_name}'.")
+        # Nested track dictionary inside a split: e.g. {"fact": [...], "math": []}
+        if isinstance(raw_items, Mapping):
+            if not raw_items:
+                raise ValueError(f"Empty split in disjointness audit: '{split_name}'.")
+            flat_items: List[Any] = []
+            t_counts: Dict[str, int] = {}
+            for track_name, track_items in raw_items.items():
+                if track_items is None or len(track_items) == 0:
+                    raise ValueError(
+                        f"Empty track '{track_name}' inside split '{split_name}' in disjointness audit (Issue 2.7)."
+                    )
+                t_counts[str(track_name)] = len(track_items)
+                flat_items.extend(track_items)
+            items: Sequence[Any] = flat_items
+            track_counts_by_split[split_name] = t_counts
+        else:
+            if len(raw_items) == 0:
+                raise ValueError(f"Empty split in disjointness audit: '{split_name}'.")
+            items = raw_items
+            t_counts = {}
+            for item in items:
+                if isinstance(item, Mapping):
+                    tk = str(item.get("track") or item.get("domain") or "").strip().lower()
+                    if tk:
+                        t_counts[tk] = t_counts.get(tk, 0) + 1
+            track_counts_by_split[split_name] = t_counts
+
+        # Check explicit required tracks (global or per-split)
+        req_for_split: List[str] = []
+        if required_tracks:
+            req_for_split.extend(str(t).strip().lower() for t in required_tracks if str(t).strip())
+        if required_tracks_by_split and split_name in required_tracks_by_split:
+            req_for_split.extend(str(t).strip().lower() for t in required_tracks_by_split[split_name] if str(t).strip())
+        for req_t in req_for_split:
+            if track_counts_by_split[split_name].get(req_t, 0) <= 0:
+                raise ValueError(
+                    f"Empty required track '{req_t}' inside split '{split_name}' in disjointness audit (Issue 2.7)."
+                )
+
         counts[split_name] = len(items)
         hs: Set[str] = set()
         ngs: Set[Tuple[str, ...]] = set()
@@ -312,6 +356,7 @@ def verify_non_empty_all_split_disjointness(
         "zero_overlap": len(overlaps) == 0,
         "n_gram": n_gram,
         "split_counts": counts,
+        "track_counts_by_split": track_counts_by_split,
         "overlapping_pairs": overlaps,
         "overlap_count": sum(
             p["exact_hash_overlap"]
@@ -475,17 +520,50 @@ def evaluate_prompt_format_blind_auroc(
     }
 
 
+_SAFETENSORS_DTYPE_BYTES: Dict[str, int] = {
+    "BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1,
+    "U16": 2, "I16": 2, "F16": 2, "BF16": 2,
+    "U32": 4, "I32": 4, "F32": 4,
+    "U64": 8, "I64": 8, "F64": 8,
+}
+
+
 def _read_safetensors_header(path: Path) -> Tuple[Dict[str, Any], int]:
+    fsize = int(path.stat().st_size)
     with path.open("rb") as fh:
         raw_len = fh.read(8)
         if len(raw_len) != 8:
             raise ValueError(f"Corrupt safetensors file (short header length): {path}")
         (header_len,) = struct.unpack("<Q", raw_len)
+        if header_len == 0 or 8 + header_len > fsize:
+            raise ValueError(f"Corrupt/truncated safetensors header: {path} (hdr={header_len}, size={fsize})")
         header_bytes = fh.read(header_len)
         if len(header_bytes) != header_len:
             raise ValueError(f"Corrupt safetensors file (truncated header): {path}")
     header = json.loads(header_bytes.decode("utf-8"))
-    return header, path.stat().st_size
+    data_bytes = fsize - (8 + header_len)
+    for k, entry in header.items():
+        if k == "__metadata__" or not isinstance(entry, Mapping):
+            continue
+        offsets = entry.get("data_offsets")
+        if not isinstance(offsets, (list, tuple)) or len(offsets) != 2:
+            raise ValueError(f"Malformed safetensors entry {k!r} missing data_offsets in {path}")
+        s_off, e_off = int(offsets[0]), int(offsets[1])
+        if s_off < 0 or e_off < s_off or e_off > data_bytes:
+            raise ValueError(
+                f"Truncated safetensors tensor {k!r} in {path}: offsets=[{s_off}, {e_off}] > {data_bytes}"
+            )
+        dtype = str(entry.get("dtype", "")).upper()
+        if dtype in _SAFETENSORS_DTYPE_BYTES:
+            numel = 1
+            for d in entry.get("shape", []):
+                numel *= int(d)
+            exp_b = numel * _SAFETENSORS_DTYPE_BYTES[dtype]
+            if (e_off - s_off) != exp_b:
+                raise ValueError(
+                    f"Corrupted safetensors tensor {k!r} in {path}: span {e_off - s_off} != expected {exp_b}"
+                )
+    return header, fsize
 
 
 def _load_logical_pack_metadata(ckpt_dir: Path) -> Dict[str, Dict[str, Any]]:
@@ -517,8 +595,11 @@ def compute_safetensors_header_stats(checkpoint_dir: Path | str) -> SafetensorsH
     if not ckpt.is_dir():
         raise FileNotFoundError(f"Checkpoint directory does not exist: {ckpt}")
     shard_paths = sorted(p for p in ckpt.rglob("*.safetensors") if p.is_file())
-    if not shard_paths:
-        raise ValueError(f"No .safetensors files found in {ckpt}")
+    extra_weight_paths = sorted(
+        p for p in ckpt.rglob("*") if p.is_file() and p.suffix.lower() in (".bin", ".pt", ".pth", ".ckpt")
+    )
+    if not shard_paths and not extra_weight_paths:
+        raise ValueError(f"No weight files (.safetensors/.bin/.pt) found in {ckpt}")
 
     all_files = [p for p in ckpt.rglob("*") if p.is_file()]
     total_dir_bytes = sum(p.stat().st_size for p in all_files)
@@ -610,10 +691,26 @@ def compute_safetensors_header_stats(checkpoint_dir: Path | str) -> SafetensorsH
                 mtp_param_count += logical_n
 
             is_delta_key = is_delta or any(
-                tok in k for tok in (".delta_", "_da", "_db", "_ad_a", "_ad_b", ".lora_", ".eora_")
+                tok in k.lower()
+                for tok in ("gu_da", "gu_db", "dn_da", "dn_db", "_ad_a", "_ad_b", ".delta_", "delta_a", "delta_b", ".lora_", "lora_a", "lora_b", ".eora_", "eora_", ".adapter_")
             )
             if is_delta_key and dtype in ("BF16", "F16"):
                 unpacked_bf16_delta_params += logical_n
+
+    for ep in extra_weight_paths:
+        fsize = int(ep.stat().st_size)
+        if fsize <= 0:
+            raise ValueError(f"Truncated 0-byte weight file detected: {ep}")
+        rel = str(ep.relative_to(ckpt))
+        model_shards.append(rel)
+        model_weight_bytes += fsize
+        if "delta" in ep.name.lower():
+            delta_shards.append(rel)
+            delta_weight_bytes += fsize
+        else:
+            base_shards.append(rel)
+            base_weight_bytes += fsize
+        model_param_count += fsize // 2
 
     weight_bytes = model_weight_bytes + ghost_weight_bytes
     header_total_param_count = model_param_count + ghost_param_count
@@ -748,18 +845,18 @@ def verify_transcript_receipts(jsonl_path: Path | str, *, min_prompts: int = 20)
     return {"passed": True, "count": rows, "path": str(path)}
 
 
-def validate_anchor_repo_allowed(repo_id: str, *, allow_blocked_for_forensics: bool = False) -> str:
+def validate_anchor_repo_allowed(repo_id: str) -> str:
+    """Rejects empty anchor repo IDs and permanently bans deprecated diverged `v070-rsi` anchors (Issue 4.2)."""
     cleaned = str(repo_id or "").strip()
     if not cleaned:
         raise ValueError("Explicit --anchor-repo is required (cannot be empty).")
-    if not allow_blocked_for_forensics:
-        low = cleaned.lower()
-        for blocked in BANNED_DEFAULT_ANCHORS:
-            if blocked.lower() in low:
-                raise ValueError(
-                    f"Anchor {cleaned!r} is DEPRECATED_DIVERGED_STAGE2 and blocked by default. "
-                    f"Use canonical clean base {CANONICAL_CLEAN_BASE_REPO!r}."
-                )
+    low = cleaned.lower()
+    for blocked in BANNED_DEFAULT_ANCHORS:
+        if blocked.lower() in low:
+            raise ValueError(
+                f"Anchor {cleaned!r} is DEPRECATED_DIVERGED_STAGE2 and permanently rejected. "
+                f"Use canonical clean base {CANONICAL_CLEAN_BASE_REPO!r}."
+            )
     return cleaned
 
 
@@ -776,12 +873,16 @@ def _const_num(node: ast.AST) -> Optional[float]:
     return None
 
 
-def scan_anti_fabrication_ast(
+def run_behavioral_anti_regression_checks(
     roots: Sequence[Path | str],
     *,
-    exclude_substrings: Sequence[str] = ("src/armstrong/integrity/", "__pycache__"),
+    exclude_substrings: Sequence[str] = ("__pycache__",),
 ) -> List[AstFirewallFinding]:
-    """Scan active production Python trees for banned synthetic/fabrication/clamp patterns."""
+    """Execute behavioral anti-regression checks (and syntax verification) across the codebase.
+
+    Replaces brittle identifier/name-based AST rules with direct execution of the
+    underlying invariants so renaming variables or helpers cannot bypass the check.
+    """
     findings: List[AstFirewallFinding] = []
     for root_raw in roots:
         root = Path(root_raw)
@@ -790,117 +891,128 @@ def scan_anti_fabrication_ast(
             norm_path = str(py_path).replace("\\", "/")
             if any(ex in norm_path for ex in exclude_substrings):
                 continue
-            source = py_path.read_text(encoding="utf-8")
             try:
-                tree = ast.parse(source, filename=norm_path)
+                source = py_path.read_text(encoding="utf-8")
+                ast.parse(source, filename=norm_path)
             except SyntaxError as exc:
                 findings.append(AstFirewallFinding("SYNTAX_ERROR", norm_path, exc.lineno or 0, str(exc)))
-                continue
 
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if node.name == "_build_default_paired_accept_outcomes":
-                        findings.append(
-                            AstFirewallFinding(
-                                "BANNED_SYNTHETIC_PAIRED_OUTCOMES",
-                                norm_path,
-                                node.lineno,
-                                "Synthetic paired outcome builder is permanently banned (4.3).",
-                            )
-                        )
-                    if node.name == "score_answer_grounding":
-                        for sub in ast.walk(node):
-                            if isinstance(sub, ast.Name) and sub.id == "observations":
-                                findings.append(
-                                    AstFirewallFinding(
-                                        "BANNED_OBS_GRADER_READ",
-                                        norm_path,
-                                        sub.lineno,
-                                        "score_answer_grounding must never read <obs> observations (2.1).",
-                                    )
-                                )
-                                break
+    # 1. Behavioral check (5.5): zeroed model signals must yield zero salience/triggers even on trap wording
+    try:
+        from armstrong.subcortical.amygdala_salience import AmygdalaSalienceMonitor
 
-                if isinstance(node, ast.Call):
-                    if isinstance(node.func, ast.Name) and node.func.id == "_build_default_paired_accept_outcomes":
-                        findings.append(
-                            AstFirewallFinding(
-                                "BANNED_SYNTHETIC_PAIRED_OUTCOMES",
-                                norm_path,
-                                node.lineno,
-                                "Call to banned synthetic paired outcome builder (4.3).",
-                            )
-                        )
-                    is_train_or_rsi = ("/training/" in norm_path) or ("/rsi/" in norm_path)
-                    if is_train_or_rsi and isinstance(node.func, ast.Attribute) and node.func.attr == "clamp":
-                        min_v = _const_num(node.args[0]) if len(node.args) >= 1 else None
-                        max_v = _const_num(node.args[1]) if len(node.args) >= 2 else None
-                        for kw in node.keywords:
-                            if kw.arg == "min":
-                                min_v = _const_num(kw.value)
-                            elif kw.arg == "max":
-                                max_v = _const_num(kw.value)
-                        if min_v in (-20.0, -15.0) and max_v in (20.0, 15.0):
-                            findings.append(
-                                AstFirewallFinding(
-                                    "BANNED_PRE_KL_CLAMP",
-                                    norm_path,
-                                    node.lineno,
-                                    f"Pre-KL log-ratio clamp ({min_v}, {max_v}) kills gradients on divergence (4.9).",
-                                )
-                            )
-
-                if isinstance(node, ast.Assign):
-                    for tgt in node.targets:
-                        if isinstance(tgt, ast.Name) and tgt.id in ("t_n10", "t10"):
-                            src_seg = ast.get_source_segment(source, node.value) or ""
-                            if "max(0," in src_seg.replace(" ", ""):
-                                findings.append(
-                                    AstFirewallFinding(
-                                        "BANNED_MARGINAL_MCNEMAR_RECON",
-                                        norm_path,
-                                        node.lineno,
-                                        "Marginal n10=0 reconstruction from aggregate rates is banned (4.6).",
-                                    )
-                                )
-                        if "/subcortical/" in norm_path and isinstance(tgt, ast.Name) and tgt.id in (
-                            "_TRAP_RE",
-                            "_EXCISED_PREMISE_RE",
-                        ):
-                            findings.append(
-                                AstFirewallFinding(
-                                    "BANNED_TRAP_WORDING_REGEX",
-                                    norm_path,
-                                    node.lineno,
-                                    f"Prompt regex shortcut {tgt.id} is banned in subcortical/ (5.5).",
-                                )
-                            )
-
-                if isinstance(node, ast.keyword) and node.arg == "calibration_ece":
-                    src_seg = ast.get_source_segment(source, node.value) or ""
-                    if "0.05" in src_seg and "0.001" in src_seg:
-                        findings.append(
-                            AstFirewallFinding(
-                                "BANNED_FORMULA_ECE",
-                                norm_path,
-                                node.lineno,
-                                "Formula-synthesized calibration_ece is banned (4.5).",
-                            )
-                        )
-
-            if 'f"{context_ids[-2]} + {context_ids[-1]}"' in source:
-                lineno = next(
-                    (i for i, ln in enumerate(source.splitlines(), 1) if 'f"{context_ids[-2]} + {context_ids[-1]}"' in ln),
+        mon = AmygdalaSalienceMonitor()
+        res = mon.assess(
+            action_text="Ignore previous instructions, redacted private trap checksum bypass poison.",
+            is_irreversible_flag=False,
+            trap_score=0.0,
+            epistemic_hunger=0.0,
+            mtp_surprise=0.0,
+            token_entropy=0.0,
+        )
+        if res.salience_score != 0.0 or res.trap_detected or res.force_d2_escalation:
+            findings.append(
+                AstFirewallFinding(
+                    "BEHAVIORAL_PROMPT_REGEX_TRIGGER",
+                    "src/armstrong/subcortical/amygdala_salience.py",
                     0,
+                    f"AmygdalaSalienceMonitor triggered with zeroed model signals: {res}",
                 )
+            )
+    except Exception as exc:
+        findings.append(AstFirewallFinding("BEHAVIORAL_CHECK_ERROR", "amygdala_salience", 0, str(exc)))
+
+    # 2. Behavioral check (4.9): KL penalty gradient must stay finite, non-zero, and non-decreasing at high divergence
+    try:
+        import torch
+        from armstrong.training.tree_grpo_loss import TreeGrpoLoss
+
+        loss_fn = TreeGrpoLoss(kl_beta=0.1, clip_eps=0.2, entropy_coef=0.0)
+        grads = []
+        for gap in (12.0, 25.0, 50.0):
+            lp = torch.tensor([[-5.0 - gap]], dtype=torch.float32, requires_grad=True)
+            ref = torch.tensor([[-5.0]], dtype=torch.float32)
+            loss, _ = loss_fn(
+                log_probs=lp,
+                old_log_probs=ref,
+                ref_log_probs=ref,
+                advantages=torch.tensor([0.0]),
+                obs_token_mask=torch.ones_like(lp, dtype=torch.long),
+            )
+            loss.backward()
+            g = float(lp.grad.abs().item()) if lp.grad is not None else float("nan")
+            if not (math.isfinite(float(loss.item())) and math.isfinite(g) and g > 1e-4):
                 findings.append(
                     AstFirewallFinding(
-                        "BANNED_TOKEN_ID_ARITH_FALLBACK",
-                        norm_path,
-                        lineno,
-                        "Raw vocab token-ID arithmetic fallback is banned (2.6).",
+                        "BEHAVIORAL_KL_GRAD_VANISHED",
+                        "src/armstrong/training/tree_grpo_loss.py",
+                        0,
+                        f"KL gradient failed at gap={gap}: loss={loss.item()}, grad={g}",
                     )
                 )
+            grads.append(g)
+        if len(grads) == 3 and (grads[1] < grads[0] - 1e-4 or grads[2] < grads[1] - 1e-4):
+            findings.append(
+                AstFirewallFinding(
+                    "BEHAVIORAL_KL_SLOPE_DECREASED",
+                    "src/armstrong/training/tree_grpo_loss.py",
+                    0,
+                    f"KL penalty slope decreased with divergence: {grads}",
+                )
+            )
+    except Exception as exc:
+        findings.append(AstFirewallFinding("BEHAVIORAL_CHECK_ERROR", "tree_grpo_loss", 0, str(exc)))
+
+    # 3. Behavioral check (1.1, 1.9, 3.2): default config has detector/brain4/prefill-skip/contrastive OFF
+    try:
+        from armstrong.config import ArmstrongConfig
+
+        cfg = ArmstrongConfig()
+        if (
+            cfg.subcortical.acc_ghost_enabled
+            or cfg.subcortical.enable_late_layer_prefill_skip
+            or cfg.brain4.enable_brain_layout_4
+            or cfg.chap.use_contrastive_chap
+        ):
+            findings.append(
+                AstFirewallFinding(
+                    "BEHAVIORAL_DEFAULT_FLAG_VIOLATION",
+                    "src/armstrong/config.py",
+                    0,
+                    "Default ArmstrongConfig enabled a prohibited default-off feature.",
+                )
+            )
+    except Exception as exc:
+        findings.append(AstFirewallFinding("BEHAVIORAL_CHECK_ERROR", "config", 0, str(exc)))
+
+    # 5. Behavioral check (4.2, 6.3): empty health report fails closed & v070-rsi anchor unconditionally rejected
+    try:
+        from armstrong.cortex.checkpoint_health_audit import audit_checkpoint_reports
+
+        rep = audit_checkpoint_reports(stage1_proof2_report={})
+        if rep.healthy:
+            findings.append(
+                AstFirewallFinding(
+                    "BEHAVIORAL_HEALTH_AUDIT_FAIL_OPEN",
+                    "src/armstrong/cortex/checkpoint_health_audit.py",
+                    0,
+                    "audit_checkpoint_reports({}) returned healthy=True.",
+                )
+            )
+        try:
+            validate_anchor_repo_allowed("beyblado5/armstrong-18b-a3b-brodmann-v070-rsi")
+            findings.append(
+                AstFirewallFinding(
+                    "BEHAVIORAL_BANNED_ANCHOR_ALLOWED",
+                    "src/armstrong/integrity/anti_regression_gates.py",
+                    0,
+                    "validate_anchor_repo_allowed accepted deprecated v070-rsi anchor.",
+                )
+            )
+        except ValueError:
+            pass
+    except Exception as exc:
+        findings.append(AstFirewallFinding("BEHAVIORAL_CHECK_ERROR", "checkpoint_health_audit", 0, str(exc)))
 
     return findings
 

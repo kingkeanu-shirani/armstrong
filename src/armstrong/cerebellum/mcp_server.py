@@ -51,7 +51,7 @@ def create_armstrong_mcp_server(memory_jsonl: str | Path = "artifacts/hipporag_m
         passage: Optional[str] = None,
         passage_id: Optional[str] = None,
     ) -> str:
-        """Persists a verified factual triple (and optional HippoRAG 2 passage context) into JSONL storage."""
+        """Persists a verified factual triple (and optional PPR graph passage context) into JSONL storage."""
         added = hippo.ingest_triple(
             KnowledgeTriple(
                 subject=subject,

@@ -73,4 +73,4 @@ def test_build_export_and_cold_reload_gen0_mini_smoke(tmp_path: Path):
         "step5_packed_with_bf16_deltas",
     }
     assert summary["cold_reloaded_h_test"]["perplexity"] > 0.0
-    assert summary["tool_call_eval"]["sample_size_n"] >= 50
+    assert summary["closed_book_math_eval"]["sample_size_n"] >= 50

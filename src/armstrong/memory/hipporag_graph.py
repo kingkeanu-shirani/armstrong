@@ -63,7 +63,7 @@ class PersonalizedPageRankTripleStore:
 
     Stores structured ``(subject, relation, object)`` triples and passage nodes in a local
     ``networkx.MultiDiGraph`` and ranks candidates with char-trigram/optional-embedding
-    seeding + Personalized PageRank. Not full HippoRAG 2 (no LLM OpenIE extraction pipeline).
+    seeding + Personalized PageRank (lightweight lexical/dense PPR triple store).
     ``HippoRagMemory`` is retained strictly as a backward-compatible alias.
     """
 
@@ -462,7 +462,7 @@ class PersonalizedPageRankTripleStore:
         return nx.pagerank(self.graph, alpha=self.damping, personalization=personalization, weight="weight")
 
     def retrieve_passages(self, query: str) -> List[Tuple[str, str, float]]:
-        """Returns `(passage_id, passage_text, ppr_score)` ranked by HippoRAG 2 PPR score."""
+        """Returns `(passage_id, passage_text, ppr_score)` ranked by Personalized PageRank score."""
         scores = self._compute_ppr_scores(query)
         if not scores:
             return []
@@ -523,7 +523,7 @@ class PersonalizedPageRankTripleStore:
         return deduped[: self.top_k]
 
     def query(self, query: str, include_passages: bool = True) -> List[Tuple[str, float]]:
-        """Alias for `retrieve(...)` providing HippoRAG 2 dense-sparse PPR query access."""
+        """Alias for `retrieve(...)` providing dense-sparse Personalized PageRank query access."""
         return self.retrieve(query, include_passages=include_passages)
 
     def _remove_triple_edges(self, s_norm: str, r_raw: str, o_norm: str) -> None:
@@ -571,7 +571,7 @@ class PersonalizedPageRankTripleStore:
         prefer_higher_surprise_then_recency: bool = True,
     ) -> HippoConsolidationReport:
         """
-        Offline Sleep consolidation over HippoRAG 2:
+        Offline Sleep consolidation over PersonalizedPageRankTripleStore:
           1. Prunes older / lower-surprise contradicting triples sharing `(subject, functional_relation)`
              so factual updates stay purely in the hippocampal graph without polluting cortical FFN weights.
           2. Merges high-PPR 2-hop verified co-retrieval paths (`u -> v -> w`) into direct shortcut edges

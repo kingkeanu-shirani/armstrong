@@ -32,11 +32,11 @@ echo "[clean-clone] 2/5: Tracked files, Ring-0 SHA-256 & Secret Hygiene..."
 PYTHONPATH="${CLONE_DIR}/src" "${PYTHON_BIN}" - <<'PY'
 from pathlib import Path
 from armstrong.integrity import (
-    scan_anti_fabrication_ast,
+    run_behavioral_anti_regression_checks,
     verify_required_tracked_files,
     verify_secret_hygiene,
 )
-from armstrong.rsi.ring0_evaluator import verify_integrity
+from armstrong.rsi.ring0_evaluator import grade_vault_item, verify_integrity
 
 root = Path(".")
 missing = verify_required_tracked_files(root)
@@ -44,18 +44,20 @@ if missing:
     raise SystemExit(f"Missing required tracked files in clean clone: {missing}")
 
 verify_integrity(root / "artifacts/ring0_sha256_manifest.json", repo_root=root)
-print("[clean-clone] Ring-0 SHA-256 integrity: OK")
+assert grade_vault_item({"domain": "math", "target": "42"}, "<obs>42</obs><think>42</think>")["correct"] is False
+assert grade_vault_item({"domain": "fact", "target": "Paris"}, "<obs>Paris</obs>")["correct"] is False
+print("[clean-clone] Ring-0 SHA-256 integrity & behavioral <obs>-exclusion: OK")
 
 secrets = verify_secret_hygiene([root / "src", root / "scripts", root / "docs", root / "artifacts/provenance"])
 if secrets:
     raise SystemExit(f"SECRET_SCAN_FAILED: {secrets[:5]}")
 print("[clean-clone] SECRET_SCAN_CLEAN")
 
-findings = scan_anti_fabrication_ast([root / "src/armstrong", root / "scripts"])
+findings = run_behavioral_anti_regression_checks([root / "src/armstrong", root / "scripts"])
 if findings:
     msg = "\n".join(f"  {f.rule_id} {f.file}:{f.line}: {f.message}" for f in findings)
-    raise SystemExit(f"Ring-1 AST firewall violations ({len(findings)}):\n{msg}")
-print("[clean-clone] Ring-1 AST firewall: 0 violations")
+    raise SystemExit(f"Behavioral anti-regression check violations ({len(findings)}):\n{msg}")
+print("[clean-clone] Behavioral anti-regression checks: 0 violations")
 PY
 
 echo "[clean-clone] 3/5: Real entry-point import isolation (Feature Freeze 7.8)..."
@@ -72,7 +74,7 @@ assert cfg.subcortical.enable_late_layer_prefill_skip is False
 assert cfg.brain4.enable_brain_layout_4 is False
 assert cfg.chap.use_contrastive_chap is False
 
-leaked = [m for m in sys.modules if '.experimental' in m or m.endswith('.experimental')]
+leaked = [m for m in sys.modules if m.startswith('armstrong.') and ('.experimental' in m or m.endswith('.experimental'))]
 assert not leaked, f'Real entry-point import leaked experimental modules: {leaked}'
 assert not pathlib.Path('src/armstrong/experimental').exists(), 'src/armstrong/experimental must not exist'
 assert not pathlib.Path('src/armstrong/rsi/experimental').exists(), 'src/armstrong/rsi/experimental must not exist'

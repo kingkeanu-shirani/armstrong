@@ -94,7 +94,7 @@ def evaluate_basal_ganglia_policy(
     d2_max_unrolls: int = 4,
 ) -> Tuple[BasalGangliaPathway, int, int, bool, str]:
     """
-    Pure policy kernel mapping ACC nociception, MTP surprise, and routing entropy to
+    Pure policy kernel mapping ACC ghost signals, MTP surprise, and routing entropy to
     ``(pathway, mtp_burst_len, recurrent_max_unrolls, halt_pre_token, rationale)``.
     """
     # EVOLVE-BLOCK-START: basal_ganglia_gate_policy

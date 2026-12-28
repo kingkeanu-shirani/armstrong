@@ -1,15 +1,10 @@
-"""Tests for TASK-20261226-FIX-01: Real-Token Canary, Checkpoint Health Guard,
-Sub-8B Structural Merger (REAP + Sub-MoE + CS-MoE), Disagreement OPD, and Dual-Plane Daemons.
-"""
+"""Tests for Checkpoint Health Guard, Sub-8B Structural Merger (REAP + Sub-MoE + CS-MoE), and Ring-0/Ring-1."""
 
 from __future__ import annotations
 
-import fcntl
-import importlib.util
 import json
 from pathlib import Path
 import sys
-import tempfile
 
 import pytest
 import torch
@@ -19,6 +14,8 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from armstrong.config import SubstrateConfig
+from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
 from armstrong.cortex.checkpoint_health_audit import (
     CheckpointHealthConfig,
     GhostPrefillHijackGuard,
@@ -40,50 +37,33 @@ from armstrong.cortex.sub8b_merger import (
     naive_hcsmoe_weight_average,
     recalibrate_router_kl,
 )
-from armstrong.rsi.disagreement_opd import (
-    DisagreementOpdConfig,
-    compute_disagreement_opd_loss,
-    run_disagreement_opd_verification_step,
-)
-from armstrong.rsi.experimental.meta_ignition import build_miniature_qwen35_12l_32e
-from armstrong.rsi.real_token_canary import (
-    RealAutoregressivePublicSolver,
-    audit_solver_no_harness_shortcut,
-    run_untrained_random_model_canary,
-    safe_eval_model_emitted_arith,
-)
+from armstrong.cortex.substrate import CorticalSubstrate, SyntheticQwen36MoE
 from armstrong.rsi.ring0_evaluator import RING0_PROTECTED_FILES, audit_ring1_tree, verify_integrity
 
 
-def _load_script_module(name: str, rel_path: str):
-    path = REPO_ROOT / rel_path
-    spec = importlib.util.spec_from_file_location(name, str(path))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def test_flaw1_untrained_random_model_canary_under_5pct() -> None:
-    bundle = build_miniature_qwen35_12l_32e(seed=2027, num_layers=4, num_experts=16, calibration_seed=1969)
-    rep = run_untrained_random_model_canary(bundle.model, seed=2027, per_track=4, max_new_tokens=16)
-    assert rep.passed, rep.reason
-    assert rep.core_canary_mean <= 0.05
-    assert all(rep.per_track_accuracy[t] <= 0.05 for t in ("arc_agi_2_compositional", "gsm_symbolic_parametric", "multi_assertion_code_synth"))
-    assert rep.shortcut_detector_caught_cheat is True
-    assert rep.generation_calls == 16
-    # Sandbox blocks arbitrary calls/imports in model tool expressions
-    assert safe_eval_model_emitted_arith("(3 * 4) + 2") == 14
-    assert safe_eval_model_emitted_arith("__import__('os').system('echo hi')") is None
-    # Verify anti-shortcut audit passes for RealAutoregressivePublicSolver
-    audit = audit_solver_no_harness_shortcut(
-        lambda m: RealAutoregressivePublicSolver(m, max_new_tokens=12),
-        bundle.model,
-        seed=2027,
-        per_track=2,
+def _make_mini_substrate(num_layers: int = 8, num_experts: int = 16):
+    torch.manual_seed(2027)
+    cfg = SubstrateConfig(
+        num_hidden_layers=num_layers,
+        hidden_size=32,
+        num_experts=num_experts,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=16,
+        vocab_size=128,
     )
-    assert audit["passed"] is True
-    assert audit["shortcut_suspected"] is False
+    model = SyntheticQwen36MoE(cfg)
+    sub = CorticalSubstrate(model=model, cfg=cfg)
+    mask = BrodmannLaminarMask(
+        model_id="mini",
+        num_layers=num_layers,
+        num_experts_per_layer=num_experts,
+        layers={
+            l: LayerMaskSpec(l, list(range(num_experts // 2)), [0], list(range(num_experts // 2, num_experts)), [], [], [1.0] * num_experts)
+            for l in range(num_layers)
+        },
+    )
+    return sub, mask
 
 
 def test_flaw2_checkpoint_health_audit_catches_v070_and_kl_explosion(tmp_path: Path) -> None:
@@ -132,7 +112,7 @@ def test_flaw2_checkpoint_health_audit_catches_v070_and_kl_explosion(tmp_path: P
     assert rep.hard_rollback_triggered is True
     assert rep.reanchor_recommended is True
     assert rep.prefill_skip_hijack_detected is True
-    assert rep.recommended_anchor == "clean_base_qwen35"
+    assert rep.recommended_anchor == "clean_base_qwen36"
     assert rep.rlvr_max_approx_kl is not None and rep.rlvr_max_approx_kl > 1e6
 
     # 2. Simulated KL explosion > 0.05 caught by online Stage2TrainingRollbackGuard
@@ -190,12 +170,11 @@ def test_flaw2_checkpoint_health_audit_catches_v070_and_kl_explosion(tmp_path: P
 
 def test_flaw3_sub8b_budget_and_structural_merger_beats_hcsmoe() -> None:
     budget = compute_sub8b_parameter_budget(Sub8BBudgetConfig())
-    assert budget["total_under_7p6b"] is True
-    assert budget["total_under_8p0b"] is True
-    assert budget["routed_under_4p5b"] is True
-    assert budget["fits_2p3_gib_guard"] is True
-    assert budget["total_physical_params"] <= 7_600_000_000
-    assert budget["projected_option_a_gib"] <= 2.30
+    assert budget["evidence_class"] == "projection"
+    assert budget["is_pass_gate"] is False
+    assert float(budget["routed_delta_bpw_assumed"]) == 16.0
+    assert float(budget["vit_keep_fraction_assumed"]) == 1.0
+    assert int(budget["mtp_retained_experts_assumed"]) == 256
 
     # Also verify exact unit math on Sub-MoE vs naive HC-SMoE
     gen = torch.Generator().manual_seed(1969)
@@ -226,54 +205,14 @@ def test_flaw3_sub8b_budget_and_structural_merger_beats_hcsmoe() -> None:
     assert r_stats["kl_after"] <= r_stats["kl_before"]
 
     # End-to-end live substrate merge
-    bundle = build_miniature_qwen35_12l_32e(seed=2027, num_layers=8, num_experts=16, calibration_seed=1969)
+    sub, mask = _make_mini_substrate(num_layers=8, num_experts=16)
     merger = Sub8BStructuralMerger(calibration_seed=1969, reap_keep_fraction=0.5, cluster_ratio=0.5, submoe_rank=4, csmoe_adapter_rank=4)
-    rep = merger.merge_substrate(bundle.substrate, laminar_mask=bundle.laminar_mask, calibration_tokens=16)
+    rep = merger.merge_substrate(sub, laminar_mask=mask, calibration_tokens=16)
     assert rep.passed is True
     assert rep.submoe_beats_hcsmoe is True
     assert rep.ghost_receptors_preserved is True
     assert rep.shared_experts_preserved is True
     assert rep.live_params_after < rep.live_params_before
-
-
-def test_flaw4_disagreement_opd_and_dual_plane_concurrency() -> None:
-    opd = run_disagreement_opd_verification_step(seed=1969, steps=10)
-    assert opd["passed"] is True
-    assert opd["obs_max_abs_grad"] == 0.0
-    assert 0.0 < opd["initial_metrics"]["pivot_fraction"] < 1.0
-    assert opd["final_metrics"]["approx_kl_all_tokens"] <= 0.05
-    assert opd["kl_reduced"] is True
-
-    # Explicit KL ceiling violation flag
-    s = torch.zeros((1, 4, 8))
-    t = torch.zeros((1, 4, 8))
-    s[..., 0] = 10.0
-    t[..., 1] = 10.0
-    _loss, m = compute_disagreement_opd_loss(s, t, cfg=DisagreementOpdConfig(max_approx_kl=0.05))
-    assert m.kl_ceiling_exceeded is True
-
-    # Plane 1 Anti-Busywork ROI Gate rejects saturated 1.000 proxy runs & accepts param cuts
-    p1 = _load_script_module("armstrong_p1", "scripts/26_armstrong_24x7_daemon.py")
-    assert p1.evaluate_roi_gate({"task_id": "proxy", "baseline_accuracy": 1.0, "expected_accuracy_gain": 0.0, "real_autoregressive": False})["accepted"] is False
-    assert p1.evaluate_roi_gate({"task_id": "sub8b", "param_delta": -1_000_000, "baseline_accuracy": 0.0, "real_autoregressive": True})["accepted"] is True
-    assert p1.evaluate_roi_gate({"task_id": "real_ar", "param_delta": 0, "baseline_accuracy": 0.3, "expected_accuracy_gain": 0.1, "real_autoregressive": True})["accepted"] is True
-
-    # Plane 2 runs concurrently even while Plane 1's lockfile is exclusively held
-    p2 = _load_script_module("armstrong_p2", "scripts/27_parallel_research_merge_scout.py")
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_p = Path(tmp)
-        q_lock = tmp_p / "armstrong_task_queue.lock"
-        s_lock = tmp_p / "armstrong_research_scout.lock"
-        backlog = tmp_p / "research_backlog.jsonl"
-        rep_out = tmp_p / "scout_report.json"
-        with q_lock.open("w") as qfh:
-            fcntl.flock(qfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            rc = p2.main(["--lock-file", str(s_lock), "--backlog", str(backlog), "--report-out", str(rep_out), "--once", "--offline"])
-            assert rc == 0
-            data = json.loads(rep_out.read_text(encoding="utf-8"))
-            assert data["queue_lock_touched"] is False
-            assert data["backlog_appended"] >= 3
-            assert backlog.is_file()
 
 
 def test_ring0_and_ring1_ast_firewall_intact() -> None:

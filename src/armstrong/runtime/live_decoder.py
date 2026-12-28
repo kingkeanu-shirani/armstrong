@@ -768,10 +768,16 @@ class ArmstrongLiveDecoder:
     def attach_hooks(self) -> None:
         self.detach_hooks()
         ghost_weights = self._resolve_ghost_router_weights() if self.acc is not None else {}
+        _cale_mask = (
+            getattr(self.cale_runtime, "laminar_mask", None)
+            or getattr(self.cale_runtime, "mask", None)
+            if self.cale_runtime is not None
+            else None
+        )
         full_e = (
             self.acc.mask.num_experts_per_layer
             if self.acc is not None
-            else (self.cale_runtime.mask.num_experts_per_layer if self.cale_runtime is not None else 0)
+            else (int(_cale_mask.num_experts_per_layer) if _cale_mask is not None else 0)
         )
         blocks = _discover_moe_blocks(self.substrate)
 

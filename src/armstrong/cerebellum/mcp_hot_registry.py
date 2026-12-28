@@ -724,7 +724,7 @@ class McpHotToolRegistry:
                 "--setenv", "OMP_NUM_THREADS", "1",
                 "--setenv", "MPLBACKEND", "Agg",
                 "--setenv", "PYTHONIOENCODING", "utf-8",
-                str(py_bin), "-B", "/tmp/work/_runner.py", "/tmp/work/verify.py",
+                str(py_bin), "-I", "-B", "/tmp/work/_runner.py", "/tmp/work/verify.py",
             ])
             with stdout_path.open("wb") as out_fh, stderr_path.open("wb") as err_fh:
                 proc = subprocess.Popen(cmd, stdout=out_fh, stderr=err_fh, start_new_session=True)

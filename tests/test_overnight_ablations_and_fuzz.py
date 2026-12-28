@@ -15,7 +15,6 @@ from armstrong.subcortical.thalamus_gate import ThalamusSensoryGate
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
-SCRIPT_PATH = REPO_ROOT / "scripts" / "08_overnight_neuromorphic_ablations.py"
 
 
 def _extract_obs_inner(obs: str, tool: str) -> str:
@@ -298,90 +297,6 @@ class TestSubcorticalColdImportHygiene(unittest.TestCase):
         self.assertEqual(proc3.returncode, 0, msg=proc3.stderr)
         self.assertIn("OK3", proc3.stdout)
 
-
-class TestOvernightAblationsQuickEndToEnd(unittest.TestCase):
-    def test_quick_mode_cli_and_atomic_json_schema(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="armstrong_abl_test_") as td:
-            out_json = Path(td) / "ablation_quick.json"
-            env = dict(os.environ)
-            env["PYTHONPATH"] = str(SRC_DIR)
-
-            t0 = time.perf_counter()
-            proc = subprocess.run(
-                [sys.executable, str(SCRIPT_PATH), "--quick", "--out-json", str(out_json)],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=45,
-            )
-            elapsed = time.perf_counter() - t0
-            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
-            self.assertLess(elapsed, 35.0, msg=f"--quick took {elapsed:.2f}s")
-            self.assertTrue(out_json.exists())
-
-            # Ensure atomic checkpointing left zero stale .tmp files behind
-            leftovers = list(Path(td).glob("*.tmp"))
-            self.assertEqual(leftovers, [])
-
-            data = json.loads(out_json.read_text(encoding="utf-8"))
-            self.assertEqual(data["status"], "completed")
-            self.assertEqual(data["progress"]["seed_rounds_completed"], 1)
-            self.assertGreater(data["progress"]["peak_rss_mb"], 0.0)
-
-            # Experiment D: zero breaches & zero exceptions
-            exp_d = data["experiment_d_fuzzer"]
-            self.assertGreaterEqual(exp_d["total_trials"], 100)
-            self.assertEqual(exp_d["breaches"], 0, msg=f"Unexpected breaches: {exp_d.get('breach_details')}")
-            self.assertEqual(exp_d["exceptions"], 0)
-            self.assertEqual(
-                set(exp_d["by_component"].keys()),
-                {"skill_compiler", "python_sandbox", "z3_solve", "thalamus_gate"},
-            )
-            self.assertGreaterEqual(len(exp_d["bugs_squashed"]), 5)
-
-            # Experiment C: Sleep Homeostasis
-            exp_c = data["experiment_c_homeostasis"]
-            self.assertIn("no_sleep", exp_c)
-            self.assertIn("with_sleep_every_50", exp_c)
-            self.assertGreater(exp_c["homeostasis_deltas"]["norm_drift_reduction"], 0.0)
-            self.assertGreater(exp_c["homeostasis_deltas"]["hipporag_f1_gain"], 0.0)
-            self.assertGreater(exp_c["homeostasis_deltas"]["flaky_tools_pruned_delta"], 0)
-            self.assertGreaterEqual(len(exp_c["with_sleep_every_50"]["trajectory"]), 3)
-
-            # Seed Round 0: Experiments A & B with strict disjoint seed hygiene
-            self.assertEqual(len(data["seed_rounds"]), 1)
-            sr0 = data["seed_rounds"][0]
-            self.assertNotEqual(sr0["eval_seed"], sr0["cal_seed"])
-            self.assertNotEqual(sr0["eval_seed"], 1969)
-            self.assertEqual(sr0["architecture"]["model_class"], "Qwen3_5MoeForCausalLM")
-
-            expected_criteria = {
-                "random",
-                "frequency_only",
-                "unnormalized_reap",
-                "static_frobenius_chap",
-                "exact_swiglu_chap_renorm_outlier",
-            }
-            self.assertEqual(set(sr0["experiment_a"]["criteria"].keys()), expected_criteria)
-            for crit, metrics in sr0["experiment_a"]["criteria"].items():
-                for key in (
-                    "reason_kl_div",
-                    "ghost_fact_auroc",
-                    "ghost_calc_auroc",
-                    "mean_ghost_auroc",
-                    "closed_book_accuracy",
-                    "tool_augmented_accuracy",
-                    "negative_scaling_inversion_delta",
-                ):
-                    self.assertIn(key, metrics, msg=f"Missing {key} in criterion {crit}")
-
-            exp_b = sr0["experiment_b"]
-            self.assertEqual(exp_b["grid_size"], len(exp_b["grid"]))
-            self.assertGreaterEqual(exp_b["grid_size"], 4)
-            self.assertIn("pareto_optimal", exp_b)
-            self.assertIn("pareto_frontier", exp_b)
-            self.assertIn("experiment_a", data["aggregates"])
-            self.assertIn("experiment_b", data["aggregates"])
 
 
 if __name__ == "__main__":

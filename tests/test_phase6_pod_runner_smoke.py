@@ -143,7 +143,6 @@ def test_phase6_runner_text_device_and_vault_kwarg_contract(tmp_path: Path) -> N
         solver=lambda item: {"decoded_text": "", "generated_ids": [], "truncated": False},
         partition="A",
         checkpoint_dir=tmp_path,
-        arm_fingerprint="smoke_kwarg_check",
         vault_dir=tmp_path / "absent_vault",
         key_file=tmp_path / "absent_key",
         allow_offline_fallback=False,
@@ -212,11 +211,16 @@ def test_ring0_vault_v2_solve_batch_parity_and_sanitization(tmp_path: Path) -> N
     (v2 / "vault_v2_a.enc").write_bytes(nonce + ct)
 
     r0 = Ring0Evaluator(repo_root=REPO_ROOT)
+    ckpt_s = tmp_path / "ckpt_single"
+    ckpt_b = tmp_path / "ckpt_batch"
+    ckpt_s.mkdir()
+    ckpt_b.mkdir()
+    (ckpt_s / "model.safetensors").write_bytes(b"single")
+    (ckpt_b / "model.safetensors").write_bytes(b"batch")
     r_single = r0.evaluate_sealed_vault_v2_once(
         solver=lambda it: {"decoded_text": answers[it["item_id"]], "generated_ids": [1, 2], "truncated": False},
         partition="A",
-        checkpoint_dir=tmp_path,
-        arm_fingerprint="parity_single",
+        checkpoint_dir=ckpt_s,
         vault_dir=v1,
         key_file=key_file,
         allow_offline_fallback=False,
@@ -224,8 +228,7 @@ def test_ring0_vault_v2_solve_batch_parity_and_sanitization(tmp_path: Path) -> N
     r_batch = r0.evaluate_sealed_vault_v2_once(
         solver=_BatchSolver(),
         partition="A",
-        checkpoint_dir=tmp_path,
-        arm_fingerprint="parity_batch",
+        checkpoint_dir=ckpt_b,
         vault_dir=v2,
         key_file=key_file,
         allow_offline_fallback=False,

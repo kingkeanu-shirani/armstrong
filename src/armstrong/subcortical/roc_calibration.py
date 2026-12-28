@@ -269,18 +269,14 @@ def _normalize_ghost_router_weights(
 
 
 def compute_router_weights_sha256(
-    router_weights: Union[Dict[int, torch.Tensor], Dict[str, torch.Tensor], torch.Tensor, str, Path],
+    router_weights: Any,
 ) -> str:
-    """Compute deterministic SHA-256 over full router weight tensors for fail-closed threshold provenance."""
-    norm = _normalize_ghost_router_weights(router_weights)
-    if not norm:
-        raise ValueError("router_weights must be non-empty to compute provenance SHA-256.")
-    h = hashlib.sha256()
-    for l_idx in sorted(norm.keys()):
-        t = norm[l_idx].detach().cpu().to(torch.float32).contiguous()
-        h.update(f"layer_{l_idx}:{tuple(t.shape)}:".encode("utf-8"))
-        h.update(t.numpy().tobytes())
-    return h.hexdigest()
+    """Compute canonical deterministic SHA-256 over full router weight tensors."""
+    from armstrong.subcortical.acc_ghost_monitor import (
+        compute_router_weights_sha256 as _canonical_router_sha256,
+    )
+
+    return _canonical_router_sha256(router_weights)
 
 
 def load_calibrated_thresholds(path: str | Path) -> Dict[str, Any]:

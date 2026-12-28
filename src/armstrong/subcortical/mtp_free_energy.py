@@ -53,7 +53,7 @@ class MtpFreeEnergyMonitor:
         else:
             kl = 0.0
 
-        # Normalized surprise metric in [0, 1+] for Titans memory write gating & System 2 ignition
+        # Normalized surprise metric in [0, 1+] for subcortical routing diagnostics
         surprise = 0.6 * (kl / max(self.kl_threshold, 1e-6)) + 0.4 * (entropy / max(self.entropy_threshold, 1e-6))
         ignite_sys2 = (kl >= self.kl_threshold) or (entropy >= self.entropy_threshold)
 
