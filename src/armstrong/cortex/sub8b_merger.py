@@ -2632,3 +2632,14 @@ class SubMoeFactorizedExperts3D(nn.Module):
                         self._grad_hook_handles.append(h)
                         attached += 1
         return attached
+
+from armstrong.cortex.step3_merge_repair import (  # noqa: E402,F401
+    _int4_g128_roundtrip,
+    compare_layer_local_vs_cross_layer_tying,
+    compute_exact_layer_reap_saliency,
+    compute_q35_sub8b_exact_budget,
+    evaluate_cluster_redirected_vs_sliced_router,
+    fit_activation_aware_svd_factors,
+    fit_shared_expert_ridge_down_delta,
+    merge_layer_step3_repaired,
+)
