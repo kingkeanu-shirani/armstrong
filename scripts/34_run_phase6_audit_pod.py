@@ -421,8 +421,9 @@ def _load_physical_pruned_model_gpu(model_dir: Path, *, device: Optional[torch.d
     `[E_l, ...]` routed experts and router gates.
 
     Instantiates on `meta` (zero dummy allocation), resizes each layer's `mlp.gate` and `mlp.experts` from the
-    actual safetensors headers, loads `model.visual` onto CPU, loads `model.language_model` + `lm_head` onto
-    `device`, skips `mtp.*`, and asserts zero missing or meta-stranded text/lm_head parameters.
+    actual safetensors headers, loads `model.visual`, `model.language_model`, and `lm_head` onto `device`
+    so `model.device == device` during `transformers.generate()` (`45.86 GB` total fits easily on 80 GB GPUs),
+    skips `mtp.*`, and asserts zero missing or meta-stranded text/lm_head parameters.
     """
     from safetensors import safe_open
     from transformers import AutoConfig, AutoTokenizer
@@ -438,6 +439,10 @@ def _load_physical_pruned_model_gpu(model_dir: Path, *, device: Optional[torch.d
     tok.padding_side = "left"
 
     cfg = AutoConfig.from_pretrained(str(root), trust_remote_code=True)
+    if getattr(cfg, "_attn_implementation", None) is None:
+        cfg._attn_implementation = "sdpa"
+    if hasattr(cfg, "text_config") and getattr(cfg.text_config, "_attn_implementation", None) is None:
+        cfg.text_config._attn_implementation = "sdpa"
     index_path = root / "model.safetensors.index.json"
     if not index_path.is_file():
         raise FileNotFoundError(f"Missing model.safetensors.index.json in {root}")
@@ -476,14 +481,14 @@ def _load_physical_pruned_model_gpu(model_dir: Path, *, device: Optional[torch.d
         mlp.experts.gate_up_proj = torch.nn.Parameter(torch.empty((e_cnt, inter_2, h_dim), device="meta", dtype=dtype))
         mlp.experts.down_proj = torch.nn.Parameter(torch.empty((e_cnt, h_dim, inter), device="meta", dtype=dtype))
 
-    # Materialize parameters directly onto target device (visual -> CPU, text/lm_head -> device)
+    # Materialize all parameters/buffers directly onto target device so model.device matches text device in generate()
     param_dict = dict(model.named_parameters())
     buf_dict = dict(model.named_buffers())
     loaded_keys: set[str] = set()
     for shard, keys in sorted(shard_to_keys.items()):
         with safe_open(str(root / shard), framework="pt", device="cpu") as sf:
             for k in keys:
-                tgt_dev = torch.device("cpu") if k.startswith("model.visual.") else device
+                tgt_dev = device
                 t = sf.get_tensor(k).to(device=tgt_dev)
                 if k in param_dict:
                     if tuple(param_dict[k].shape) != tuple(t.shape):
@@ -518,6 +523,8 @@ def _load_physical_pruned_model_gpu(model_dir: Path, *, device: Optional[torch.d
             re_mod.to(device=device)
 
     model.eval()
+    if getattr(model, "device", device) != device:
+        raise RuntimeError(f"Physical model device={getattr(model, 'device', None)}, expected {device}")
     return model, tok
 
 

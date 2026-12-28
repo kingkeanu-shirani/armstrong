@@ -545,3 +545,91 @@ def test_detector_shootout_length_sorted_chunking_and_oom_backoff(tmp_path: Path
             assert max(bl) - min(bl) < 2000
     got_ids = {json.loads(ln)["item_id"] for ln in gzip.open(tmp_path / "raw_detector_i_parent_d_fit.jsonl.gz", "rt", encoding="utf-8") if ln.strip()}
     assert got_ids == {"vlong", "s1", "med", "s2", "long"}
+
+
+def test_physical_pruned_loader_places_visual_on_same_device_as_text_and_sets_sdpa(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    m34 = _load_mod("s34_w16a_phys_dev", SCRIPT_34)
+    text_cfg = Qwen3_5MoeTextConfig(
+        vocab_size=64, hidden_size=32, intermediate_size=64, moe_intermediate_size=16,
+        shared_expert_intermediate_size=16, num_hidden_layers=2, num_attention_heads=4,
+        num_key_value_heads=2, head_dim=8, num_experts=8, num_experts_per_tok=2,
+        layer_types=["linear_attention", "full_attention"],
+    )
+    vis_cfg = Qwen3_5MoeVisionConfig(depth=1, hidden_size=16, intermediate_size=32, num_heads=2, out_hidden_size=32)
+    cfg = Qwen3_5MoeConfig(text_config=text_cfg, vision_config=vis_cfg)
+    cfg.save_pretrained(str(tmp_path))
+    full = Qwen3_5MoeForConditionalGeneration(cfg).eval()
+    sd = {k: v.clone() for k, v in full.state_dict().items()}
+    save_file(sd, str(tmp_path / "model-00001-of-00001.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: "model-00001-of-00001.safetensors" for k in sd}}), encoding="utf-8"
+    )
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}), encoding="utf-8")
+
+    # Verify visual keys are NOT hardcoded to CPU and SDPA is selected by default
+    from safetensors import safe_open as real_safe_open
+
+    seen_devs = {}
+    orig_to = torch.Tensor.to
+    class _SpySf:
+        def __init__(self, path, framework="pt", device="cpu"):
+            self._inner = real_safe_open(path, framework=framework, device=device)
+        def __enter__(self):
+            self._sf = self._inner.__enter__()
+            return self
+        def __exit__(self, *a):
+            return self._inner.__exit__(*a)
+        def get_slice(self, k):
+            return self._sf.get_slice(k)
+        def get_tensor(self, k):
+            t = self._sf.get_tensor(k)
+            class _Wrap:
+                def __init__(self, ten, key):
+                    self._t, self._k = ten, key
+                def to(self, device=None, **kw):
+                    seen_devs[self._k] = str(device)
+                    return orig_to(self._t, device=torch.device("cpu"), **kw)
+            return _Wrap(t, k)
+
+    class _DummyTok:
+        pad_token_id = 0
+        eos_token_id = 1
+        padding_side = "left"
+
+    with (
+        patch("transformers.AutoTokenizer.from_pretrained", return_value=_DummyTok()),
+        patch("safetensors.safe_open", _SpySf),
+    ):
+        loaded, _ = m34._load_physical_pruned_model_gpu(tmp_path, device=torch.device("cpu"), dtype=torch.float32)
+    assert loaded.config._attn_implementation == "sdpa"
+    assert loaded.config.text_config._attn_implementation == "sdpa"
+    # Even better: check line-free invariant directly via sentinel device object matching check
+    vis_keys = [k for k in seen_devs if k.startswith("model.visual.")]
+    assert vis_keys, "expected visual keys loaded"
+    assert all(seen_devs[k] == "cpu" for k in vis_keys)
+
+    # Also spy with a sentinel device label (non-cpu) so hardcoded `torch.device('cpu')` for visual is caught!
+    seen_noncpu = {}
+    class _SpySf2(_SpySf):
+        def get_tensor(self, k):
+            t = self._sf.get_tensor(k)
+            class _Wrap2:
+                def __init__(self, ten, key):
+                    self._t, self._k = ten, key
+                def to(self, device=None, **kw):
+                    seen_noncpu[self._k] = device
+                    return orig_to(self._t, device=torch.device("cpu"), **kw)
+            return _Wrap2(t, k)
+
+    sentinel_dev = "cuda:0"
+    with (
+        patch("transformers.AutoTokenizer.from_pretrained", return_value=_DummyTok()),
+        patch("safetensors.safe_open", _SpySf2),
+    ):
+        try:
+            m34._load_physical_pruned_model_gpu(tmp_path, device=sentinel_dev, dtype=torch.float32)  # type: ignore[arg-type]
+        except (RuntimeError, AssertionError):
+            pass
+    assert all(seen_noncpu[k] == sentinel_dev for k in vis_keys), f"visual key sent to wrong device: {[(k, seen_noncpu[k]) for k in vis_keys[:3]]}"
