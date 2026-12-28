@@ -1,0 +1,86 @@
+{
+  "schema": "armstrong_wave16b_prep_summary_v1",
+  "task_id": "TASK-20261228-16B",
+  "timestamp_utc": "2026-12-28T12:04:00Z",
+  "evidence_class": "random_mini",
+  "actual_param_count": 0,
+  "sample_size_n": 126,
+  "token_cap": 0,
+  "cloud_spend_usd": 0.0,
+  "active_pods": 0,
+  "vault_v2b_opened": false,
+  "signed_code_commit_sha": "0f2ad8e796a77068954d13d9413a842db2863b17",
+  "delta_self_distill_lines": 440,
+  "delta_self_distill_under_450": true,
+  "four_surgical_upgrades": {
+    "1_superseded_stale_13a_13d": [
+      "TASK-20261227-13A",
+      "TASK-20261227-13B",
+      "TASK-20261227-13C",
+      "TASK-20261227-13D"
+    ],
+    "2_two_rung_shlora_and_s4_continuity": {
+      "rung1_40l_budget": {
+        "total_singletons": 1240,
+        "mtp_retained_experts": 64,
+        "bf16_delta_params": 116733440,
+        "bf16_delta_bytes_decimal": 233466880,
+        "total_logical_params_b": 7.165501,
+        "total_dir_est_gb_decimal": 4.9686,
+        "fits_physical_budget": true
+      },
+      "rung2_40l_budget": {
+        "total_singletons": 1240,
+        "mtp_retained_experts": 64,
+        "bf16_delta_params": 357578240,
+        "bf16_delta_bytes_decimal": 715156480,
+        "total_logical_params_b": 7.406346,
+        "total_dir_est_gb_decimal": 5.45029,
+        "fits_physical_budget": true
+      },
+      "fp32_gdn_cache_enforced_symmetrically": true,
+      "s4_seals_vault_v2b_but_runs_stage2_rsi": true
+    },
+    "3_multi_gen_zero_teacher_rsi": {
+      "module": "src/armstrong/rsi/delta_self_distill.py",
+      "line_count": 440,
+      "airgap_proof_fields": [
+        "parent_72gb_deleted",
+        "external_teacher_vram_bytes",
+        "ARMSTRONG_PURE_RSI_AIRGAP",
+        "pre_rsi_shard_sha256"
+      ],
+      "epic_zero_grad_preflight": true,
+      "uopsd_and_bwrap_rosd": true,
+      "strictly_convex_forward_kl_w_pos_gt_w_neg": true,
+      "disk_rollback_ppl_5pct_or_kl_0p05": true,
+      "cold_reload_paired_mcnemar_n01_gt_n10": true
+    },
+    "4_independent_reviewer_mutation_proofs": {
+      "signoff_path": "~/.local/share/armstrong_reviews/wave16b_prelaunch_signoff.json",
+      "mutations_tested": 6,
+      "mutations_caught": 6,
+      "approved_for_pod_boot": true,
+      "mutation_ids": [
+        "M1_rsi_airgap_base_shard_invariance",
+        "M2_ppl_5pct_disk_rollback",
+        "M3_obs_zero_grad_masking",
+        "M4_cold_reload_paired_mcnemar_promotion",
+        "M5_s4_continuity_vault_v2b_seal",
+        "M6_fp32_gdn_recurrent_cache"
+      ]
+    }
+  },
+  "clean_clone_verification": {
+    "commit_sha": "0f2ad8e796a77068954d13d9413a842db2863b17",
+    "pytest_passed": 126,
+    "pytest_skipped_untested_no_cuda": 2,
+    "pytest_subtests_passed": 2,
+    "pytest_failed": 0,
+    "elapsed_sec": 80.3,
+    "ring0_sha256_ok": true,
+    "ring1_ast_violations": 0,
+    "secret_scan_clean": true,
+    "all_gates_passed": true
+  }
+}
