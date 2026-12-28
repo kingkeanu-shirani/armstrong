@@ -110,9 +110,18 @@ Evaluated on identical `H_select` (`n=256`, `15,201` tokens, CPU FP32; not direc
 
 ## 5. Independent Reviewer Closure Summary (`v1.1.1`)
 
-*(Populated verbatim from the independent fresh reviewer's sign-off on the final audited commit; full 60-issue ledger in `docs/TECHNICAL_ISSUES_CLOSURE_LEDGER.md` and `artifacts/audit_overhaul_v110/TECHNICAL_ISSUES_CLOSURE_LEDGER.md`.)*
+Independently audited from a fresh read-only `/tmp` clone of code commit `9a52a3238fe826cd92a599e98d17413c2c6d68d1` by a separate reviewer agent (`60/60` raw evidence logs saved under `~/.local/share/armstrong_reviews/evidence/<id>/verify.log`, `57/57` throwaway-copy defect-reintroduction mutation tests caught with `returncode != 0`, clean-clone gate `109 passed, 2 skipped [UNTESTED_NO_CUDA], 2 subtests passed, 0 failed`, Ring-0 SHA-256 verified, Ring-1 AST firewall `0` violations). Full row-by-row ledger mirrored in `docs/TECHNICAL_ISSUES_CLOSURE_LEDGER.md` and `artifacts/audit_overhaul_v110/TECHNICAL_ISSUES_CLOSURE_LEDGER.md`.
 
-- **Status Tally (Pending Final Reviewer Sign-Off):** `OPEN` (`4.10`, `6.4`), `PENDING_GPU` (`1.1`, `1.3`, `1.4`, `1.6`, `1.7`, `1.8`, `1.9`, `2.9`, `2.10`, `3.1`, `7.4`), and verified closed issues synced via `scripts/sync_ledger_from_reviewer_verdicts.py --commit-sha <SHA>`.
+- **`OPEN` (`2 / 60`):** `4.10`, `6.4` — No target-scale self-improvement / `Gen-0 -> Gen-N` RSI loop exists.
+- **`PENDING_GPU` (`11 / 60`):**
+  - `1.1`, `1.3`, `1.4`, `1.6`, `1.7`, `1.8`, `1.9`, `2.9`, `2.10` — All local detector default-off, fail-closed threshold/quorum/router-hash, repeat-fire suppression, 3-way disjoint S1 shootout, and transcript-schema checks pass (including throwaway mutation tests), but the detector shootout has never run on real GPU errors.
+  - `3.1` — `VAULT_V2-A` (`n=320`) regraded for parent, winner, and random `4101`, but legacy `Brodmann` `VAULT_V2-A` accuracy has never run on GPU.
+  - `7.4` — Local `~/armstrong_recovery` discovery, real-weight CPU tests, and CPU `grouped_mm` parity pass, but CUDA `grouped_mm` parity tests remain `UNTESTED_NO_CUDA`.
+- **`CLOSED` (`47 / 60`):**
+  - **`CLOSED_VERIFIED` (`33`):** `1.2`, `2.1`, `2.2`, `2.3`, `2.4`, `2.5`, `2.6`, `2.7`, `2.8`, `3.2`, `3.4`, `3.5`, `3.6`, `3.7`, `3.8`, `4.1`, `4.2`, `4.7`, `4.9`, `5.2`, `5.7`, `6.1`, `6.2`, `6.3`, `6.5`, `7.1`, `7.2`, `7.3`, `7.5`, `7.7`, `7.8`, `7.9`, `7.10`.
+  - **`CLOSED_NEGATIVE_RESULT` (`1`):** `5.3` (5-step real GPU merge/pack progression on `6.636B` `Gen-0` collapsed to `H_test` PPL `236.2473` and fired S4).
+  - **`CLAIM_WITHDRAWN` (`13`):** `1.5`, `3.3`, `4.3`, `4.4`, `4.5`, `4.6`, `4.8`, `5.1`, `5.4`, `5.5`, `5.6`, `5.8`, `7.6`.
+- **Sign-Off Artifact:** `/home/keanu/.local/share/armstrong_reviews/final_v111_audit_signoff.json` (immutable sign-off naming the final commit SHA; verdicts file `/home/keanu/.local/share/armstrong_reviews/verdicts_9a52a3238fe826cd92a599e98d17413c2c6d68d1.jsonl`).
 
 ---
 
