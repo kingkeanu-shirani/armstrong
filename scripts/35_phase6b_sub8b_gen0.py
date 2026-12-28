@@ -184,6 +184,18 @@ def _write_checkpoint_health_report(
     return atomic_write_json(gen0_dir / "checkpoint_health_report.json", report)
 
 
+def _bwrap_functional() -> bool:
+    if shutil.which("bwrap") is None:
+        return False
+    from armstrong.rsi.ring0_evaluator import run_in_bwrap_sandbox
+
+    try:
+        rc, _o, _e, st = run_in_bwrap_sandbox("print('OK')\n", timeout_sec=5.0)
+        return bool(rc == 0 and st == "OK")
+    except RuntimeError:
+        return False
+
+
 def _load_disjoint_select_256(is_smoke: bool) -> List[Dict[str, Any]]:
     if is_smoke:
         return [
@@ -193,8 +205,17 @@ def _load_disjoint_select_256(is_smoke: bool) -> List[Dict[str, Any]]:
     s34 = _s34()
     sel_rows = s34.load_jsonl(_REPO_ROOT / "data/clean_v110/select_2028.jsonl")
     scr_rows = s34.load_jsonl(_REPO_ROOT / "data/clean_v110/screen_2027.jsonl")
-    combined = list(sel_rows) + list(scr_rows[: max(0, 256 - len(sel_rows))])
-    return combined[:256]
+    combined = (list(sel_rows) + list(scr_rows[: max(0, 256 - len(sel_rows))]))[:256]
+    if not _bwrap_functional():
+        non_code = [r for r in combined if str(r.get("domain", "")).lower() != "code"]
+        excl = len(combined) - len(non_code)
+        if excl > 0:
+            print(
+                f"[6b] bwrap unavailable/restricted; excluding {excl} code item(s) from disjoint select (evaluating {len(non_code)} non-code items; zero unsandboxed fallback).",
+                flush=True,
+            )
+        return non_code
+    return combined
 
 
 def _enforce_s4_vault_v2b_seal(gen0_summary_json: str) -> None:
@@ -803,7 +824,7 @@ def cold_reload_gen0_sub8b(
                     mod._buffers[b_name] = torch.zeros(buf.shape, dtype=buf.dtype, device="cpu")
 
     if not is_mini:
-        model.model.visual.to(device="cpu", dtype=dtype)
+        model.model.visual.to(device=device, dtype=dtype)
         model.model.language_model.to(device=device, dtype=dtype)
         model.lm_head.to(device=device, dtype=dtype)
     else:
@@ -873,21 +894,28 @@ def verify_cold_reloaded_vit_and_mtp_gpu(
     # 1. Real 27-block ViT execution across 3 distinct synthetic RGB images
     if hasattr(model, "model") and hasattr(model.model, "visual"):
         vis = model.model.visual
-        vcfg = model.config.vision_config
-        patch_dim = int(vcfg.in_channels) * int(vcfg.temporal_patch_size) * int(vcfg.patch_size) * int(vcfg.patch_size)
-        grid_thw = torch.tensor([[1, 4, 4]], dtype=torch.long)
-        embs = []
-        for img_seed in (1969, 1970, 1971):
-            gen = torch.Generator(device="cpu").manual_seed(img_seed)
-            pv = torch.randn((16, patch_dim), generator=gen, dtype=torch.bfloat16) * 0.1
-            vis_out = vis(pv, grid_thw=grid_thw)
-            vh = vis_out.last_hidden_state if hasattr(vis_out, "last_hidden_state") else (vis_out[0] if isinstance(vis_out, tuple) else vis_out)
-            embs.append(vh.float())
-        distinct = all(float((embs[i] - embs[j]).abs().max().item()) > 1e-4 for i in range(3) for j in range(i + 1, 3))
-        out["vit_executed"] = True
-        out["vit_output_shape"] = list(embs[0].shape)
-        out["vit_output_finite"] = bool(all(torch.isfinite(e).all().item() for e in embs))
-        out["vit_distinct_3_images"] = bool(distinct)
+        orig_vis_dev = next(vis.parameters()).device
+        if orig_vis_dev.type != "cpu":
+            vis.to(device="cpu")
+        try:
+            vcfg = model.config.vision_config
+            patch_dim = int(vcfg.in_channels) * int(vcfg.temporal_patch_size) * int(vcfg.patch_size) * int(vcfg.patch_size)
+            grid_thw = torch.tensor([[1, 4, 4]], dtype=torch.long)
+            embs = []
+            for img_seed in (1969, 1970, 1971):
+                gen = torch.Generator(device="cpu").manual_seed(img_seed)
+                pv = torch.randn((16, patch_dim), generator=gen, dtype=torch.bfloat16) * 0.1
+                vis_out = vis(pv, grid_thw=grid_thw)
+                vh = vis_out.last_hidden_state if hasattr(vis_out, "last_hidden_state") else (vis_out[0] if isinstance(vis_out, tuple) else vis_out)
+                embs.append(vh.float())
+            distinct = all(float((embs[i] - embs[j]).abs().max().item()) > 1e-4 for i in range(3) for j in range(i + 1, 3))
+            out["vit_executed"] = True
+            out["vit_output_shape"] = list(embs[0].shape)
+            out["vit_output_finite"] = bool(all(torch.isfinite(e).all().item() for e in embs))
+            out["vit_distinct_3_images"] = bool(distinct)
+        finally:
+            if orig_vis_dev.type != "cpu":
+                vis.to(device=orig_vis_dev)
 
     # 2. Real MTP-64 (NextN) execution + 2nd-token greedy speculative acceptance + real MTP-KL
     mtp_sd: Dict[str, torch.Tensor] = dict(reload_info.get("mtp_state_dict") or {})
@@ -2195,6 +2223,10 @@ def run_stage2_rsi_substage(args: argparse.Namespace) -> Dict[str, Any]:
         is_mini_smoke=is_smoke,
     )
     scoreboard["evidence_class"] = "random_mini" if is_smoke else "real_weights_gpu"
+    excl_code = (256 - len(select_items)) if (not is_smoke and len(select_items) < 256) else 0
+    scoreboard["select_code_excluded_no_bwrap"] = int(excl_code)
+    scoreboard["bwrap_available"] = bool(is_smoke or excl_code == 0)
+    atomic_write_json(out_dir / "rsi_proof_scoreboard.json", scoreboard)
     return scoreboard
 
 

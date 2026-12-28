@@ -717,3 +717,37 @@ def test_ridge_singleton_index_order_guard() -> None:
     src = (REPO_ROOT / "scripts/35_phase6b_sub8b_gen0.py").read_text(encoding="utf-8")
     assert "tok_m, pos_m = torch.where(ti_sub == e_loc)" in src
     assert "pos_m, tok_m = torch.where(ti_sub == e_loc)" not in src
+
+
+def test_cold_reload_visual_device_and_no_bwrap_select_filter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent CPU/CUDA model.generate device mismatch and non-bwrap code-item grader crashes."""
+    s35 = _load_mod("scripts/35_phase6b_sub8b_gen0.py", "s35_w16c_dev")
+    src = (REPO_ROOT / "scripts/35_phase6b_sub8b_gen0.py").read_text(encoding="utf-8")
+    assert 'model.model.visual.to(device=device, dtype=dtype)' in src
+    assert 'model.model.visual.to(device="cpu", dtype=dtype)' not in src
+    assert "vis.to(device=orig_vis_dev)" in src
+
+    data_dir = tmp_path / "data/clean_v110"
+    data_dir.mkdir(parents=True)
+    sel_rows = [{"item_id": f"sel_{i}", "domain": "code" if i < 13 else "math", "prompt": "p", "target": "1"} for i in range(220)]
+    scr_rows = [{"item_id": f"scr_{i}", "domain": "code" if i < 3 else "fact", "prompt": "p", "target": "a"} for i in range(40)]
+    (data_dir / "select_2028.jsonl").write_text("\n".join(json.dumps(r) for r in sel_rows) + "\n", encoding="utf-8")
+    (data_dir / "screen_2027.jsonl").write_text("\n".join(json.dumps(r) for r in scr_rows) + "\n", encoding="utf-8")
+    s34_mod = s35._s34()
+    monkeypatch.setattr(s35, "_s34", lambda: s34_mod)
+    monkeypatch.setattr(s35, "_REPO_ROOT", tmp_path)
+
+    monkeypatch.setattr(s35, "_bwrap_functional", lambda: True)
+    full_256 = s35._load_disjoint_select_256(False)
+    assert len(full_256) == 256
+    assert sum(1 for r in full_256 if str(r.get("domain", "")).lower() == "code") == 16
+
+    monkeypatch.setattr(s35, "_bwrap_functional", lambda: False)
+    nc_240 = s35._load_disjoint_select_256(False)
+    assert len(nc_240) == 240
+    assert all(str(r.get("domain", "")).lower() != "code" for r in nc_240)
+
+    rsi_src = (REPO_ROOT / "src/armstrong/rsi/delta_self_distill.py").read_text(encoding="utf-8")
+    assert 'verify_code_rollout_in_bwrap("pass\\n", timeout_sec=5.0)["passed"]' in rsi_src
+    assert len(rsi_src.splitlines()) < 450
+

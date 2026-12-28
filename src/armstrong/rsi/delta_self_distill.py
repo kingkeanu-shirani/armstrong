@@ -264,7 +264,7 @@ def _collect_wake_signals(
             pair = select_uopsd_consensus_pair(group, min_consensus=0.5)
             if pair is not None:
                 uopsd_pairs.append({"prompt": m_sub[idx_p], **pair})
-    bwrap_ok = True if is_mini_smoke else verify_code_rollout_in_bwrap("pass\n", timeout_sec=5.0)["status"] != "BWRAP_UNAVAILABLE"
+    bwrap_ok = True if is_mini_smoke else verify_code_rollout_in_bwrap("pass\n", timeout_sec=5.0)["passed"]
     for cp in (code_p[: (0 if (is_mini_smoke or not bwrap_ok) else 8)]):
         enc_c = {k: v.to(device) for k, v in tok([cp], return_tensors="pt", truncation=True, max_length=max_seq_len).items()}
         with torch.no_grad():
