@@ -1244,7 +1244,7 @@ class _GpuRealMtpHead(torch.nn.Module):
         mtp_cfg.num_hidden_layers = 1
         mtp_cfg.layer_types = ["full_attention"]
         if getattr(mtp_cfg, "_attn_implementation", None) is None:
-            mtp_cfg._attn_implementation = "eager"
+            mtp_cfg._attn_implementation = "sdpa"
         if getattr(mtp_cfg, "_experts_implementation", None) is None:
             mtp_cfg._experts_implementation = "eager"
         self.mtp_cfg = mtp_cfg
@@ -1839,6 +1839,18 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
         finally:
             for hh in hook_handles:
                 hh.remove()
+            try:
+                del out_bb
+            except UnboundLocalError:
+                pass
+            try:
+                del past
+            except UnboundLocalError:
+                pass
+            try:
+                del mtp_cache
+            except UnboundLocalError:
+                pass
         total_emitted_all += batch_emitted
         total_gen_sec += max(time.perf_counter() - t_b, 1e-6)
 
@@ -1913,14 +1925,49 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
         return results
 
     def _run_batch_with_oom_backoff(batch_items: Sequence[Mapping[str, Any]]) -> List[Tuple[Optional[Dict[str, Any]], Dict[str, Any]]]:
+        oom_hit = False
         try:
             return _run_batch(batch_items)
         except torch.cuda.OutOfMemoryError:
             if len(batch_items) <= 1:
                 raise
+            oom_hit = True
+        if oom_hit:
+            # Recurse outside `except` so Python drops `exc.__traceback__` locals (past/mtp_cache) before empty_cache()
             torch.cuda.empty_cache()
             mid = max(1, len(batch_items) // 2)
             return _run_batch_with_oom_backoff(batch_items[:mid]) + _run_batch_with_oom_backoff(batch_items[mid:])
+        raise RuntimeError("Unreachable OOM backoff state")
+
+    def _chunk_by_prompt_length(rows_in: Sequence[Mapping[str, Any]], base_bs: int) -> List[List[Mapping[str, Any]]]:
+        rows_sorted = sorted(
+            rows_in,
+            key=lambda r: (len(str(r.get("prompt") or r.get("text") or "")), str(r.get("orig_id") or r.get("item_id") or "")),
+        )
+        chunks: List[List[Mapping[str, Any]]] = []
+        idx = 0
+        while idx < len(rows_sorted):
+            # Cap batch size conservatively for long prompts to eliminate padding waste and OOM risk
+            cur_len = len(str(rows_sorted[idx].get("prompt") or rows_sorted[idx].get("text") or ""))
+            if cur_len > 3800:
+                cap_bs = 1
+            elif cur_len > 1800:
+                cap_bs = min(base_bs, 4)
+            elif cur_len > 900:
+                cap_bs = min(base_bs, 8)
+            else:
+                cap_bs = base_bs
+            # Also peek ahead so a long prompt never sneaks into a short batch of 16
+            chunk: List[Mapping[str, Any]] = []
+            while idx < len(rows_sorted) and len(chunk) < cap_bs:
+                nxt = rows_sorted[idx]
+                nxt_len = len(str(nxt.get("prompt") or nxt.get("text") or ""))
+                if chunk and ((nxt_len > 3800) or (nxt_len > 1800 and cap_bs > 4) or (nxt_len > 900 and cap_bs > 8)):
+                    break
+                chunk.append(nxt)
+                idx += 1
+            chunks.append(chunk)
+        return chunks
 
     for split_name, rows in splits.items():
         recs_l: List[Dict[str, Any]] = []
@@ -1928,8 +1975,9 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
         gz_raw = out_dir / f"raw_detector_{arm}_{split_name}.jsonl.gz"
         gz_fh = gzip.open(gz_raw, "wt", encoding="utf-8") if defer_grading else None
         try:
-            for b0 in range(0, len(rows), gen_bs):
-                b_items = rows[b0 : b0 + gen_bs]
+            chunks = _chunk_by_prompt_length(rows, gen_bs)
+            done_items = 0
+            for c_idx, b_items in enumerate(chunks):
                 out_pairs = _run_batch_with_oom_backoff(b_items)
                 for rec_opt, tx_r in out_pairs:
                     if defer_grading:
@@ -1939,12 +1987,13 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
                         assert rec_opt is not None
                         recs_l.append(rec_opt)
                     txs_l.append(tx_r)
+                done_items += len(out_pairs)
                 if gz_fh is not None:
                     gz_fh.flush()
-                if not is_smoke and (((b0 // gen_bs) + 1) % 4 == 0 or b0 + gen_bs >= len(rows)):
+                if not is_smoke and ((c_idx + 1) % 2 == 0 or done_items >= len(rows)):
                     tps_live = total_emitted_all / max(total_gen_sec, 1e-6)
                     print(
-                        f"[detector:{arm}:{split_name}] {min(b0 + gen_bs, len(rows))}/{len(rows)} "
+                        f"[detector:{arm}:{split_name}] {done_items}/{len(rows)} "
                         f"emitted={total_emitted_all} tps={tps_live:.1f} elapsed={time.perf_counter() - t0:.1f}s",
                         flush=True,
                     )

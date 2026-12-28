@@ -415,3 +415,133 @@ def test_score_vault_v2a_encrypted_roundtrip_and_usage_log(tmp_path: Path) -> No
         capture_output=True, text=True, check=False,
     )
     assert r_bad.returncode != 0 and "SHA-256 mismatch" in (r_bad.stderr + r_bad.stdout)
+
+
+def test_gpu_real_mtp_head_defaults_sdpa_and_matches_eager_parity() -> None:
+    import copy as _copy
+    from transformers import DynamicCache
+
+    m34 = _load_mod("s34_w16a_sdpa", SCRIPT_34)
+    text_cfg = Qwen3_5MoeTextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        num_experts=4,
+        num_experts_per_tok=2,
+        layer_types=["full_attention"],
+    )
+    mtp_sdpa = m34._GpuRealMtpHead(text_cfg, device=torch.device("cpu"), dtype=torch.float32).eval()
+    assert mtp_sdpa.mtp_cfg._attn_implementation == "sdpa"
+    torch.manual_seed(1969)
+    with torch.no_grad():
+        for p in mtp_sdpa.parameters():
+            p.normal_(0.0, 0.02)
+    eager_cfg = _copy.deepcopy(text_cfg)
+    eager_cfg._attn_implementation = "eager"
+    eager_cfg._experts_implementation = "eager"
+    mtp_eager = m34._GpuRealMtpHead(eager_cfg, device=torch.device("cpu"), dtype=torch.float32).eval()
+    mtp_eager.load_state_dict(mtp_sdpa.state_dict(), strict=True)
+
+    prev_h = torch.randn(2, 5, 32)
+    tok_emb = torch.randn(2, 5, 32)
+    m2 = torch.tensor([[0, 0, 0, 0, 0], [1, 1, 1, 1, 1]], dtype=torch.long)
+    pos = (m2.cumsum(-1) - 1).clamp_min(0)
+    with torch.no_grad():
+        os_ = mtp_sdpa.forward_hidden(prev_h, tok_emb, attn_mask_2d=m2, position_ids=pos, cache=DynamicCache())
+        oe_ = mtp_eager.forward_hidden(prev_h, tok_emb, attn_mask_2d=m2, position_ids=pos, cache=DynamicCache())
+    assert bool(torch.isfinite(os_).all().item())
+    assert float((os_ - oe_).abs().max().item()) < 1e-5
+    # Verify single-token decode step parity too
+    m2_step = torch.cat([m2, torch.ones((2, 1), dtype=torch.long)], dim=1)
+    pos_step = (m2_step.cumsum(-1) - 1).clamp_min(0)[:, -1:]
+    h1 = torch.randn(2, 1, 32)
+    e1 = torch.randn(2, 1, 32)
+    with torch.no_grad():
+        cs, ce = DynamicCache(), DynamicCache()
+        _ = mtp_sdpa.forward_hidden(prev_h, tok_emb, attn_mask_2d=m2, position_ids=pos, cache=cs)
+        _ = mtp_eager.forward_hidden(prev_h, tok_emb, attn_mask_2d=m2, position_ids=pos, cache=ce)
+        os1 = mtp_sdpa.forward_hidden(h1, e1, attn_mask_2d=m2_step, position_ids=pos_step, cache=cs)
+        oe1 = mtp_eager.forward_hidden(h1, e1, attn_mask_2d=m2_step, position_ids=pos_step, cache=ce)
+    assert bool(torch.isfinite(os1).all().item())
+    assert float((os1 - oe1).abs().max().item()) < 1e-5
+
+
+def test_detector_shootout_length_sorted_chunking_and_oom_backoff(tmp_path: Path) -> None:
+    import gzip
+    from unittest.mock import patch
+
+    m34 = _load_mod("s34_w16a_sort", SCRIPT_34)
+    base_model, _ = m34._build_mini_model_for_smoke()
+    seen_batch_lens: list[list[int]] = []
+    oom_once = {"done": False}
+    orig_bb = base_model.model
+
+    class _LenTok:
+        pad_token_id = 0
+        eos_token_id = 1
+        chat_template = None
+        padding_side = "left"
+
+        def __call__(self, texts, **kwargs):
+            lens = [max(2, len(t) // 100 + 2) for t in texts]
+            seen_batch_lens.append([len(t) for t in texts])
+            if len(texts) >= 2 and len(texts[0]) < 100 and not oom_once["done"]:
+                oom_once["done"] = True
+                raise torch.cuda.OutOfMemoryError("simulated OOM")
+            ml = max(lens)
+            ids = torch.zeros((len(texts), ml), dtype=torch.long)
+            mask = torch.zeros((len(texts), ml), dtype=torch.long)
+            for i, ln in enumerate(lens):
+                ids[i, ml - ln :] = 3
+                mask[i, ml - ln :] = 1
+            return {"input_ids": ids, "attention_mask": mask}
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "FINAL_ANSWER: 1"
+
+    rows = [
+        {"orig_id": "vlong", "domain": "code", "prompt": "X" * 4200, "target": "1"},
+        {"orig_id": "s1", "domain": "math", "prompt": "A" * 20, "target": "1"},
+        {"orig_id": "med", "domain": "arc", "prompt": "B" * 1200, "target": "1"},
+        {"orig_id": "s2", "domain": "math", "prompt": "C" * 30, "target": "1"},
+        {"orig_id": "long", "domain": "code", "prompt": "D" * 2100, "target": "1"},
+    ]
+    fake_splits = {"d_fit": rows, "d_tune_quorum": rows[:2], "d_test": rows[:2]}
+    ns = m34.parse_args([
+        "--substage", "6a_detector_shootout", "--arm", "i_parent",
+        "--output-dir", str(tmp_path), "--gen-batch-size", "16",
+        "--max-new-tokens", "2", "--defer-grading",
+    ])
+    with (
+        patch.object(m34, "_load_real_parent_model_gpu", return_value=(base_model, _LenTok())),
+        patch.object(m34._GpuRealMtpHead, "from_checkpoint_dir", side_effect=lambda *a, **k: m34._GpuRealMtpHead(base_model.config, device=torch.device("cpu"), dtype=torch.float32).eval()),
+        patch.object(m34, "load_jsonl", side_effect=lambda p: fake_splits[Path(p).stem]),
+        patch.object(m34, "validate_evidence_record", return_value=None),
+        patch.object(torch.cuda, "empty_cache", return_value=None),
+    ):
+        # Ensure MTP head weights are initialized so outputs are finite
+        orig_init = m34._GpuRealMtpHead.__init__
+        def _init_filled(self, *a, **k):
+            orig_init(self, *a, **k)
+            self.keys_loaded = 19
+            with torch.no_grad():
+                for p in self.parameters():
+                    p.normal_(0.0, 0.01)
+        with patch.object(m34._GpuRealMtpHead, "__init__", _init_filled):
+            m34.run_substage_6a_detector_shootout(ns)
+
+    assert oom_once["done"] is True
+    # Confirm long prompt (>3800), long (2100), and med (1200) were never grouped with short prompts
+    for bl in seen_batch_lens:
+        if any(x > 3800 for x in bl):
+            assert len(bl) == 1
+        if any(x > 1800 for x in bl):
+            assert max(bl) - min(bl) < 2000
+    got_ids = {json.loads(ln)["item_id"] for ln in gzip.open(tmp_path / "raw_detector_i_parent_d_fit.jsonl.gz", "rt", encoding="utf-8") if ln.strip()}
+    assert got_ids == {"vlong", "s1", "med", "s2", "long"}
