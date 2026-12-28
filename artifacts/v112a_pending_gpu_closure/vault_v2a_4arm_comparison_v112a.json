@@ -1,0 +1,174 @@
+{
+  "schema": "armstrong_vault_v2a_4arm_comparison_v112a",
+  "partition": "VAULT_V2-A",
+  "sample_size_n": 320,
+  "token_cap": 1024,
+  "grader": "frozen f522cda Ring-0 bwrap + armstrong_bcb_py310",
+  "excluded_grader_error_count": 0,
+  "arms": {
+    "i_parent_35p95b": {
+      "n": 320,
+      "correct": 124,
+      "accuracy": 0.3875,
+      "abstained": 0,
+      "abstention_rate": 0.0,
+      "truncated": 63,
+      "truncation_rate": 0.196875,
+      "by_domain": {
+        "fact": {
+          "n": 105,
+          "correct": 15,
+          "accuracy": 0.142857,
+          "abstained": 0,
+          "abstention_rate": 0.0,
+          "truncated": 5,
+          "truncation_rate": 0.047619
+        },
+        "code": {
+          "n": 105,
+          "correct": 39,
+          "accuracy": 0.371429,
+          "abstained": 0,
+          "abstention_rate": 0.0,
+          "truncated": 25,
+          "truncation_rate": 0.238095
+        },
+        "math": {
+          "n": 110,
+          "correct": 70,
+          "accuracy": 0.636364,
+          "abstained": 0,
+          "abstention_rate": 0.0,
+          "truncated": 33,
+          "truncation_rate": 0.3
+        }
+      }
+    },
+    "iii_winner_clean_reap_6092": {
+      "n": 320,
+      "correct": 108,
+      "accuracy": 0.3375,
+      "abstained": 0,
+      "abstention_rate": 0.0,
+      "truncated": 57,
+      "truncation_rate": 0.178125,
+      "by_domain": {
+        "fact": {
+          "n": 105,
+          "correct": 3,
+          "accuracy": 0.028571,
+          "abstained": 0,
+          "abstention_rate": 0.0,
+          "truncated": 13,
+          "truncation_rate": 0.12381
+        },
+        "code": {
+          "n": 105,
+          "correct": 29,
+          "accuracy": 0.27619,
+          "abstained": 0,
+          "abstention_rate": 0.0,
+          "truncated": 18,
+          "truncation_rate": 0.171429
+        },
+        "math": {
+          "n": 110,
+          "correct": 76,
+          "accuracy": 0.690909,
+          "abstained": 0,
+          "abstention_rate": 0.0,
+          "truncated": 26,
+          "truncation_rate": 0.236364
+        }
+      }
+    },
+    "ii_brodmann_physical_6092": {
+      "n": 320,
+      "correct": 71,
+      "accuracy": 0.221875,
+      "abstained": 0,
+      "abstention_rate": 0.0,
+      "truncated": 27,
+      "truncation_rate": 0.084375,
+      "actual_param_count_loaded_excl_mtp": 22050207088,
+      "actual_param_count_checkpoint_incl_mtp": 22895000000,
+      "by_domain": {
+        "math": {
+          "n": 110,
+          "correct": 49,
+          "truncated": 23,
+          "abstained": 0,
+          "accuracy": 0.445455
+        },
+        "code": {
+          "n": 105,
+          "correct": 22,
+          "truncated": 1,
+          "abstained": 0,
+          "accuracy": 0.209524
+        },
+        "fact": {
+          "n": 105,
+          "correct": 0,
+          "truncated": 3,
+          "abstained": 0,
+          "accuracy": 0.0
+        }
+      },
+      "usage_key": "81b567ea0d357244911bba7ce463db6608e171b2c33bd4c16bd9db4ae33a4ab5",
+      "weights_digest": "7c41196a46196179c828812b7e0ee57dfc8ac0d44714468e8c57dc4fb9e17c48",
+      "mask_hash": "928dc11e452a84ce46da097b7ece292cbbd46d71fe0b67eb31e1cc3c0e27d14d",
+      "encrypted_transcript_sha256": "ed6132817cdedd63d0882c4b177699229bac9532d4b24b585dde5baa78b7d0c0",
+      "model_only_tok_per_sec": 40.26,
+      "total_emitted_tokens": 68210
+    },
+    "iv_random_4101_6092": {
+      "n": 320,
+      "correct": 36,
+      "accuracy": 0.1125,
+      "abstained": 0,
+      "abstention_rate": 0.0,
+      "truncated": 90,
+      "truncation_rate": 0.28125,
+      "by_domain": {
+        "fact": {
+          "n": 105,
+          "correct": 3,
+          "accuracy": 0.028571,
+          "abstained": 0,
+          "abstention_rate": 0.0,
+          "truncated": 11,
+          "truncation_rate": 0.104762
+        },
+        "code": {
+          "n": 105,
+          "correct": 14,
+          "accuracy": 0.133333,
+          "abstained": 0,
+          "abstention_rate": 0.0,
+          "truncated": 31,
+          "truncation_rate": 0.295238
+        },
+        "math": {
+          "n": 110,
+          "correct": 19,
+          "accuracy": 0.172727,
+          "abstained": 0,
+          "abstention_rate": 0.0,
+          "truncated": 48,
+          "truncation_rate": 0.436364
+        }
+      }
+    }
+  },
+  "retention_vs_parent_pct": {
+    "iii_winner_clean_reap_6092": 87.1,
+    "ii_brodmann_physical_6092": 57.26,
+    "iv_random_4101_6092": 29.03
+  },
+  "delta_pp": {
+    "iii_winner_minus_ii_brodmann": 11.5625,
+    "ii_brodmann_minus_iv_random": 10.9375,
+    "iii_winner_minus_iv_random": 22.5
+  }
+}

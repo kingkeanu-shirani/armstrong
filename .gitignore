@@ -31,5 +31,11 @@ artifacts/*
 !artifacts/audit_overhaul_v110/cloud_spend_and_storage_receipt.json
 !artifacts/audit_overhaul_v110/transcripts_sample.jsonl
 artifacts/audit_overhaul_v110/phase6_downloads/
+!artifacts/v112a_pending_gpu_closure/
+artifacts/v112a_pending_gpu_closure/*
+!artifacts/v112a_pending_gpu_closure/wave16a_cloud_spend_receipt.json
+!artifacts/v112a_pending_gpu_closure/vault_v2a_4arm_comparison_v112a.json
+!artifacts/v112a_pending_gpu_closure/detector_shootout_combined_v112a.json
+!artifacts/v112a_pending_gpu_closure/transcripts_sample.jsonl
 artifacts/exploratory_pruning_v111/*.pt
 artifacts/exploratory_pruning_v111/*.npz

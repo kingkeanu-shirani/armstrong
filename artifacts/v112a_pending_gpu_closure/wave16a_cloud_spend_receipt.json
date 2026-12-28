@@ -1,0 +1,108 @@
+{
+  "schema": "armstrong_wave16a_cloud_spend_receipt_v1",
+  "task_id": "TASK-20261228-16A",
+  "timestamp_utc": "2026-12-28T11:23:30Z",
+  "initial_balance_usd": 57.492,
+  "mid_run_user_topup_usd": 20.0,
+  "effective_starting_pool_usd": 77.492,
+  "final_balance_usd": 63.1723,
+  "exact_total_spend_usd": 14.3197,
+  "hard_cap_usd": 15.0,
+  "under_cap_margin_usd": 0.6803,
+  "active_pods_after_teardown": 0,
+  "vault_v2b_uploaded_or_decrypted": false,
+  "hf_private_repo_created": "beyblado5/armstrong-qwen3.6-sub8b",
+  "primary_pods": {
+    "detector_pod_2s4qlc7hta45ju": {
+      "schema": "armstrong_wave16a_pod_receipt_v1",
+      "signed_commit_sha": "2d716a1c0b34acfe3fe5e5f7e4715f43cb8f0c8f",
+      "timestamp_utc": "2026-12-28T10:30:24Z",
+      "status": "FAILED_CLOUD_HALT",
+      "error": "RuntimeError: Sub-stage 6a_vault_v2a_ii_brodmann_physical exited rc=1 (logs downloaded to /home/keanu/projects/armstrong/artifacts/v112a_pending_gpu_closure/phase6_downloads/6a_vault_v2a_ii_brodmann_physical)",
+      "pod_id": "2s4qlc7hta45ju",
+      "selected_gpu": {
+        "gpu_id": "NVIDIA A100-SXM4-80GB",
+        "stock_status": "Medium",
+        "dc_stock_status": "Low",
+        "is_us_locality": true,
+        "secure_usd_hr": 2.19,
+        "preferred_dc": "US-MD-1",
+        "max_runtime_sec": 20136,
+        "cost_cap_usd": 12.25,
+        "remaining_cost_cap_usd": 12.25
+      },
+      "created_utc": "2026-12-28T05:49:48Z",
+      "deleted_utc": "2026-12-28T10:30:24Z",
+      "runtime_minutes": 280.6,
+      "estimated_spend_usd": 10.2418,
+      "hard_cap_usd": 12.25,
+      "pod_deleted": true,
+      "remaining_pods_after_teardown": 0,
+      "bwrap_available_in_pod": false,
+      "rest_stop_at_response": {
+        "stop_at_requested": "2026-12-28T11:04:52Z",
+        "ok": false,
+        "error": "URLError: <urlopen error [Errno -2] Name or service not known>"
+      },
+      "substages_completed": [
+        {
+          "name": "00_gpu_pytest",
+          "rc": 0,
+          "files": 2
+        },
+        {
+          "name": "01_preflight",
+          "rc": 0,
+          "files": 2
+        },
+        {
+          "name": "6a_detector_shootout_i_parent",
+          "rc": 0,
+          "files": 5
+        },
+        {
+          "name": "6a_detector_shootout_iii_winner",
+          "rc": 0,
+          "files": 5
+        }
+      ],
+      "vault_v2b_uploaded": false
+    },
+    "brodmann_pod_hmh4qrx9avrd02": {
+      "schema": "armstrong_wave16a_brodmann_pod_receipt_v1",
+      "signed_commit_sha": "d1ad5d8f6fc03543e54dea8ad417f5e1079ee2ad",
+      "timestamp_utc": "2026-12-28T11:22:13Z",
+      "status": "COMPLETED",
+      "error": null,
+      "pod_id": "hmh4qrx9avrd02",
+      "selected_gpu": {
+        "gpu_id": "NVIDIA A100-SXM4-80GB",
+        "stock_status": "Medium",
+        "dc_stock_status": "Low",
+        "is_us_locality": true,
+        "secure_usd_hr": 2.19,
+        "preferred_dc": "US-MD-1",
+        "max_runtime_sec": 2712,
+        "cost_cap_usd": 1.65,
+        "remaining_cost_cap_usd": 1.65
+      },
+      "created_utc": "2026-12-28T10:48:46Z",
+      "deleted_utc": "2026-12-28T11:22:13Z",
+      "runtime_minutes": 33.45,
+      "estimated_spend_usd": 1.2211,
+      "hard_cap_usd": 1.65,
+      "pod_deleted": true,
+      "remaining_pods_after_teardown": 0,
+      "substages_completed": [
+        {
+          "name": "6a_vault_v2a_ii_brodmann_physical",
+          "rc": 0,
+          "files": 3
+        }
+      ],
+      "vault_v2b_uploaded": false
+    }
+  },
+  "prior_aborted_preflight_attempts_spend_usd": 2.8568,
+  "note": "All aborted preflight/OpenMP/OOM/pip attempts deleted cleanly with pod list == []. Only data/clean_v110 and encrypted VAULT_V2-A uploaded."
+}
