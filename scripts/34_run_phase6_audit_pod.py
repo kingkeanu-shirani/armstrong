@@ -927,7 +927,9 @@ def run_substage_6a_vault_v2a(args: argparse.Namespace) -> Dict[str, Any]:
             raise FileNotFoundError(f"Sealed VAULT_V2-A file or key missing: {enc_path} / {kpath}")
         vault_part_sha = hashlib.sha256(enc_path.read_bytes()).hexdigest()
         weights_digest = compute_checkpoint_weights_digest(model_dir)
-        mask_hash = compute_canonical_mask_sha256(mask_ref_path if is_physical_brodmann else mask_map[arm])
+        mask_hash = compute_canonical_mask_sha256(
+            load_kept_map_from_mask_json(mask_ref_path) if (is_physical_brodmann and mask_ref_path is not None) else mask_map[arm]
+        )
         usage_key = compute_vault_usage_key(
             vault_partition_sha256=vault_part_sha,
             weights_digest=weights_digest,
@@ -1060,6 +1062,13 @@ def run_substage_score_vault_v2a_encrypted(args: argparse.Namespace) -> Dict[str
     vault_part_sha = hashlib.sha256(enc_vault_path.read_bytes()).hexdigest()
     if vault_part_sha != str(meta["vault_partition_sha256"]):
         raise RuntimeError(f"VAULT_V2-A SHA-256 mismatch: {vault_part_sha} != {meta['vault_partition_sha256']}")
+    expected_usage_key = compute_vault_usage_key(
+        vault_partition_sha256=vault_part_sha,
+        weights_digest=str(meta["weights_digest"]),
+        mask_hash=str(meta["mask_hash"]),
+    )
+    if usage_key != expected_usage_key:
+        raise RuntimeError(f"VAULT_V2-A usage_key mismatch: meta={usage_key} recomputed={expected_usage_key}")
 
     priv_key = serialization.load_pem_private_key(priv_path.read_bytes(), password=None)
     bundle = enc_tx_path.read_bytes()
@@ -1116,7 +1125,7 @@ def run_substage_score_vault_v2a_encrypted(args: argparse.Namespace) -> Dict[str
         usage_log = vdir / "usage_log.jsonl"
         existing = usage_log.read_text(encoding="utf-8") if usage_log.is_file() else ""
         already_done = any(
-            (json.loads(ln).get("usage_key") == usage_key and json.loads(ln).get("completed") and json.loads(ln).get("partition") == "A")
+            ((json.loads(ln).get("usage_key") or json.loads(ln).get("arm_fingerprint")) == usage_key and json.loads(ln).get("completed") and json.loads(ln).get("partition") == "A")
             for ln in existing.splitlines()
             if ln.strip()
         )
@@ -1593,6 +1602,10 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
                     })
                     row["observations"] = row.get("observations", [])
                     txs_s.append(row)
+            if set(r["item_id"] for r in recs_s) != set(splits_items[sn].keys()):
+                missing_ids = sorted(set(splits_items[sn].keys()) - set(r["item_id"] for r in recs_s))
+                extra_ids = sorted(set(r["item_id"] for r in recs_s) - set(splits_items[sn].keys()))
+                raise RuntimeError(f"Item-ID mismatch in {gz_in}: missing={missing_ids[:5]} extra={extra_ids[:5]}")
             split_records_sc[sn] = recs_s
             split_tx_sc[sn] = txs_s
         return _score_detector_records_and_write_outputs(
@@ -1711,6 +1724,7 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
             hook_handles.append(gate.register_forward_hook(_mk_hook(l_idx, gate)))
 
         t_b = time.perf_counter()
+        batch_emitted = 0
         try:
             with apply_pre_topk_router_mask(model, kept_map, num_experts=num_experts):
                 with torch.no_grad():
@@ -1744,11 +1758,13 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
 
                         if gpu_mtp_head is not None and mtp_cache is not None:
                             if step_i == 0:
-                                # Prefill MTP on prompt pairs (h_prompt[:, :-1], tok_emb[:, 1:]) if len >= 2
+                                # Prefill MTP on prompt pairs (h_prompt[:, :-1], tok_emb[:, 1:]) if len >= 2.
+                                # Use cur_mask[:, :-1] (NOT cur_mask[:, 1:]) so left-pad hidden states stay masked
+                                # matching src/armstrong/cortex/layer_major_streamer.py:584!
                                 p_h_all = out_bb.last_hidden_state
                                 if p_h_all.shape[1] >= 2:
                                     p_emb = embed_fn(input_ids[:, 1:])
-                                    p_mask_2d = cur_mask[:, 1:]
+                                    p_mask_2d = cur_mask[:, :-1]
                                     p_pos = (p_mask_2d.cumsum(-1) - 1).clamp_min(0)
                                     mtp_h_out = gpu_mtp_head.forward_hidden(
                                         p_h_all[:, :-1, :], p_emb, attn_mask_2d=p_mask_2d, position_ids=p_pos, cache=mtp_cache
@@ -1757,13 +1773,17 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
                                     p_main_c = probs.clamp_min(1e-12)
                                     q_logp = F.log_softmax(mtp_logits_f32, dim=-1)
                                     mkl_b = (p_main_c * (p_main_c.log() - q_logp)).sum(dim=-1).clamp_min(0.0).cpu().tolist()
+                                    for i in range(bsz):
+                                        if not bool(p_mask_2d[i].any().item()):
+                                            mkl_b[i] = 0.0
                                 else:
                                     mkl_b = [0.0] * bsz
                             else:
                                 assert prev_h_b is not None and mtp_prev_tok_emb is not None
-                                pos_cur = (cur_mask[:, 1:].cumsum(-1) - 1).clamp_min(0)[:, -1:]
+                                mtp_mask_2d = cur_mask[:, :-1]
+                                pos_cur = (mtp_mask_2d.cumsum(-1) - 1).clamp_min(0)[:, -1:]
                                 mtp_h_out = gpu_mtp_head.forward_hidden(
-                                    prev_h_b, mtp_prev_tok_emb, attn_mask_2d=cur_mask[:, 1:], position_ids=pos_cur, cache=mtp_cache
+                                    prev_h_b, mtp_prev_tok_emb, attn_mask_2d=mtp_mask_2d, position_ids=pos_cur, cache=mtp_cache
                                 )
                                 mtp_logits_f32 = F.linear(mtp_h_out[:, -1, :].to(lm_w.dtype), lm_w).float()
                                 p_main_c = probs.clamp_min(1e-12)
@@ -1807,7 +1827,7 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
                             step_rm[i].append({str(li): round(layer_fm_b[i][li] + layer_cm_b[i][li], 5) for li in range(num_layers)})
                             tid = int(tids_b[i])
                             gen_ids_b[i].append(tid)
-                            total_emitted_all += 1
+                            batch_emitted += 1
                             if eos_id is not None and tid == int(eos_id):
                                 saw_eos_b[i] = True
                                 finished[i] = True
@@ -1819,6 +1839,7 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
         finally:
             for hh in hook_handles:
                 hh.remove()
+        total_emitted_all += batch_emitted
         total_gen_sec += max(time.perf_counter() - t_b, 1e-6)
 
         results: List[Tuple[Optional[Dict[str, Any]], Dict[str, Any]]] = []

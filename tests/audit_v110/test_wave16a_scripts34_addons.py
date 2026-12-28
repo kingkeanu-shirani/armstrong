@@ -108,14 +108,20 @@ def test_gpu_real_mtp_head_loads_strict_and_fails_loudly_when_missing(tmp_path: 
     from transformers import DynamicCache
 
     cache = DynamicCache()
-    h0 = head.forward_hidden(
-        torch.randn(2, 4, 32),
-        torch.randn(2, 4, 32),
-        attn_mask_2d=torch.tensor([[0, 1, 1, 1], [1, 1, 1, 1]]),
-        position_ids=torch.tensor([[0, 0, 1, 2], [0, 1, 2, 3]]),
-        cache=cache,
-    )
+    prev_h0 = torch.randn(2, 4, 32)
+    cur_e0 = torch.randn(2, 4, 32)
+    mask0 = torch.tensor([[0, 1, 1, 1], [1, 1, 1, 1]])
+    pos0 = torch.tensor([[0, 0, 1, 2], [0, 1, 2, 3]])
+    h0 = head.forward_hidden(prev_h0, cur_e0, attn_mask_2d=mask0, position_ids=pos0, cache=cache)
     assert h0.shape == (2, 4, 32) and bool(torch.isfinite(h0).all().item())
+    # Verify exact embed_then_hidden concatenation order against manual reference (catches M2 mutation!)
+    ref_proj = head.fc(torch.cat([head.pre_fc_norm_embedding(cur_e0), head.pre_fc_norm_hidden(prev_h0)], dim=-1))
+    swp_proj = head.fc(torch.cat([head.pre_fc_norm_hidden(prev_h0), head.pre_fc_norm_embedding(cur_e0)], dim=-1))
+    assert float((ref_proj - swp_proj).abs().max().item()) > 1e-3
+    pe0 = head.rotary_emb(ref_proj, pos0)
+    m4_0 = head._build_4d_mask(mask0, 4, torch.float32)
+    ref_h0 = head.norm(head.layer(ref_proj, position_embeddings=pe0, attention_mask=m4_0, position_ids=pos0, cache=DynamicCache()))
+    assert float((h0 - ref_h0).abs().max().item()) <= 1e-5
     h1 = head.forward_hidden(
         torch.randn(2, 1, 32),
         torch.randn(2, 1, 32),
@@ -124,6 +130,98 @@ def test_gpu_real_mtp_head_loads_strict_and_fails_loudly_when_missing(tmp_path: 
         cache=cache,
     )
     assert h1.shape == (2, 1, 32) and bool(torch.isfinite(h1).all().item())
+
+
+def test_detector_shootout_bs2_left_padded_real_mtp_matches_bs1(tmp_path: Path) -> None:
+    """Regression test for W16A-B1: BS=2 left-padded real MTP-KL must match BS=1 exactly (incl. len-1 prompt)."""
+    from unittest.mock import patch
+
+    m34 = _load_mod("s34_w16a_mtp_par", SCRIPT_34)
+    text_cfg = Qwen3_5MoeTextConfig(
+        vocab_size=64, hidden_size=32, intermediate_size=64, moe_intermediate_size=16,
+        shared_expert_intermediate_size=16, num_hidden_layers=2, num_attention_heads=4,
+        num_key_value_heads=2, head_dim=8, num_experts=4, num_experts_per_tok=2,
+        layer_types=["linear_attention", "full_attention"],
+    )
+    cfg = Qwen3_5MoeConfig(text_config=text_cfg, vision_config=Qwen3_5MoeVisionConfig(depth=1, hidden_size=16, intermediate_size=32, num_heads=2))
+    cfg.save_pretrained(str(tmp_path))
+    torch.manual_seed(1969)
+    dl = Qwen3_5MoeDecoderLayer(text_cfg, layer_idx=1)
+    with torch.no_grad():
+        for name, param in dl.named_parameters():
+            param.fill_(1.0) if "norm" in name else param.normal_(0.0, 0.02)
+    mtp_t = {
+        "mtp.pre_fc_norm_embedding.weight": torch.ones(32),
+        "mtp.pre_fc_norm_hidden.weight": torch.ones(32),
+        "mtp.fc.weight": torch.randn(32, 64) * 0.05,
+        "mtp.norm.weight": torch.ones(32),
+        **{f"mtp.layers.0.{k}": v.clone() for k, v in dl.state_dict().items()},
+    }
+    save_file(mtp_t, str(tmp_path / "model-00001-of-00001.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: "model-00001-of-00001.safetensors" for k in mtp_t}}), encoding="utf-8"
+    )
+    mtp_head = m34._GpuRealMtpHead.from_checkpoint_dir(tmp_path, device=torch.device("cpu"), dtype=torch.float32)
+
+    base_model = Qwen3_5MoeForCausalLM(text_cfg).eval()
+    with torch.no_grad():
+        for name, param in base_model.named_parameters():
+            if not torch.isfinite(param).all():
+                param.normal_(0.0, 0.02)
+
+    class _VarTok:
+        pad_token_id = 0
+        eos_token_id = 63
+        chat_template = None
+        padding_side = "left"
+
+        def __call__(self, texts, return_tensors="pt", padding=True):
+            seqs = [[2, 3, 4] if t == "SHORT" else ([5] if t == "ONE" else [6, 7, 8, 9, 10]) for t in texts]
+            ml = max(len(s) for s in seqs)
+            ids = torch.zeros((len(seqs), ml), dtype=torch.long)
+            mask = torch.zeros((len(seqs), ml), dtype=torch.long)
+            for i, s in enumerate(seqs):
+                ids[i, ml - len(s) :] = torch.tensor(s, dtype=torch.long)
+                mask[i, ml - len(s) :] = 1
+            return {"input_ids": ids, "attention_mask": mask}
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "FINAL_ANSWER: 1"
+
+    def _run_case(bs: int, prompts: list[str], out_d: Path) -> dict[str, list[float]]:
+        ns = type("NS", (), {
+            "output_dir": str(out_d), "mini_smoke": False, "arm": "i_parent", "model_dir": str(tmp_path),
+            "defer_grading": True, "score_from_transcripts": "", "parent_outcomes_json": "",
+            "max_new_tokens": 4, "gen_batch_size": bs,
+        })()
+        fake_splits = {
+            "d_fit": [{"orig_id": f"p{i}", "domain": "math", "prompt": p, "target": "1"} for i, p in enumerate(prompts)],
+            "d_tune_quorum": [{"orig_id": "t0", "domain": "math", "prompt": "SHORT", "target": "1"}],
+            "d_test": [{"orig_id": "e0", "domain": "math", "prompt": "SHORT", "target": "1"}],
+        }
+        with (
+            patch.object(m34, "_load_real_parent_model_gpu", return_value=(base_model, _VarTok())),
+            patch.object(m34._GpuRealMtpHead, "from_checkpoint_dir", return_value=mtp_head),
+            patch.object(m34, "load_jsonl", side_effect=lambda p: fake_splits[Path(p).stem]),
+            patch.object(m34, "validate_evidence_record", return_value=None),
+        ):
+            m34.run_substage_6a_detector_shootout(ns)
+        import gzip
+        out = {}
+        with gzip.open(out_d / "raw_detector_i_parent_d_fit.jsonl.gz", "rt", encoding="utf-8") as fh:
+            for ln in fh:
+                r = json.loads(ln)
+                out[r["item_id"]] = r["per_step_mtp_kl"]
+        return out
+
+    r_bs1_s = _run_case(1, ["SHORT"], tmp_path / "b1_s")
+    r_bs1_o = _run_case(1, ["ONE"], tmp_path / "b1_o")
+    r_bs2_sl = _run_case(2, ["SHORT", "LONG"], tmp_path / "b2_sl")
+    r_bs2_ol = _run_case(2, ["ONE", "LONG"], tmp_path / "b2_ol")
+    for a, b in zip(r_bs1_s["p0"], r_bs2_sl["p0"]):
+        assert abs(a - b) <= 1e-4, f"BS=2 left-pad SHORT drifted vs BS=1: {r_bs1_s['p0']} vs {r_bs2_sl['p0']}"
+    for a, b in zip(r_bs1_o["p0"], r_bs2_ol["p0"]):
+        assert abs(a - b) <= 1e-4, f"BS=2 left-pad ONE drifted vs BS=1: {r_bs1_o['p0']} vs {r_bs2_ol['p0']}"
 
 
 def test_physical_pruned_model_loader_handles_heterogeneous_experts(tmp_path: Path) -> None:
@@ -255,6 +353,11 @@ def test_score_vault_v2a_encrypted_roundtrip_and_usage_log(tmp_path: Path) -> No
     enc_tx_p = tmp_path / "tx.enc"
     enc_tx_p.write_bytes(len(wk).to_bytes(4, "big") + wk + en + ct)
     tx_sha = hashlib.sha256(enc_tx_p.read_bytes()).hexdigest()
+    # Recompute content-addressed usage_key matching real SHA-256 values (blocks forged usage_key)
+    usage_key = m34.compute_vault_usage_key(vault_partition_sha256=v_sha, weights_digest="b" * 64, mask_hash="c" * 64)
+    ct = AESGCM(eph).encrypt(en, ("\n".join(json.dumps(x) for x in tx) + "\n").encode("utf-8"), f"VAULT_V2_TX-A-{usage_key}".encode("utf-8"))
+    enc_tx_p.write_bytes(len(wk).to_bytes(4, "big") + wk + en + ct)
+    tx_sha = hashlib.sha256(enc_tx_p.read_bytes()).hexdigest()
 
     meta_p = tmp_path / "meta.json"
     meta_p.write_text(
@@ -292,3 +395,23 @@ def test_score_vault_v2a_encrypted_roundtrip_and_usage_log(tmp_path: Path) -> No
     assert (vdir / "usage_log.jsonl").is_file()
     log_rec = json.loads((vdir / "usage_log.jsonl").read_text(encoding="utf-8").strip())
     assert log_rec["usage_key"] == usage_key and log_rec["completed"] is True
+
+    # Tampered SHA-256 in metadata MUST fail closed (catches M4 mutation!)
+    bad_meta_p = tmp_path / "bad_meta.json"
+    bad_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    bad_meta["encrypted_transcript_sha256"] = "0" * 64
+    bad_meta_p.write_text(json.dumps(bad_meta), encoding="utf-8")
+    r_bad = subprocess.run(
+        [
+            sys.executable, str(SCRIPT_34),
+            "--substage", "score_vault_v2a_encrypted",
+            "--output-dir", str(tmp_path / "out_bad"),
+            "--vault-dir", str(vdir),
+            "--vault-key-file", str(key_p),
+            "--deferred-meta-json", str(bad_meta_p),
+            "--encrypted-transcript-path", str(enc_tx_p),
+            "--transcript-privkey-file", str(priv_p),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_bad.returncode != 0 and "SHA-256 mismatch" in (r_bad.stderr + r_bad.stdout)
