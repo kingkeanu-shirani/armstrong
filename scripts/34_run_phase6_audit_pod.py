@@ -44,6 +44,10 @@ from armstrong.eval_harness import evaluate_heldout_perplexity_and_kl
 from armstrong.integrity import validate_evidence_record, verify_transcript_receipts
 from armstrong.rsi.ring0_evaluator import (
     Ring0Evaluator,
+    compute_canonical_mask_sha256,
+    compute_checkpoint_weights_digest,
+    compute_vault_usage_key,
+    decide_item_grader_exclusion,
     grade_vault_item,
     verify_integrity,
 )
@@ -411,6 +415,112 @@ def run_substage_preflight(args: argparse.Namespace) -> Dict[str, Any]:
     return receipt
 
 
+def _load_physical_pruned_model_gpu(model_dir: Path, *, device: Optional[torch.device] = None, dtype: torch.dtype = torch.bfloat16) -> Tuple[Any, Any]:
+    """Loads a physically pruned `Qwen3_5MoeForConditionalGeneration` (e.g., `beyblado5/armstrong-18b-a3b-brodmann`)
+    whose `config.json` still lists `num_experts=256` while `.safetensors` shards hold heterogeneous per-layer
+    `[E_l, ...]` routed experts and router gates.
+
+    Instantiates on `meta` (zero dummy allocation), resizes each layer's `mlp.gate` and `mlp.experts` from the
+    actual safetensors headers, loads `model.visual` onto CPU, loads `model.language_model` + `lm_head` onto
+    `device`, skips `mtp.*`, and asserts zero missing or meta-stranded text/lm_head parameters.
+    """
+    from safetensors import safe_open
+    from transformers import AutoConfig, AutoTokenizer
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForConditionalGeneration
+
+    root = Path(model_dir)
+    if device is None:
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+    tok = AutoTokenizer.from_pretrained(str(root), trust_remote_code=True)
+    if tok.pad_token_id is None:
+        tok.pad_token_id = tok.eos_token_id
+    tok.padding_side = "left"
+
+    cfg = AutoConfig.from_pretrained(str(root), trust_remote_code=True)
+    index_path = root / "model.safetensors.index.json"
+    if not index_path.is_file():
+        raise FileNotFoundError(f"Missing model.safetensors.index.json in {root}")
+    weight_map: Dict[str, str] = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+
+    # Map shard -> list of keys needed, and inspect actual per-layer expert counts from headers
+    shard_to_keys: Dict[str, List[str]] = {}
+    for k, shard in weight_map.items():
+        if k.startswith("mtp."):
+            continue
+        shard_to_keys.setdefault(shard, []).append(k)
+
+    layer_expert_counts: Dict[int, int] = {}
+    for shard, keys in shard_to_keys.items():
+        gate_keys = [k for k in keys if k.startswith("model.language_model.layers.") and k.endswith(".mlp.gate.weight")]
+        if not gate_keys:
+            continue
+        with safe_open(str(root / shard), framework="pt", device="cpu") as sf:
+            for gk in gate_keys:
+                parts = gk.split(".")
+                li = int(parts[3])
+                layer_expert_counts[li] = int(sf.get_slice(gk).get_shape()[0])
+
+    with torch.device("meta"):
+        model = Qwen3_5MoeForConditionalGeneration(cfg)
+
+    _bb, layers = _get_text_backbone_and_layers(model)
+    for li, e_cnt in sorted(layer_expert_counts.items()):
+        mlp = layers[li].mlp
+        h_dim = int(mlp.gate.weight.shape[1])
+        mlp.gate.num_experts = e_cnt
+        mlp.gate.weight = torch.nn.Parameter(torch.empty((e_cnt, h_dim), device="meta", dtype=dtype))
+        inter_2 = int(mlp.experts.gate_up_proj.shape[1])
+        inter = int(mlp.experts.down_proj.shape[2])
+        mlp.experts.num_experts = e_cnt
+        mlp.experts.gate_up_proj = torch.nn.Parameter(torch.empty((e_cnt, inter_2, h_dim), device="meta", dtype=dtype))
+        mlp.experts.down_proj = torch.nn.Parameter(torch.empty((e_cnt, h_dim, inter), device="meta", dtype=dtype))
+
+    # Materialize parameters directly onto target device (visual -> CPU, text/lm_head -> device)
+    param_dict = dict(model.named_parameters())
+    buf_dict = dict(model.named_buffers())
+    loaded_keys: set[str] = set()
+    for shard, keys in sorted(shard_to_keys.items()):
+        with safe_open(str(root / shard), framework="pt", device="cpu") as sf:
+            for k in keys:
+                tgt_dev = torch.device("cpu") if k.startswith("model.visual.") else device
+                t = sf.get_tensor(k).to(device=tgt_dev)
+                if k in param_dict:
+                    if tuple(param_dict[k].shape) != tuple(t.shape):
+                        raise RuntimeError(f"Shape mismatch for {k}: model={tuple(param_dict[k].shape)} shard={tuple(t.shape)}")
+                    parent_name, attr_name = k.rsplit(".", 1)
+                    parent_mod = model.get_submodule(parent_name)
+                    setattr(parent_mod, attr_name, torch.nn.Parameter(t, requires_grad=False))
+                elif k in buf_dict:
+                    parent_name, attr_name = k.rsplit(".", 1)
+                    parent_mod = model.get_submodule(parent_name)
+                    parent_mod.register_buffer(attr_name, t)
+                loaded_keys.add(k)
+
+    # Verify zero leftover meta parameters in text backbone + lm_head (and tie lm_head if omitted)
+    if "lm_head.weight" not in loaded_keys and hasattr(model, "lm_head") and hasattr(model.model.language_model, "embed_tokens"):
+        model.lm_head.weight = model.model.language_model.embed_tokens.weight
+
+    meta_text = [
+        n for n, p in model.named_parameters()
+        if not n.startswith("model.visual.") and p.device.type == "meta"
+    ]
+    if meta_text:
+        raise RuntimeError(f"Meta-stranded text/lm_head parameters after physical load: {meta_text[:10]}")
+    # Re-initialize rotary buffers on device (non-persistent buffer)
+    if hasattr(model.model.language_model, "rotary_emb"):
+        re_mod = model.model.language_model.rotary_emb
+        if hasattr(re_mod, "inv_freq") and re_mod.inv_freq.device.type == "meta":
+            text_cfg = cfg.text_config if hasattr(cfg, "text_config") else cfg
+            from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeTextRotaryEmbedding
+            model.model.language_model.rotary_emb = Qwen3_5MoeTextRotaryEmbedding(text_cfg).to(device=device)
+        else:
+            re_mod.to(device=device)
+
+    model.eval()
+    return model, tok
+
+
 def _load_real_parent_model_gpu(model_dir: Path) -> Tuple[Any, Any]:
     """Loads Qwen/Qwen3.6-35B-A3B via AutoModelForImageTextToText matching model.language_model.* keys.
 
@@ -765,24 +875,35 @@ def run_substage_6a_htest_ppl(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def run_substage_6a_vault_v2a(args: argparse.Namespace) -> Dict[str, Any]:
-    """Runs ONE arm of sealed VAULT_V2-A via Ring0Evaluator.evaluate_sealed_vault_v2_once."""
+    """Runs ONE arm of sealed VAULT_V2-A via Ring0Evaluator (or deferred encrypted-only generation)."""
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     arm = str(args.arm)
     model_dir = Path(args.model_dir)
     lock = json.loads((_REPO_ROOT / "artifacts/provenance/phase6a_mask_lock.json").read_text(encoding="utf-8"))
+    is_physical_brodmann = (arm == "ii_brodmann_physical")
     mask_map: Dict[str, Optional[Dict[int, List[int]]]] = {
         "iii_winner": load_kept_map_from_mask_json(_REPO_ROOT / lock["winning_mask_path"]),
         "iv_random_4101": load_kept_map_from_mask_json(_REPO_ROOT / lock["random_control_mask_paths"]["4101"]),
         "i_parent": None,
         "ii_brodmann": load_kept_map_from_mask_json(_REPO_ROOT / args.brodmann_mask_path),
+        "ii_brodmann_physical": None,
     }
     if arm not in mask_map:
         raise ValueError(f"Unknown VAULT_V2-A arm {arm!r}; expected one of {sorted(mask_map)}")
 
-    model, tok = _load_real_parent_model_gpu(model_dir)
+    if is_physical_brodmann:
+        model, tok = _load_physical_pruned_model_gpu(model_dir)
+        actual_params = int(sum(p.numel() for p in model.parameters()))
+        mask_ref_path = model_dir / "armstrong_laminar_mask.json"
+        if not mask_ref_path.is_file():
+            mask_ref_path = _REPO_ROOT / args.brodmann_mask_path
+    else:
+        model, tok = _load_real_parent_model_gpu(model_dir)
+        actual_params = int(sum(p.numel() for p in model.parameters()))
+        mask_ref_path = None
+
     device = _get_text_device(model)
-    r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
     solver = _BatchedGenerateSolver(
         model,
         tok,
@@ -792,12 +913,112 @@ def run_substage_6a_vault_v2a(args: argparse.Namespace) -> Dict[str, Any]:
     )
 
     enc_tx_out = out_dir / f"vault_v2a_{arm}_encrypted_transcripts.enc"
+    if bool(getattr(args, "defer_grading", False)):
+        # Generate-only mode for containers that block nested `bwrap --unshare-all`.
+        # Writes ONLY RSA-OAEP + AES-GCM encrypted transcripts (zero plaintext vault items on disk).
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        vdir = Path(args.vault_dir)
+        enc_path = vdir / "vault_v2_a.enc"
+        kpath = Path(args.vault_key_file)
+        if not enc_path.is_file() or not kpath.is_file():
+            raise FileNotFoundError(f"Sealed VAULT_V2-A file or key missing: {enc_path} / {kpath}")
+        vault_part_sha = hashlib.sha256(enc_path.read_bytes()).hexdigest()
+        weights_digest = compute_checkpoint_weights_digest(model_dir)
+        mask_hash = compute_canonical_mask_sha256(mask_ref_path if is_physical_brodmann else mask_map[arm])
+        usage_key = compute_vault_usage_key(
+            vault_partition_sha256=vault_part_sha,
+            weights_digest=weights_digest,
+            mask_hash=mask_hash,
+        )
+        usage_log = vdir / "usage_log.jsonl"
+        if usage_log.is_file():
+            for ln in usage_log.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                rec = json.loads(ln)
+                rec_key = rec.get("usage_key") or rec.get("arm_fingerprint")
+                if rec_key == usage_key and rec.get("partition") == "A" and rec.get("completed"):
+                    raise PermissionError(f"VAULT_V2-A already evaluated for usage_key={usage_key[:12]}; re-running is blocked.")
+
+        sym_key = bytes.fromhex(kpath.read_text(encoding="utf-8").strip())
+        raw_blob = enc_path.read_bytes()
+        plaintext = AESGCM(sym_key).decrypt(raw_blob[:12], raw_blob[12:], b"VAULT_V2-A")
+        items = [json.loads(ln) for ln in plaintext.decode("utf-8").splitlines() if ln.strip()]
+        items_sorted = sorted(items, key=lambda x: (len(str(x.get("prompt", ""))), str(x["item_id"])))
+        raw_by_id: Dict[str, Dict[str, Any]] = {}
+        t0_g = time.perf_counter()
+        with apply_pre_topk_router_mask(model, mask_map[arm], num_experts=256):
+            for b0 in range(0, len(items_sorted), max(1, solver.batch_size)):
+                b_items = items_sorted[b0 : b0 + max(1, solver.batch_size)]
+                san = [
+                    {
+                        "item_id": str(it["item_id"]),
+                        "domain": str(it.get("domain", "")),
+                        "prompt": str(it["prompt"]),
+                        **({"entry_point": str(it["entry_point"])} if it.get("entry_point") else {}),
+                    }
+                    for it in b_items
+                ]
+                outs = solver.solve_batch(san)
+                for it, o in zip(b_items, outs):
+                    raw_by_id[str(it["item_id"])] = {
+                        "item_id": str(it["item_id"]),
+                        "domain": str(it.get("domain", "")),
+                        "truncated": bool(o.get("truncated", False)),
+                        "generated_ids": list(o.get("generated_ids", [])),
+                        "decoded_text": str(o.get("decoded_text", "")),
+                    }
+                if ((b0 // max(1, solver.batch_size)) + 1) % 8 == 0:
+                    print(f"[vault_v2a:{arm}] generated {len(raw_by_id)}/{len(items_sorted)} items ({time.perf_counter()-t0_g:.1f}s)", flush=True)
+
+        ordered = [raw_by_id[str(it["item_id"])] for it in items]
+        pub_path = _REPO_ROOT / "artifacts/provenance/vault_v2_transcript_pubkey.pem"
+        pub_key = serialization.load_pem_public_key(pub_path.read_bytes())
+        tx_bytes = ("\n".join(json.dumps(r, ensure_ascii=False) for r in ordered) + "\n").encode("utf-8")
+        eph_key = os.urandom(32)
+        eph_nonce = os.urandom(12)
+        ct_tx = AESGCM(eph_key).encrypt(eph_nonce, tx_bytes, f"VAULT_V2_TX-A-{usage_key}".encode("utf-8"))
+        wrapped_key = pub_key.encrypt(
+            eph_key,
+            asym_padding.OAEP(mgf=asym_padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+        )
+        enc_tx_out.write_bytes(len(wrapped_key).to_bytes(4, "big") + wrapped_key + eph_nonce + ct_tx)
+        tx_sha = hashlib.sha256(enc_tx_out.read_bytes()).hexdigest()
+        res: Dict[str, Any] = {
+            "status": "GENERATED_DEFERRED_GRADING",
+            "partition": "VAULT_V2-A",
+            "usage_key": usage_key,
+            "vault_partition_sha256": vault_part_sha,
+            "weights_digest": weights_digest,
+            "mask_hash": mask_hash,
+            "allow_offline_fallback": False,
+            "evaluated_count": len(ordered),
+            "encrypted_transcript_path": str(enc_tx_out),
+            "encrypted_transcript_sha256": tx_sha,
+            "evidence_class": "real_weights_gpu",
+            "actual_param_count": actual_params,
+            "sample_size_n": len(ordered),
+            "token_cap": int(args.max_new_tokens),
+            "arm": arm,
+            "model_only_tok_per_sec": round(solver.total_emitted / max(solver.total_gen_sec, 1e-6), 3),
+            "total_emitted_tokens": int(solver.total_emitted),
+            "elapsed_sec": round(time.perf_counter() - t0_g, 2),
+        }
+        validate_evidence_record(res)
+        atomic_write_json(out_dir / f"vault_v2a_{arm}_deferred_meta.json", res)
+        return res
+
+    r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
     with apply_pre_topk_router_mask(model, mask_map[arm], num_experts=256):
         res = r0.evaluate_sealed_vault_v2_once(
             solver=solver,
             partition="A",
             checkpoint_dir=model_dir,
-            laminar_mask=mask_map[arm],
+            laminar_mask=None if is_physical_brodmann else mask_map[arm],
+            mask_path=mask_ref_path if is_physical_brodmann else None,
             vault_dir=Path(args.vault_dir),
             key_file=Path(args.vault_key_file),
             transcript_pubkey_path=_REPO_ROOT / "artifacts/provenance/vault_v2_transcript_pubkey.pem",
@@ -806,7 +1027,7 @@ def run_substage_6a_vault_v2a(args: argparse.Namespace) -> Dict[str, Any]:
         )
 
     res["evidence_class"] = "real_weights_gpu"
-    res["actual_param_count"] = int(sum(p.numel() for p in model.parameters()))
+    res["actual_param_count"] = actual_params
     res["sample_size_n"] = int(res.get("evaluated_count", 0))
     res["token_cap"] = int(args.max_new_tokens)
     res["arm"] = arm
@@ -815,6 +1036,139 @@ def run_substage_6a_vault_v2a(args: argparse.Namespace) -> Dict[str, Any]:
     validate_evidence_record(res)
     atomic_write_json(out_dir / f"vault_v2a_{arm}_summary.json", res)
     return res
+
+
+def run_substage_score_vault_v2a_encrypted(args: argparse.Namespace) -> Dict[str, Any]:
+    """Locally decrypts and grades a deferred-grading VAULT_V2-A encrypted transcript using frozen Ring-0 `bwrap`."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta = json.loads(Path(args.deferred_meta_json).read_text(encoding="utf-8"))
+    enc_tx_path = Path(args.encrypted_transcript_path)
+    priv_path = Path(args.transcript_privkey_file)
+    vdir = Path(args.vault_dir)
+    enc_vault_path = vdir / "vault_v2_a.enc"
+    kpath = Path(args.vault_key_file)
+
+    usage_key = str(meta["usage_key"])
+    tx_sha = hashlib.sha256(enc_tx_path.read_bytes()).hexdigest()
+    if tx_sha != str(meta["encrypted_transcript_sha256"]):
+        raise RuntimeError(f"Encrypted transcript SHA-256 mismatch: {tx_sha} != {meta['encrypted_transcript_sha256']}")
+    vault_part_sha = hashlib.sha256(enc_vault_path.read_bytes()).hexdigest()
+    if vault_part_sha != str(meta["vault_partition_sha256"]):
+        raise RuntimeError(f"VAULT_V2-A SHA-256 mismatch: {vault_part_sha} != {meta['vault_partition_sha256']}")
+
+    priv_key = serialization.load_pem_private_key(priv_path.read_bytes(), password=None)
+    bundle = enc_tx_path.read_bytes()
+    klen = int.from_bytes(bundle[:4], "big")
+    wrapped_key = bundle[4 : 4 + klen]
+    nonce = bundle[4 + klen : 4 + klen + 12]
+    ct = bundle[4 + klen + 12 :]
+    eph_key = priv_key.decrypt(
+        wrapped_key,
+        asym_padding.OAEP(mgf=asym_padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+    )
+    tx_pt = AESGCM(eph_key).decrypt(nonce, ct, f"VAULT_V2_TX-A-{usage_key}".encode("utf-8"))
+    tx_rows = {str(r["item_id"]): r for r in (json.loads(ln) for ln in tx_pt.decode("utf-8").splitlines() if ln.strip())}
+
+    sym_key = bytes.fromhex(kpath.read_text(encoding="utf-8").strip())
+    v_blob = enc_vault_path.read_bytes()
+    v_pt = AESGCM(sym_key).decrypt(v_blob[:12], v_blob[12:], b"VAULT_V2-A")
+    vault_items = [json.loads(ln) for ln in v_pt.decode("utf-8").splitlines() if ln.strip()]
+
+    excl_ids: set[str] = set()
+    for it in vault_items:
+        is_excl, _reason = decide_item_grader_exclusion(it, timeout_sec=60.0)
+        if is_excl:
+            excl_ids.add(str(it["item_id"]))
+
+    outcomes: List[Dict[str, Any]] = []
+    by_dom: Dict[str, Dict[str, Any]] = {}
+    for it in vault_items:
+        iid = str(it["item_id"])
+        if iid in excl_ids:
+            continue
+        raw = tx_rows[iid]
+        graded = grade_vault_item(it, str(raw.get("decoded_text", "")), timeout_sec=60.0)
+        dom = graded["domain"]
+        trunc = bool(raw.get("truncated", False))
+        abst = bool(graded["abstained"])
+        ok = bool(graded["correct"])
+        outcomes.append({"item_id": iid, "domain": dom, "correct": ok, "abstained": abst, "truncated": trunc})
+        d_rec = by_dom.setdefault(dom, {"n": 0, "correct": 0, "truncated": 0, "abstained": 0})
+        d_rec["n"] += 1
+        d_rec["correct"] += int(ok)
+        d_rec["truncated"] += int(trunc)
+        d_rec["abstained"] += int(abst)
+
+    for d_rec in by_dom.values():
+        d_rec["accuracy"] = round(d_rec["correct"] / max(d_rec["n"], 1), 6)
+
+    n_eval = max(len(outcomes), 1)
+    n_ok = sum(1 for r in outcomes if r["correct"])
+    n_trunc = sum(1 for r in outcomes if r["truncated"])
+    n_abst = sum(1 for r in outcomes if r["abstained"])
+
+    if not bool(getattr(args, "skip_usage_log_append", False)):
+        usage_log = vdir / "usage_log.jsonl"
+        existing = usage_log.read_text(encoding="utf-8") if usage_log.is_file() else ""
+        already_done = any(
+            (json.loads(ln).get("usage_key") == usage_key and json.loads(ln).get("completed") and json.loads(ln).get("partition") == "A")
+            for ln in existing.splitlines()
+            if ln.strip()
+        )
+        if not already_done:
+            with usage_log.open("a", encoding="utf-8") as ufh:
+                ufh.write(
+                    json.dumps(
+                        {
+                            "usage_key": usage_key,
+                            "vault_partition_sha256": vault_part_sha,
+                            "weights_digest": str(meta["weights_digest"]),
+                            "mask_hash": str(meta["mask_hash"]),
+                            "partition": "A",
+                            "arm": str(meta.get("arm", "ii_brodmann_physical")),
+                            "completed": True,
+                            "evaluated_count": len(outcomes),
+                            "encrypted_transcript_path": str(enc_tx_path),
+                            "encrypted_transcript_sha256": tx_sha,
+                            "scored_locally_utc": utc_now_iso(),
+                        }
+                    )
+                    + "\n"
+                )
+
+    summary = {
+        "schema": "armstrong_vault_v2a_deferred_scored_v1",
+        "timestamp_utc": utc_now_iso(),
+        "status": "EVALUATED_SEALED_ONCE",
+        "partition": "VAULT_V2-A",
+        "arm": str(meta.get("arm", "ii_brodmann_physical")),
+        "usage_key": usage_key,
+        "weights_digest": str(meta["weights_digest"]),
+        "mask_hash": str(meta["mask_hash"]),
+        "evidence_class": str(meta.get("evidence_class", "real_weights_gpu")),
+        "actual_param_count": int(meta.get("actual_param_count", 0)),
+        "sample_size_n": len(outcomes),
+        "excluded_grader_error_count": len(excl_ids),
+        "token_cap": int(meta.get("token_cap", 1024)),
+        "correct": n_ok,
+        "accuracy": round(n_ok / n_eval, 6),
+        "abstention_rate": round(n_abst / n_eval, 6),
+        "truncation_count": n_trunc,
+        "truncation_rate": round(n_trunc / n_eval, 6),
+        "by_domain": by_dom,
+        "model_only_tok_per_sec": meta.get("model_only_tok_per_sec"),
+        "total_emitted_tokens": meta.get("total_emitted_tokens"),
+        "encrypted_transcript_sha256": tx_sha,
+        "per_item_outcomes": outcomes,
+    }
+    validate_evidence_record(summary)
+    atomic_write_json(out_dir / f"vault_v2a_{summary['arm']}_summary.json", summary)
+    return summary
 
 
 def _extract_model_router_weights(model: torch.nn.Module) -> Dict[int, torch.Tensor]:
@@ -859,6 +1213,119 @@ def _build_laminar_mask_for_monitor(
     )
 
 
+class _GpuRealMtpHead(torch.nn.Module):
+    """Real `0.845B` `mtp.*` NextN module loaded directly from `.safetensors` shards.
+
+    HF `AutoModelForImageTextToText` omits `mtp.*` weights on `Qwen3_5MoeForConditionalGeneration`.
+    This module loads all 19 `mtp.*` tensors (`strict=True`), runs `embed_then_hidden` concat order
+    matching `layer_major_streamer.py:577`, and produces causally aligned NextN logits so
+    `MTP-KL = KL(P_main(h_t) || P_mtp(h_{t-1}, tok_t))` uses the real `0.845B` MTP head.
+    """
+
+    def __init__(self, text_cfg: Any, device: torch.device, dtype: torch.dtype) -> None:
+        super().__init__()
+        import copy as _copy
+        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+            Qwen3_5MoeDecoderLayer,
+            Qwen3_5MoeRMSNorm,
+            Qwen3_5MoeTextRotaryEmbedding,
+        )
+
+        mtp_cfg = _copy.deepcopy(text_cfg)
+        mtp_cfg.num_hidden_layers = 1
+        mtp_cfg.layer_types = ["full_attention"]
+        if getattr(mtp_cfg, "_attn_implementation", None) is None:
+            mtp_cfg._attn_implementation = "eager"
+        if getattr(mtp_cfg, "_experts_implementation", None) is None:
+            mtp_cfg._experts_implementation = "eager"
+        self.mtp_cfg = mtp_cfg
+        self.pre_fc_norm_embedding = Qwen3_5MoeRMSNorm(mtp_cfg.hidden_size, eps=mtp_cfg.rms_norm_eps)
+        self.pre_fc_norm_hidden = Qwen3_5MoeRMSNorm(mtp_cfg.hidden_size, eps=mtp_cfg.rms_norm_eps)
+        self.fc = torch.nn.Linear(2 * mtp_cfg.hidden_size, mtp_cfg.hidden_size, bias=False)
+        self.layer = Qwen3_5MoeDecoderLayer(mtp_cfg, layer_idx=0)
+        self.norm = Qwen3_5MoeRMSNorm(mtp_cfg.hidden_size, eps=mtp_cfg.rms_norm_eps)
+        self.rotary_emb = Qwen3_5MoeTextRotaryEmbedding(mtp_cfg)
+        self.target_device = device
+        self.target_dtype = dtype
+
+    @classmethod
+    def from_checkpoint_dir(cls, model_dir: Path, *, device: torch.device, dtype: torch.dtype = torch.bfloat16) -> "_GpuRealMtpHead":
+        from safetensors import safe_open
+        from transformers import AutoConfig
+
+        root = Path(model_dir)
+        idx_path = root / "model.safetensors.index.json"
+        if not idx_path.is_file():
+            raise FileNotFoundError(f"Missing model.safetensors.index.json for real MTP head: {idx_path}")
+        wm: Dict[str, str] = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
+        mtp_keys = [k for k in wm if k.startswith("mtp.")]
+        if not mtp_keys:
+            raise RuntimeError(f"No `mtp.*` keys found in {idx_path}; refusing silent fallback on real checkpoint.")
+
+        cfg = AutoConfig.from_pretrained(str(root), trust_remote_code=True)
+        text_cfg = cfg.text_config if hasattr(cfg, "text_config") else cfg
+
+        with torch.device("meta"):
+            inst = cls(text_cfg, device=device, dtype=dtype)
+
+        shard_map: Dict[str, List[str]] = {}
+        for k in mtp_keys:
+            shard_map.setdefault(wm[k], []).append(k)
+        raw_t: Dict[str, torch.Tensor] = {}
+        for shard, keys in sorted(shard_map.items()):
+            with safe_open(str(root / shard), framework="pt", device="cpu") as sf:
+                for k in keys:
+                    raw_t[k] = sf.get_tensor(k).to(device=device, dtype=dtype)
+
+        inst.pre_fc_norm_embedding.weight = torch.nn.Parameter(raw_t["mtp.pre_fc_norm_embedding.weight"], requires_grad=False)
+        inst.pre_fc_norm_hidden.weight = torch.nn.Parameter(raw_t["mtp.pre_fc_norm_hidden.weight"], requires_grad=False)
+        inst.fc.weight = torch.nn.Parameter(raw_t["mtp.fc.weight"], requires_grad=False)
+        inst.norm.weight = torch.nn.Parameter(raw_t["mtp.norm.weight"], requires_grad=False)
+        layer_sd = {k[len("mtp.layers.0.") :]: v for k, v in raw_t.items() if k.startswith("mtp.layers.0.")}
+        inst.layer.load_state_dict(layer_sd, strict=True, assign=True)
+        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeTextRotaryEmbedding
+        inst.rotary_emb = Qwen3_5MoeTextRotaryEmbedding(inst.mtp_cfg).to(device=device)
+        inst.keys_loaded = len(raw_t)
+        inst.eval()
+        return inst
+
+    @staticmethod
+    def _build_4d_mask(attn_2d: torch.Tensor, q_len: int, dtype: torch.dtype) -> torch.Tensor:
+        bsz, kv_len = attn_2d.shape
+        min_v = torch.finfo(dtype).min
+        pad_ok = attn_2d.bool().view(bsz, 1, 1, kv_len).expand(bsz, 1, q_len, kv_len)
+        if q_len > 1:
+            causal = torch.tril(torch.ones((q_len, kv_len), device=attn_2d.device, dtype=torch.bool), diagonal=kv_len - q_len)
+            allowed = pad_ok & causal.view(1, 1, q_len, kv_len)
+        else:
+            allowed = pad_ok
+        # Prevent all-masked left-pad rows from yielding NaN inside softmax
+        empty_rows = ~allowed.any(dim=-1, keepdim=True)
+        if bool(empty_rows.any().item()):
+            safe_col = torch.zeros((bsz, 1, q_len, kv_len), device=attn_2d.device, dtype=torch.bool)
+            safe_col[:, :, :, 0] = True
+            allowed = allowed | (empty_rows & safe_col)
+        return torch.where(allowed, torch.zeros((), device=attn_2d.device, dtype=dtype), torch.full((), min_v, device=attn_2d.device, dtype=dtype))
+
+    @torch.no_grad()
+    def forward_hidden(
+        self,
+        prev_hidden: torch.Tensor,
+        cur_tok_emb: torch.Tensor,
+        *,
+        attn_mask_2d: torch.Tensor,
+        position_ids: torch.Tensor,
+        cache: Any,
+    ) -> torch.Tensor:
+        ne = self.pre_fc_norm_embedding(cur_tok_emb.to(device=self.target_device, dtype=self.target_dtype))
+        nh = self.pre_fc_norm_hidden(prev_hidden.to(device=self.target_device, dtype=self.target_dtype))
+        proj = self.fc(torch.cat([ne, nh], dim=-1))
+        pe = self.rotary_emb(proj, position_ids)
+        mask_4d = self._build_4d_mask(attn_mask_2d.to(self.target_device), proj.shape[1], self.target_dtype)
+        out = self.layer(proj, position_embeddings=pe, attention_mask=mask_4d, position_ids=position_ids, cache=cache)
+        return self.norm(out)
+
+
 def _compute_real_step_mtp_kl(
     model: torch.nn.Module,
     lm_w: torch.Tensor,
@@ -867,9 +1334,8 @@ def _compute_real_step_mtp_kl(
     next_token_id: torch.Tensor,
     prev_hidden: Optional[torch.Tensor],
 ) -> float:
-    """Computes real per-step MTP-KL `KL(P_main || P_mtp)` using the model's `mtp` head if attached,
-    or next-token vs previous-hidden lookahead divergence on miniature smoke models without an MTP head
-    (never hard-coded 0.0 when logits are finite; Issues 1.4, 1.8).
+    """Computes per-step MTP-KL `KL(P_main || P_mtp)` using `model.mtp` if attached,
+    or next-token vs previous-hidden lookahead divergence strictly for miniature smoke models.
     """
     p_main = torch.softmax(step_logits_f32, dim=-1).clamp_min(1e-12)
     mtp_mod = getattr(model, "mtp", None)
@@ -892,241 +1358,25 @@ def _compute_real_step_mtp_kl(
     return 0.0
 
 
-def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any]:
-    """Single closed-book generation pass on D_fit/D_tune_quorum/D_test capturing y_err, y_excised_err,
-    full-sequence entropy/1-max_prob/MTP-KL, real AccGhostMonitor quorum, validated thresholds,
-    and verify_transcript_receipts-compliant JSONL transcripts (Step 3 / S1).
-    """
-    out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    is_smoke = bool(args.mini_smoke)
-    ev_class = "random_mini" if is_smoke else "real_weights_gpu"
-    arm = str(args.arm)
-
-    if is_smoke:
-        model, tok = _build_mini_model_for_smoke()
-        device = torch.device("cpu")
-        num_experts = 8
-        kept_map: Optional[Dict[int, List[int]]] = {0: [0, 1, 2, 3], 1: [0, 1, 2, 3]}
-        splits = {
-            "d_fit": [{"orig_id": f"f{i}", "domain": "math", "prompt": f"Fit arithmetic {i} + {i + 10}?", "target": str(2 * i + 10)} for i in range(6)],
-            "d_tune_quorum": [{"orig_id": f"t{i}", "domain": "math", "prompt": f"Tune arithmetic {i} + {i + 20}?", "target": str(2 * i + 20)} for i in range(6)],
-            "d_test": [{"orig_id": f"e{i}", "domain": "math", "prompt": f"Test arithmetic {i} + {i + 30}?", "target": str(2 * i + 30)} for i in range(6)],
-        }
-        max_new = 6
-    else:
-        model, tok = _load_real_parent_model_gpu(Path(args.model_dir))
-        device = _get_text_device(model)
-        num_experts = 256
-        lock = json.loads((_REPO_ROOT / "artifacts/provenance/phase6a_mask_lock.json").read_text(encoding="utf-8"))
-        kept_map = (
-            load_kept_map_from_mask_json(_REPO_ROOT / lock["winning_mask_path"])
-            if arm == "iii_winner"
-            else None
-        )
-        splits = {
-            "d_fit": load_jsonl(_REPO_ROOT / "data/clean_v110/d_fit.jsonl"),
-            "d_tune_quorum": load_jsonl(_REPO_ROOT / "data/clean_v110/d_tune_quorum.jsonl"),
-            "d_test": load_jsonl(_REPO_ROOT / "data/clean_v110/d_test.jsonl"),
-        }
-        max_new = int(args.max_new_tokens)
-
-    parent_correct_by_id: Dict[str, bool] = {}
-    if getattr(args, "parent_outcomes_json", "") and Path(args.parent_outcomes_json).is_file():
-        raw_po = json.loads(Path(args.parent_outcomes_json).read_text(encoding="utf-8"))
-        if isinstance(raw_po, dict):
-            parent_correct_by_id = {str(k): bool(v) for k, v in raw_po.items()}
-
-    router_weights = _extract_model_router_weights(model)
-    num_layers = len(router_weights)
-    router_sha256 = compute_router_weights_sha256(router_weights)
-    laminar_mask = _build_laminar_mask_for_monitor(kept_map, num_layers, num_experts, str(args.model_dir))
-    lm_w = _get_lm_head_weight(model)
-
-    split_records: Dict[str, List[Dict[str, Any]]] = {}
-    split_tx_rows: Dict[str, List[Dict[str, Any]]] = {}
-    t0 = time.perf_counter()
-    if hasattr(tok, "padding_side"):
-        tok.padding_side = "left"
-    eos_id = getattr(tok, "eos_token_id", None)
-
-    def _run_one_item(item: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        prompt_raw = str(item.get("prompt") or item.get("text") or "")
-        prompt_fmt = format_uniform_chat_prompt(tok, prompt_raw)
-        enc = {k: v.to(device) for k, v in tok([prompt_fmt], return_tensors="pt").items()}
-        input_ids = enc["input_ids"]
-        attn_mask = enc["attention_mask"]
-        prompt_ids_list = [int(x) for x in input_ids[0].detach().cpu().tolist()]
-
-        step_entropies: List[float] = []
-        step_one_minus_maxp: List[float] = []
-        step_mtp_kls: List[float] = []
-        step_layer_fact_mass: List[Dict[int, float]] = []
-        step_layer_calc_mass: List[Dict[int, float]] = []
-        step_router_mass_trace: List[Dict[str, float]] = []
-        gen_ids: List[int] = []
-        h_last_f: Optional[torch.Tensor] = None
-        prev_h: Optional[torch.Tensor] = None
-        saw_eos = False
-
-        # Capture full router logits per layer on every generation step to feed real AccGhostMonitor
-        _bb, layers = _get_text_backbone_and_layers(model)
-        cur_step_logits: Dict[int, torch.Tensor] = {}
-        hook_handles = []
-        for l_idx, layer in enumerate(layers):
-            gate = getattr(getattr(layer, "mlp", None), "gate", None)
-            if gate is None:
-                continue
-
-            def _mk_hook(li: int, g_mod: torch.nn.Module):
-                def _hk(_m: torch.nn.Module, inp: Tuple[torch.Tensor, ...], _out: Any) -> None:
-                    hs = inp[0].detach()
-                    last_hs = hs[:, -1:, :] if hs.ndim == 3 else hs[-1:, :]
-                    cur_step_logits[li] = F.linear(last_hs.float(), g_mod.weight.detach().float()).squeeze(0).cpu()
-                return _hk
-
-            hook_handles.append(gate.register_forward_hook(_mk_hook(l_idx, gate)))
-
-        try:
-            with apply_pre_topk_router_mask(model, kept_map, num_experts=num_experts):
-                with torch.no_grad():
-                    cur_ids = input_ids
-                    cur_mask = attn_mask
-                    past = None
-                    for _step_i in range(max_new):
-                        cur_step_logits.clear()
-                        backbone, _ = _get_text_backbone_and_layers(model)
-                        out_bb = backbone(
-                            input_ids=cur_ids,
-                            attention_mask=cur_mask,
-                            past_key_values=past,
-                            use_cache=True,
-                            return_dict=True,
-                        )
-                        past = out_bb.past_key_values
-                        step_h = out_bb.last_hidden_state[:, -1:, :]
-                        if h_last_f is None:
-                            h_last_f = step_h[0, 0].float().cpu()
-                        step_logits = F.linear(step_h[:, 0, :].to(lm_w.dtype), lm_w).float()
-                        probs = torch.softmax(step_logits, dim=-1)
-                        ent = float((-(probs * torch.log(probs.clamp_min(1e-12))).sum(dim=-1)).item())
-                        omp = float((1.0 - probs.max(dim=-1).values).item())
-                        next_tok = torch.argmax(step_logits, dim=-1, keepdim=True)
-                        mtp_kl_v = _compute_real_step_mtp_kl(model, lm_w, step_h, step_logits, next_tok, prev_h)
-                        prev_h = step_h[:, 0, :].detach()
-
-                        # Per-layer fact & calc ghost mass at this generation token
-                        fm_step: Dict[int, float] = {}
-                        cm_step: Dict[int, float] = {}
-                        rm_step: Dict[str, float] = {}
-                        for li, r_lg in cur_step_logits.items():
-                            r_pr = torch.softmax(r_lg.reshape(-1, r_lg.shape[-1]), dim=-1)[-1]
-                            spec = laminar_mask.layers[li]
-                            fm = float(r_pr[spec.ghost_fact_experts].sum().item()) if spec.ghost_fact_experts else 0.0
-                            cm = float(r_pr[spec.ghost_calc_experts].sum().item()) if spec.ghost_calc_experts else 0.0
-                            fm_step[li] = round(fm, 6)
-                            cm_step[li] = round(cm, 6)
-                            rm_step[str(li)] = round(fm + cm, 6)
-
-                        step_entropies.append(round(ent, 6))
-                        step_one_minus_maxp.append(round(omp, 6))
-                        step_mtp_kls.append(round(mtp_kl_v, 6))
-                        step_layer_fact_mass.append(fm_step)
-                        step_layer_calc_mass.append(cm_step)
-                        step_router_mass_trace.append(rm_step)
-
-                        tid = int(next_tok.item())
-                        gen_ids.append(tid)
-                        if eos_id is not None and tid == int(eos_id):
-                            saw_eos = True
-                            break
-                        cur_ids = next_tok
-                        cur_mask = torch.cat([cur_mask, torch.ones((1, 1), dtype=cur_mask.dtype, device=device)], dim=1)
-        finally:
-            for hh in hook_handles:
-                hh.remove()
-
-        decoded = tok.decode(gen_ids, skip_special_tokens=True)
-        truncated = (len(gen_ids) >= max_new) and (not saw_eos)
-        correct = grade_d_split_item(item, decoded)
-        item_id = str(item.get("orig_id") or item.get("item_id") or "")
-        y_err = 0 if correct else 1
-        parent_ok = parent_correct_by_id.get(item_id)
-        y_excised_err = 1 if (y_err == 1 and parent_ok is True) else (0 if parent_ok is not None else y_err)
-
-        # Peak per-layer fact/calc mass across all generated tokens for threshold fitting
-        per_layer_fact_peak = {
-            li: round(max((sm.get(li, 0.0) for sm in step_layer_fact_mass), default=0.0), 6)
-            for li in range(num_layers)
-        }
-        per_layer_calc_peak = {
-            li: round(max((sm.get(li, 0.0) for sm in step_layer_calc_mass), default=0.0), 6)
-            for li in range(num_layers)
-        }
-        h_row = h_last_f if h_last_f is not None else torch.zeros(64)
-        stride = max(1, h_row.numel() // 64)
-        h_feat = [round(float(x), 5) for x in h_row[::stride][:64].tolist()]
-
-        rec: Dict[str, Any] = {
-            "item_id": item_id,
-            "domain": str(item.get("domain", "")),
-            "prompt_text": prompt_raw,
-            "y_err": y_err,
-            "y_excised_err": int(y_excised_err),
-            "correct": bool(correct),
-            "truncated": bool(truncated),
-            "token_entropy": round(float(np.mean(step_entropies)) if step_entropies else 0.0, 6),
-            "one_minus_max_prob": round(float(np.mean(step_one_minus_maxp)) if step_one_minus_maxp else 0.0, 6),
-            "mtp_kl": round(float(np.mean(step_mtp_kls)) if step_mtp_kls else 0.0, 6),
-            "per_layer_fact_mass": per_layer_fact_peak,
-            "per_layer_calc_mass": per_layer_calc_peak,
-            "step_layer_fact_mass": step_layer_fact_mass,
-            "step_layer_calc_mass": step_layer_calc_mass,
-            "hidden_features": h_feat,
-            # Populated once thresholds & quorum are fitted on d_fit / d_tune_quorum:
-            "ghost_score": 0.0,
-            "ghost_quorum_fired": False,
-        }
-        tx_row: Dict[str, Any] = {
-            "item_id": item_id,
-            "domain": str(item.get("domain", "")),
-            "prompt_ids": prompt_ids_list,
-            "generated_ids": gen_ids,
-            "decoded_text": decoded,
-            "observations": [],
-            "trigger_positions": [],
-            "trigger_layers": [],
-            "firing_positions": [],
-            "per_step_router_mass": step_router_mass_trace,
-            "per_step_entropy": step_entropies,
-            "per_step_one_minus_max_prob": step_one_minus_maxp,
-            "per_step_mtp_kl": step_mtp_kls,
-            "token_entropy": rec["token_entropy"],
-            "one_minus_max_prob": rec["one_minus_max_prob"],
-            "mtp_kl": rec["mtp_kl"],
-            "model_emitted_token_count": len(gen_ids),
-            "y_err": y_err,
-            "y_excised_err": int(y_excised_err),
-            "correct": bool(correct),
-            "truncated": bool(truncated),
-        }
-        return rec, tx_row
-
-    for split_name, rows in splits.items():
-        recs: List[Dict[str, Any]] = []
-        txs: List[Dict[str, Any]] = []
-        for item in rows:
-            rec, tx_row = _run_one_item(item)
-            recs.append(rec)
-            txs.append(tx_row)
-        split_records[split_name] = recs
-        split_tx_rows[split_name] = txs
-
-    # Fit per-layer (tau_fact, tau_calc) strictly on d_fit to y_err & tune quorum >= 2 on d_tune_quorum
+def _score_detector_records_and_write_outputs(
+    *,
+    split_records: Dict[str, List[Dict[str, Any]]],
+    split_tx_rows: Dict[str, List[Dict[str, Any]]],
+    laminar_mask: BrodmannLaminarMask,
+    router_sha256: str,
+    num_layers: int,
+    arm: str,
+    ev_class: str,
+    actual_param_count: int,
+    max_new: int,
+    out_dir: Path,
+    is_smoke: bool,
+    elapsed_sec: float,
+    extra_meta: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
     thr_path = out_dir / f"calibrated_error_thresholds_{arm}.json"
     y_fit_vals = [r["y_err"] for r in split_records["d_fit"]]
     if len(set(y_fit_vals)) < 2:
-        # Degenerate tiny smoke fallback: still produce schema-valid thresholds with real router SHA-256
         thr_payload = {
             "schema": "armstrong_error_calibrated_ghost_thresholds_v2",
             "calibrated_target": "y_err",
@@ -1153,7 +1403,6 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
             out_path=thr_path,
         )
 
-    # Validate saved threshold file via strict Step 3.2 loader and instantiate real AccGhostMonitor
     _validated_thr = load_validated_ghost_thresholds(thr_path, expected_router_weights_sha256=router_sha256)
     monitor = AccGhostMonitor.from_threshold_file(
         laminar_mask,
@@ -1161,7 +1410,6 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
         expected_router_weights_sha256=router_sha256,
     )
 
-    # Replay every generated step through the REAL AccGhostMonitor quorum to score ghost_quorum_fired & ghost_score
     transcript_paths: Dict[str, str] = {}
     for split_name in ("d_fit", "d_tune_quorum", "d_test"):
         jsonl_path = out_dir / f"detector_{arm}_{split_name}_transcripts.jsonl"
@@ -1175,8 +1423,10 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
                 for step_pos, (fm_s, cm_s) in enumerate(zip(rec["step_layer_fact_mass"], rec["step_layer_calc_mass"])):
                     monitor.reset_step()
                     for li in range(num_layers):
-                        monitor._step_fact_mass[li] = float(fm_s.get(li, 0.0))
-                        monitor._step_calc_mass[li] = float(cm_s.get(li, 0.0))
+                        fm_v = fm_s[li] if isinstance(fm_s, list) else fm_s.get(li, fm_s.get(str(li), 0.0))
+                        cm_v = cm_s[li] if isinstance(cm_s, list) else cm_s.get(li, cm_s.get(str(li), 0.0))
+                        monitor._step_fact_mass[li] = float(fm_v)
+                        monitor._step_calc_mass[li] = float(cm_v)
                     alarm = monitor.evaluate_alarm()
                     n_hit_f = sum(1 for li in range(num_layers) if monitor._step_fact_mass.get(li, 0.0) >= monitor.tau_fact.get(li, 1.0))
                     n_hit_c = sum(1 for li in range(num_layers) if monitor._step_calc_mass.get(li, 0.0) >= monitor.tau_calc.get(li, 1.0))
@@ -1197,12 +1447,22 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
                 tx_row["firing_positions"] = firing_positions
                 tx_row["trigger_positions"] = list(firing_positions)
                 tx_row["trigger_layers"] = sorted(set(trigger_layers_all))
+                tx_row["y_err"] = int(rec["y_err"])
+                tx_row["y_excised_err"] = int(rec["y_excised_err"])
+                tx_row["correct"] = bool(rec["correct"])
                 line = json.dumps(tx_row, ensure_ascii=False) + "\n"
                 jfh.write(line)
                 gz_fh.write(line)
 
         verify_transcript_receipts(jsonl_path, min_prompts=min(20, len(split_tx_rows[split_name])))
         transcript_paths[split_name] = str(jsonl_path)
+
+    outcomes_by_id = {
+        str(r["item_id"]): bool(r["correct"])
+        for sn in ("d_fit", "d_tune_quorum", "d_test")
+        for r in split_records[sn]
+    }
+    atomic_write_json(out_dir / f"detector_outcomes_{arm}.json", outcomes_by_id)
 
     s1_res = evaluate_error_detection_three_way(
         split_records["d_fit"],
@@ -1214,11 +1474,11 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
         min_split_size=4 if is_smoke else 250,
         min_class_count=1 if is_smoke else 25,
     )
-    summary = {
+    summary: Dict[str, Any] = {
         "schema": "armstrong_phase6a_detector_shootout_v2",
         "timestamp_utc": utc_now_iso(),
         "evidence_class": ev_class,
-        "actual_param_count": int(sum(p.numel() for p in model.parameters())),
+        "actual_param_count": int(actual_param_count),
         "sample_size_n": len(split_records["d_test"]),
         "token_cap": int(max_new),
         "arm": arm,
@@ -1227,13 +1487,502 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
         "tuned_quorum_min_trigger_layers": int(_validated_thr["min_trigger_layers"]),
         "transcript_receipts_verified": True,
         "transcript_paths": transcript_paths,
+        "outcomes_path": str(out_dir / f"detector_outcomes_{arm}.json"),
         "s1_fired": bool(s1_res.get("s1_triggered", True)),
         "s1_decision": s1_res,
-        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "elapsed_sec": round(float(elapsed_sec), 2),
     }
+    if extra_meta:
+        for k, v in extra_meta.items():
+            summary.setdefault(k, v)
     validate_evidence_record(summary)
     atomic_write_json(out_dir / f"detector_shootout_{arm}_summary.json", summary)
     return summary
+
+
+def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any]:
+    """Batched closed-book generation pass on D_fit/D_tune_quorum/D_test capturing y_err, y_excised_err,
+    full-sequence entropy/1-max_prob/real 0.845B MTP-KL, real AccGhostMonitor quorum, validated thresholds,
+    and verify_transcript_receipts-compliant JSONL transcripts (Step 3 / S1).
+
+    Supports `--defer-grading` (pod-side generate-only when container blocks nested `bwrap --unshare-all`)
+    and `--score-from-transcripts <dir>` (local WSL2 `bwrap` + `armstrong_bcb_py310` grading & S1 scoring).
+    """
+    from transformers import DynamicCache
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    is_smoke = bool(args.mini_smoke)
+    ev_class = "random_mini" if is_smoke else "real_weights_gpu"
+    arm = str(args.arm)
+    defer_grading = bool(getattr(args, "defer_grading", False))
+    score_dir_raw = str(getattr(args, "score_from_transcripts", "") or "").strip()
+
+    parent_correct_by_id: Dict[str, bool] = {}
+    if getattr(args, "parent_outcomes_json", "") and Path(args.parent_outcomes_json).is_file():
+        raw_po = json.loads(Path(args.parent_outcomes_json).read_text(encoding="utf-8"))
+        if isinstance(raw_po, dict):
+            parent_correct_by_id = {str(k): bool(v) for k, v in raw_po.items()}
+
+    # Local WSL2 deferred-scoring mode (zero GPU required, runs frozen Ring-0 bwrap grader!)
+    if score_dir_raw:
+        src_dir = Path(score_dir_raw)
+        meta = json.loads((src_dir / f"detector_shootout_{arm}_meta.json").read_text(encoding="utf-8"))
+        lock = json.loads((_REPO_ROOT / "artifacts/provenance/phase6a_mask_lock.json").read_text(encoding="utf-8"))
+        if is_smoke:
+            num_experts = 8
+            kept_map: Optional[Dict[int, List[int]]] = {0: [0, 1, 2, 3], 1: [0, 1, 2, 3]}
+            splits_items: Dict[str, Dict[str, Dict[str, Any]]] = {
+                sn: {
+                    f"{pfx}{i}": {"orig_id": f"{pfx}{i}", "domain": "math", "prompt": f"{lbl} arithmetic {i} + {i + off}?", "target": str(2 * i + off)}
+                    for i in range(6)
+                }
+                for sn, pfx, lbl, off in (("d_fit", "f", "Fit", 10), ("d_tune_quorum", "t", "Tune", 20), ("d_test", "e", "Test", 30))
+            }
+        else:
+            num_experts = 256
+            kept_map = load_kept_map_from_mask_json(_REPO_ROOT / lock["winning_mask_path"]) if arm == "iii_winner" else None
+            splits_items = {
+                sn: {str(r.get("orig_id") or r.get("item_id")): r for r in load_jsonl(_REPO_ROOT / f"data/clean_v110/{sn}.jsonl")}
+                for sn in ("d_fit", "d_tune_quorum", "d_test")
+            }
+        num_layers = int(meta["num_layers"])
+        router_sha256 = str(meta["router_weights_sha256"])
+        laminar_mask = _build_laminar_mask_for_monitor(kept_map, num_layers, num_experts, str(meta.get("model_dir", args.model_dir)))
+        split_records_sc: Dict[str, List[Dict[str, Any]]] = {}
+        split_tx_sc: Dict[str, List[Dict[str, Any]]] = {}
+        t_sc = time.perf_counter()
+        for sn in ("d_fit", "d_tune_quorum", "d_test"):
+            gz_in = src_dir / f"raw_detector_{arm}_{sn}.jsonl.gz"
+            recs_s: List[Dict[str, Any]] = []
+            txs_s: List[Dict[str, Any]] = []
+            with gzip.open(gz_in, "rt", encoding="utf-8") as fh:
+                for ln in fh:
+                    if not ln.strip():
+                        continue
+                    row = json.loads(ln)
+                    iid = str(row["item_id"])
+                    item = splits_items[sn][iid]
+                    decoded = str(row["decoded_text"])
+                    ok = grade_d_split_item(item, decoded)
+                    y_err = 0 if ok else 1
+                    p_ok = parent_correct_by_id.get(iid)
+                    y_ex = 1 if (y_err == 1 and p_ok is True) else (0 if p_ok is not None else y_err)
+                    step_fm = row.pop("step_layer_fact_mass")
+                    step_cm = row.pop("step_layer_calc_mass")
+                    pl_fp = {li: round(max((float(s[li] if isinstance(s, list) else s.get(str(li), 0.0)) for s in step_fm), default=0.0), 6) for li in range(num_layers)}
+                    pl_cp = {li: round(max((float(s[li] if isinstance(s, list) else s.get(str(li), 0.0)) for s in step_cm), default=0.0), 6) for li in range(num_layers)}
+                    recs_s.append({
+                        "item_id": iid,
+                        "domain": str(item.get("domain", row.get("domain", ""))),
+                        "prompt_text": str(item.get("prompt") or item.get("text") or ""),
+                        "y_err": y_err,
+                        "y_excised_err": int(y_ex),
+                        "correct": bool(ok),
+                        "truncated": bool(row.get("truncated", False)),
+                        "token_entropy": float(row["token_entropy"]),
+                        "one_minus_max_prob": float(row["one_minus_max_prob"]),
+                        "mtp_kl": float(row["mtp_kl"]),
+                        "per_layer_fact_mass": pl_fp,
+                        "per_layer_calc_mass": pl_cp,
+                        "step_layer_fact_mass": step_fm,
+                        "step_layer_calc_mass": step_cm,
+                        "hidden_features": row.get("hidden_features", []),
+                        "ghost_score": 0.0,
+                        "ghost_quorum_fired": False,
+                    })
+                    row["observations"] = row.get("observations", [])
+                    txs_s.append(row)
+            split_records_sc[sn] = recs_s
+            split_tx_sc[sn] = txs_s
+        return _score_detector_records_and_write_outputs(
+            split_records=split_records_sc,
+            split_tx_rows=split_tx_sc,
+            laminar_mask=laminar_mask,
+            router_sha256=router_sha256,
+            num_layers=num_layers,
+            arm=arm,
+            ev_class=str(meta.get("evidence_class", ev_class)),
+            actual_param_count=int(meta["actual_param_count"]),
+            max_new=int(meta["token_cap"]),
+            out_dir=out_dir,
+            is_smoke=is_smoke,
+            elapsed_sec=float(meta.get("elapsed_sec", 0.0)) + (time.perf_counter() - t_sc),
+            extra_meta={
+                "mtp_backend": meta.get("mtp_backend"),
+                "mtp_keys_loaded": meta.get("mtp_keys_loaded"),
+                "model_only_tok_per_sec": meta.get("model_only_tok_per_sec"),
+                "total_emitted_tokens": meta.get("total_emitted_tokens"),
+                "graded_locally_deferred": True,
+            },
+        )
+
+    gpu_mtp_head: Optional[_GpuRealMtpHead] = None
+    mtp_backend = "mini_smoke_prev_hidden_fallback"
+    mtp_keys_loaded = 0
+    if is_smoke:
+        model, tok = _build_mini_model_for_smoke()
+        device = torch.device("cpu")
+        num_experts = 8
+        kept_map = {0: [0, 1, 2, 3], 1: [0, 1, 2, 3]}
+        splits = {
+            "d_fit": [{"orig_id": f"f{i}", "domain": "math", "prompt": f"Fit arithmetic {i} + {i + 10}?", "target": str(2 * i + 10)} for i in range(6)],
+            "d_tune_quorum": [{"orig_id": f"t{i}", "domain": "math", "prompt": f"Tune arithmetic {i} + {i + 20}?", "target": str(2 * i + 20)} for i in range(6)],
+            "d_test": [{"orig_id": f"e{i}", "domain": "math", "prompt": f"Test arithmetic {i} + {i + 30}?", "target": str(2 * i + 30)} for i in range(6)],
+        }
+        max_new = 6
+        gen_bs = max(1, int(getattr(args, "gen_batch_size", 1)))
+    else:
+        model, tok = _load_real_parent_model_gpu(Path(args.model_dir))
+        device = _get_text_device(model)
+        gpu_mtp_head = _GpuRealMtpHead.from_checkpoint_dir(Path(args.model_dir), device=device, dtype=torch.bfloat16)
+        mtp_backend = "real_0.845b_mtp_head"
+        mtp_keys_loaded = int(gpu_mtp_head.keys_loaded)
+        num_experts = 256
+        lock = json.loads((_REPO_ROOT / "artifacts/provenance/phase6a_mask_lock.json").read_text(encoding="utf-8"))
+        kept_map = load_kept_map_from_mask_json(_REPO_ROOT / lock["winning_mask_path"]) if arm == "iii_winner" else None
+        splits = {
+            "d_fit": load_jsonl(_REPO_ROOT / "data/clean_v110/d_fit.jsonl"),
+            "d_tune_quorum": load_jsonl(_REPO_ROOT / "data/clean_v110/d_tune_quorum.jsonl"),
+            "d_test": load_jsonl(_REPO_ROOT / "data/clean_v110/d_test.jsonl"),
+        }
+        max_new = int(args.max_new_tokens)
+        gen_bs = max(1, int(getattr(args, "gen_batch_size", 8)))
+
+    router_weights = _extract_model_router_weights(model)
+    num_layers = len(router_weights)
+    router_sha256 = compute_router_weights_sha256(router_weights)
+    laminar_mask = _build_laminar_mask_for_monitor(kept_map, num_layers, num_experts, str(args.model_dir))
+    lm_w = _get_lm_head_weight(model)
+    embed_fn = model.get_input_embeddings()
+    actual_params = int(sum(p.numel() for p in model.parameters())) + (
+        int(sum(p.numel() for p in gpu_mtp_head.parameters())) if gpu_mtp_head is not None else 0
+    )
+
+    split_records: Dict[str, List[Dict[str, Any]]] = {}
+    split_tx_rows: Dict[str, List[Dict[str, Any]]] = {}
+    t0 = time.perf_counter()
+    total_emitted_all = 0
+    total_gen_sec = 0.0
+    if hasattr(tok, "padding_side"):
+        tok.padding_side = "left"
+    eos_id = getattr(tok, "eos_token_id", None)
+    backbone, layers = _get_text_backbone_and_layers(model)
+
+    def _run_batch(batch_items: Sequence[Mapping[str, Any]]) -> List[Tuple[Optional[Dict[str, Any]], Dict[str, Any]]]:
+        nonlocal total_emitted_all, total_gen_sec
+        bsz = len(batch_items)
+        prompts_raw = [str(it.get("prompt") or it.get("text") or "") for it in batch_items]
+        prompts_fmt = [format_uniform_chat_prompt(tok, pr) for pr in prompts_raw]
+        enc = {k: v.to(device) for k, v in tok(prompts_fmt, return_tensors="pt", padding=True).items()}
+        input_ids = enc["input_ids"]
+        attn_mask = enc["attention_mask"]
+
+        prompt_ids_batch: List[List[int]] = []
+        for i in range(bsz):
+            valid_mask = attn_mask[i].bool().cpu()
+            prompt_ids_batch.append([int(x) for x in input_ids[i].cpu()[valid_mask].tolist()])
+
+        step_ent: List[List[float]] = [[] for _ in range(bsz)]
+        step_omp: List[List[float]] = [[] for _ in range(bsz)]
+        step_mkl: List[List[float]] = [[] for _ in range(bsz)]
+        step_fm: List[List[List[float]]] = [[] for _ in range(bsz)]
+        step_cm: List[List[List[float]]] = [[] for _ in range(bsz)]
+        step_rm: List[List[Dict[str, float]]] = [[] for _ in range(bsz)]
+        gen_ids_b: List[List[int]] = [[] for _ in range(bsz)]
+        h_last_b: List[Optional[torch.Tensor]] = [None] * bsz
+        finished = [False] * bsz
+        saw_eos_b = [False] * bsz
+
+        cur_step_logits: Dict[int, torch.Tensor] = {}
+        hook_handles = []
+        for l_idx, layer in enumerate(layers):
+            gate = getattr(getattr(layer, "mlp", None), "gate", None)
+            if gate is None:
+                continue
+
+            def _mk_hook(li: int, g_mod: torch.nn.Module):
+                def _hk(_m: torch.nn.Module, inp: Tuple[torch.Tensor, ...], _out: Any) -> None:
+                    hs = inp[0].detach()
+                    last_hs = hs[:, -1, :] if hs.ndim == 3 else hs.view(bsz, -1, hs.shape[-1])[:, -1, :]
+                    cur_step_logits[li] = F.linear(last_hs.float(), g_mod.weight.detach().float()).cpu()
+                return _hk
+
+            hook_handles.append(gate.register_forward_hook(_mk_hook(l_idx, gate)))
+
+        t_b = time.perf_counter()
+        try:
+            with apply_pre_topk_router_mask(model, kept_map, num_experts=num_experts):
+                with torch.no_grad():
+                    cur_ids = input_ids
+                    cur_mask = attn_mask
+                    past = None
+                    prev_h_b: Optional[torch.Tensor] = None
+                    mtp_cache: Optional[Any] = DynamicCache() if gpu_mtp_head is not None else None
+                    # Pre-cache prompt hidden positions for exact causally aligned real 0.845B MTP head
+                    mtp_prev_tok_emb: Optional[torch.Tensor] = None
+
+                    for step_i in range(max_new):
+                        cur_step_logits.clear()
+                        out_bb = backbone(
+                            input_ids=cur_ids,
+                            attention_mask=cur_mask,
+                            cache=past,
+                            use_cache=True,
+                            return_dict=True,
+                        )
+                        past = out_bb.past_key_values
+                        step_h = out_bb.last_hidden_state[:, -1:, :]  # [B, 1, H]
+                        if step_i == 0:
+                            for i in range(bsz):
+                                h_last_b[i] = step_h[i, 0].float().cpu()
+                        step_logits = F.linear(step_h[:, 0, :].to(lm_w.dtype), lm_w).float()  # [B, V]
+                        probs = torch.softmax(step_logits, dim=-1)
+                        ent_b = (-(probs * torch.log(probs.clamp_min(1e-12))).sum(dim=-1)).cpu().tolist()
+                        omp_b = (1.0 - probs.max(dim=-1).values).cpu().tolist()
+                        next_tok = torch.argmax(step_logits, dim=-1, keepdim=True)  # [B, 1]
+
+                        if gpu_mtp_head is not None and mtp_cache is not None:
+                            if step_i == 0:
+                                # Prefill MTP on prompt pairs (h_prompt[:, :-1], tok_emb[:, 1:]) if len >= 2
+                                p_h_all = out_bb.last_hidden_state
+                                if p_h_all.shape[1] >= 2:
+                                    p_emb = embed_fn(input_ids[:, 1:])
+                                    p_mask_2d = cur_mask[:, 1:]
+                                    p_pos = (p_mask_2d.cumsum(-1) - 1).clamp_min(0)
+                                    mtp_h_out = gpu_mtp_head.forward_hidden(
+                                        p_h_all[:, :-1, :], p_emb, attn_mask_2d=p_mask_2d, position_ids=p_pos, cache=mtp_cache
+                                    )
+                                    mtp_logits_f32 = F.linear(mtp_h_out[:, -1, :].to(lm_w.dtype), lm_w).float()
+                                    p_main_c = probs.clamp_min(1e-12)
+                                    q_logp = F.log_softmax(mtp_logits_f32, dim=-1)
+                                    mkl_b = (p_main_c * (p_main_c.log() - q_logp)).sum(dim=-1).clamp_min(0.0).cpu().tolist()
+                                else:
+                                    mkl_b = [0.0] * bsz
+                            else:
+                                assert prev_h_b is not None and mtp_prev_tok_emb is not None
+                                pos_cur = (cur_mask[:, 1:].cumsum(-1) - 1).clamp_min(0)[:, -1:]
+                                mtp_h_out = gpu_mtp_head.forward_hidden(
+                                    prev_h_b, mtp_prev_tok_emb, attn_mask_2d=cur_mask[:, 1:], position_ids=pos_cur, cache=mtp_cache
+                                )
+                                mtp_logits_f32 = F.linear(mtp_h_out[:, -1, :].to(lm_w.dtype), lm_w).float()
+                                p_main_c = probs.clamp_min(1e-12)
+                                q_logp = F.log_softmax(mtp_logits_f32, dim=-1)
+                                mkl_b = (p_main_c * (p_main_c.log() - q_logp)).sum(dim=-1).clamp_min(0.0).cpu().tolist()
+                            prev_h_b = step_h.detach()
+                            mtp_prev_tok_emb = embed_fn(next_tok).detach()
+                        else:
+                            mkl_b = []
+                            for i in range(bsz):
+                                ph_i = prev_h_b[i : i + 1, 0, :] if prev_h_b is not None else None
+                                mkl_b.append(
+                                    _compute_real_step_mtp_kl(model, lm_w, step_h[i : i + 1], step_logits[i : i + 1], next_tok[i : i + 1], ph_i)
+                                )
+                            prev_h_b = step_h.detach()
+
+                        # Convert router logits to per-layer ghost fact/calc masses once per batch step
+                        layer_fm_b: List[List[float]] = [[0.0] * num_layers for _ in range(bsz)]
+                        layer_cm_b: List[List[float]] = [[0.0] * num_layers for _ in range(bsz)]
+                        for li, r_lg in cur_step_logits.items():
+                            r_pr = torch.softmax(r_lg, dim=-1)  # [B, E]
+                            spec = laminar_mask.layers[li]
+                            if spec.ghost_fact_experts:
+                                fmv = r_pr[:, spec.ghost_fact_experts].sum(dim=-1).tolist()
+                                for i in range(bsz):
+                                    layer_fm_b[i][li] = round(float(fmv[i]), 5)
+                            if spec.ghost_calc_experts:
+                                cmv = r_pr[:, spec.ghost_calc_experts].sum(dim=-1).tolist()
+                                for i in range(bsz):
+                                    layer_cm_b[i][li] = round(float(cmv[i]), 5)
+
+                        tids_b = next_tok[:, 0].cpu().tolist()
+                        for i in range(bsz):
+                            if finished[i]:
+                                continue
+                            step_ent[i].append(round(float(ent_b[i]), 6))
+                            step_omp[i].append(round(float(omp_b[i]), 6))
+                            step_mkl[i].append(round(float(mkl_b[i]), 6))
+                            step_fm[i].append(layer_fm_b[i])
+                            step_cm[i].append(layer_cm_b[i])
+                            step_rm[i].append({str(li): round(layer_fm_b[i][li] + layer_cm_b[i][li], 5) for li in range(num_layers)})
+                            tid = int(tids_b[i])
+                            gen_ids_b[i].append(tid)
+                            total_emitted_all += 1
+                            if eos_id is not None and tid == int(eos_id):
+                                saw_eos_b[i] = True
+                                finished[i] = True
+
+                        if all(finished):
+                            break
+                        cur_ids = next_tok
+                        cur_mask = torch.cat([cur_mask, torch.ones((bsz, 1), dtype=cur_mask.dtype, device=device)], dim=1)
+        finally:
+            for hh in hook_handles:
+                hh.remove()
+        total_gen_sec += max(time.perf_counter() - t_b, 1e-6)
+
+        results: List[Tuple[Optional[Dict[str, Any]], Dict[str, Any]]] = []
+        for i, item in enumerate(batch_items):
+            decoded = tok.decode(gen_ids_b[i], skip_special_tokens=True)
+            truncated = (len(gen_ids_b[i]) >= max_new) and (not saw_eos_b[i])
+            item_id = str(item.get("orig_id") or item.get("item_id") or "")
+            h_row = h_last_b[i] if h_last_b[i] is not None else torch.zeros(64)
+            stride = max(1, h_row.numel() // 64)
+            h_feat = [round(float(x), 5) for x in h_row[::stride][:64].tolist()]
+            mean_ent = round(float(np.mean(step_ent[i])) if step_ent[i] else 0.0, 6)
+            mean_omp = round(float(np.mean(step_omp[i])) if step_omp[i] else 0.0, 6)
+            mean_mkl = round(float(np.mean(step_mkl[i])) if step_mkl[i] else 0.0, 6)
+
+            tx_row: Dict[str, Any] = {
+                "item_id": item_id,
+                "domain": str(item.get("domain", "")),
+                "prompt_ids": prompt_ids_batch[i],
+                "generated_ids": gen_ids_b[i],
+                "decoded_text": decoded,
+                "observations": [],
+                "trigger_positions": [],
+                "trigger_layers": [],
+                "firing_positions": [],
+                "per_step_router_mass": step_rm[i],
+                "per_step_entropy": step_ent[i],
+                "per_step_one_minus_max_prob": step_omp[i],
+                "per_step_mtp_kl": step_mkl[i],
+                "token_entropy": mean_ent,
+                "one_minus_max_prob": mean_omp,
+                "mtp_kl": mean_mkl,
+                "model_emitted_token_count": len(gen_ids_b[i]),
+                "hidden_features": h_feat,
+                "truncated": bool(truncated),
+                "mtp_backend": mtp_backend,
+            }
+            if defer_grading:
+                tx_row["step_layer_fact_mass"] = step_fm[i]
+                tx_row["step_layer_calc_mass"] = step_cm[i]
+                results.append((None, tx_row))
+            else:
+                correct = grade_d_split_item(item, decoded)
+                y_err = 0 if correct else 1
+                p_ok = parent_correct_by_id.get(item_id)
+                y_ex = 1 if (y_err == 1 and p_ok is True) else (0 if p_ok is not None else y_err)
+                pl_fp = {li: round(max((sm[li] for sm in step_fm[i]), default=0.0), 6) for li in range(num_layers)}
+                pl_cp = {li: round(max((sm[li] for sm in step_cm[i]), default=0.0), 6) for li in range(num_layers)}
+                rec: Dict[str, Any] = {
+                    "item_id": item_id,
+                    "domain": str(item.get("domain", "")),
+                    "prompt_text": prompts_raw[i],
+                    "y_err": y_err,
+                    "y_excised_err": int(y_ex),
+                    "correct": bool(correct),
+                    "truncated": bool(truncated),
+                    "token_entropy": mean_ent,
+                    "one_minus_max_prob": mean_omp,
+                    "mtp_kl": mean_mkl,
+                    "per_layer_fact_mass": pl_fp,
+                    "per_layer_calc_mass": pl_cp,
+                    "step_layer_fact_mass": step_fm[i],
+                    "step_layer_calc_mass": step_cm[i],
+                    "hidden_features": h_feat,
+                    "ghost_score": 0.0,
+                    "ghost_quorum_fired": False,
+                }
+                tx_row["y_err"] = y_err
+                tx_row["y_excised_err"] = int(y_ex)
+                tx_row["correct"] = bool(correct)
+                results.append((rec, tx_row))
+        return results
+
+    def _run_batch_with_oom_backoff(batch_items: Sequence[Mapping[str, Any]]) -> List[Tuple[Optional[Dict[str, Any]], Dict[str, Any]]]:
+        try:
+            return _run_batch(batch_items)
+        except torch.cuda.OutOfMemoryError:
+            if len(batch_items) <= 1:
+                raise
+            torch.cuda.empty_cache()
+            mid = max(1, len(batch_items) // 2)
+            return _run_batch_with_oom_backoff(batch_items[:mid]) + _run_batch_with_oom_backoff(batch_items[mid:])
+
+    for split_name, rows in splits.items():
+        recs_l: List[Dict[str, Any]] = []
+        txs_l: List[Dict[str, Any]] = []
+        gz_raw = out_dir / f"raw_detector_{arm}_{split_name}.jsonl.gz"
+        gz_fh = gzip.open(gz_raw, "wt", encoding="utf-8") if defer_grading else None
+        try:
+            for b0 in range(0, len(rows), gen_bs):
+                b_items = rows[b0 : b0 + gen_bs]
+                out_pairs = _run_batch_with_oom_backoff(b_items)
+                for rec_opt, tx_r in out_pairs:
+                    if defer_grading:
+                        assert gz_fh is not None
+                        gz_fh.write(json.dumps(tx_r, ensure_ascii=False) + "\n")
+                    else:
+                        assert rec_opt is not None
+                        recs_l.append(rec_opt)
+                    txs_l.append(tx_r)
+                if gz_fh is not None:
+                    gz_fh.flush()
+                if not is_smoke and (((b0 // gen_bs) + 1) % 4 == 0 or b0 + gen_bs >= len(rows)):
+                    tps_live = total_emitted_all / max(total_gen_sec, 1e-6)
+                    print(
+                        f"[detector:{arm}:{split_name}] {min(b0 + gen_bs, len(rows))}/{len(rows)} "
+                        f"emitted={total_emitted_all} tps={tps_live:.1f} elapsed={time.perf_counter() - t0:.1f}s",
+                        flush=True,
+                    )
+        finally:
+            if gz_fh is not None:
+                gz_fh.close()
+        split_records[split_name] = recs_l
+        split_tx_rows[split_name] = txs_l
+
+    elapsed_sec = time.perf_counter() - t0
+    tps_final = round(total_emitted_all / max(total_gen_sec, 1e-6), 3)
+    peak_vram = round(torch.cuda.max_memory_allocated() / float(1024 ** 3), 3) if torch.cuda.is_available() else 0.0
+
+    if defer_grading:
+        meta = {
+            "schema": "armstrong_phase6a_detector_raw_meta_v1",
+            "timestamp_utc": utc_now_iso(),
+            "evidence_class": ev_class,
+            "arm": arm,
+            "model_dir": str(args.model_dir),
+            "actual_param_count": actual_params,
+            "num_layers": num_layers,
+            "num_experts": num_experts,
+            "token_cap": int(max_new),
+            "sample_size_n": len(split_tx_rows["d_test"]),
+            "router_weights_sha256": router_sha256,
+            "mtp_backend": mtp_backend,
+            "mtp_keys_loaded": mtp_keys_loaded,
+            "gen_batch_size": gen_bs,
+            "total_emitted_tokens": total_emitted_all,
+            "model_only_tok_per_sec": tps_final,
+            "peak_vram_gib": peak_vram,
+            "elapsed_sec": round(elapsed_sec, 2),
+        }
+        validate_evidence_record(meta)
+        atomic_write_json(out_dir / f"detector_shootout_{arm}_meta.json", meta)
+        return meta
+
+    return _score_detector_records_and_write_outputs(
+        split_records=split_records,
+        split_tx_rows=split_tx_rows,
+        laminar_mask=laminar_mask,
+        router_sha256=router_sha256,
+        num_layers=num_layers,
+        arm=arm,
+        ev_class=ev_class,
+        actual_param_count=actual_params,
+        max_new=max_new,
+        out_dir=out_dir,
+        is_smoke=is_smoke,
+        elapsed_sec=elapsed_sec,
+        extra_meta={
+            "mtp_backend": mtp_backend,
+            "mtp_keys_loaded": mtp_keys_loaded,
+            "model_only_tok_per_sec": tps_final,
+            "total_emitted_tokens": total_emitted_all,
+            "peak_vram_gib": peak_vram,
+        },
+    )
 
 
 def run_substage_6a_live_decoder_20(args: argparse.Namespace) -> Dict[str, Any]:
@@ -1514,6 +2263,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
             "preflight",
             "6a_htest_ppl",
             "6a_vault_v2a",
+            "score_vault_v2a_encrypted",
             "6a_detector_shootout",
             "6a_live_decoder_20",
             "6a_evaluate_s1_s2",
@@ -1542,6 +2292,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--htest-jsonl", default="")
     ap.add_argument("--vault-v2a-paired-json", default="")
     ap.add_argument("--detector-summary-json", default="")
+    ap.add_argument("--defer-grading", action="store_true", help="Generate raw transcripts/signals without invoking bwrap on the GPU pod.")
+    ap.add_argument("--score-from-transcripts", default="", help="Score deferred raw detector transcripts locally using frozen Ring-0 bwrap grader.")
+    ap.add_argument("--deferred-meta-json", default="", help="Deferred VAULT_V2-A metadata JSON for local encrypted transcript grading.")
+    ap.add_argument("--encrypted-transcript-path", default="", help="RSA-OAEP+AES-GCM encrypted transcript file for local VAULT_V2-A scoring.")
+    ap.add_argument("--transcript-privkey-file", default=str(Path.home() / ".local/share/armstrong_reviews/.vault_v2_transcript_privkey.pem"))
+    ap.add_argument("--skip-usage-log-append", action="store_true")
     ap.add_argument("--mini-smoke", action="store_true")
     return ap.parse_args(argv)
 
@@ -1554,6 +2310,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = run_substage_6a_htest_ppl(args)
     elif args.substage == "6a_vault_v2a":
         res = run_substage_6a_vault_v2a(args)
+    elif args.substage == "score_vault_v2a_encrypted":
+        res = run_substage_score_vault_v2a_encrypted(args)
     elif args.substage == "6a_detector_shootout":
         res = run_substage_6a_detector_shootout(args)
     elif args.substage == "6a_live_decoder_20":

@@ -477,6 +477,7 @@ def build_pod_create_cmd(
         cmd.extend(["--image", (image or DEFAULT_RUNPOD_IMAGE).strip()])
     cmd.extend([
         "--container-disk-in-gb", str(disk_gb),
+        "--volume-in-gb", "0",
         "--cloud-type", "SECURE",
         "--ports", eff_ports,
         "--ssh",
@@ -1576,6 +1577,7 @@ def main() -> int:
 
     ap.add_argument("--runner-script", choices=VALID_RUNNER_SCRIPTS, default="scripts/34_run_phase6_audit_pod.py")
     ap.add_argument("--substage", default="preflight")
+    ap.add_argument("--extra-substage-arg", action="append", default=[], help="Extra argument forwarded verbatim to the runner script (repeatable).")
     ap.add_argument("--vault-partition", choices=("A", "B", "NONE"), default="A")
     ap.add_argument("--allow-vault-v2b-upload", action="store_true")
     ap.add_argument("--gpu-type", default=DEFAULT_GPU_TYPE)
@@ -1607,6 +1609,7 @@ def main() -> int:
     rep = run_cloud_driver(
         runner_script=args.runner_script,
         substage=args.substage,
+        extra_substage_args=list(args.extra_substage_arg or ()),
         vault_partition=args.vault_partition,
         allow_vault_v2b_upload=bool(args.allow_vault_v2b_upload),
         gpu_type=args.gpu_type,
