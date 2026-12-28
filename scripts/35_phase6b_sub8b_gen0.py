@@ -1246,7 +1246,7 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
                 gu_sub = layer.mlp.experts.gate_up_proj.data.index_select(0, keep_t)
                 dn_sub = layer.mlp.experts.down_proj.data.index_select(0, keep_t)
                 for e_loc in range(s_l):
-                    pos_m, tok_m = torch.where(ti_sub == e_loc)
+                    tok_m, pos_m = torch.where(ti_sub == e_loc)
                     if tok_m.numel() == 0:
                         continue
                     gu_o = F.linear(x_cal[tok_m], gu_sub[e_loc])

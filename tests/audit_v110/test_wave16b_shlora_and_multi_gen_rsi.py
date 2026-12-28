@@ -710,3 +710,10 @@ def test_bwrap_unavailable_graceful_and_vault_v2b_deferred_roundtrip(tmp_path: P
     )
     assert scored["correct"] == 1 and scored["sample_size_n"] == 1 and scored["accuracy"] == 1.0
     assert (vdir / "usage_log.jsonl").is_file()
+
+
+def test_ridge_singleton_index_order_guard() -> None:
+    """Prevent CUDA index-out-of-bounds from swapping (tok_m, pos_m) in torch.where(ti_sub == e_loc)."""
+    src = (REPO_ROOT / "scripts/35_phase6b_sub8b_gen0.py").read_text(encoding="utf-8")
+    assert "tok_m, pos_m = torch.where(ti_sub == e_loc)" in src
+    assert "pos_m, tok_m = torch.where(ti_sub == e_loc)" not in src
