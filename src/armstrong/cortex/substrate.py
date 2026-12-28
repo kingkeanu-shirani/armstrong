@@ -10,7 +10,55 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from transformers.cache_utils import DynamicCache
+
 from armstrong.config import SubstrateConfig
+
+
+class Fp32RecurrentDynamicCache(DynamicCache):
+    """DynamicCache subclass enforcing uninterrupted FP32 Gated DeltaNet recurrent states.
+
+    Prevents BF16 recurrent-state truncation and eliminates mid-decode cache rebuilds by
+    allocating each linear-attention recurrent buffer in ``torch.float32`` once and updating
+    in-place across all autoregressive decode steps (symmetric across MoE & dense Qwen3.5).
+    """
+
+    def __init__(self, *args: Any, config: Any = None, **kwargs: Any) -> None:
+        resolved_cfg = config.get_text_config() if (config is not None and hasattr(config, "get_text_config")) else config
+        super().__init__(*args, config=resolved_cfg, **kwargs)
+
+    @staticmethod
+    def _to_fp32_state(
+        recurrent_states: Union[torch.Tensor, List[torch.Tensor]],
+    ) -> Union[torch.Tensor, List[torch.Tensor]]:
+        if isinstance(recurrent_states, list):
+            return [s.to(dtype=torch.float32) if s.dtype != torch.float32 else s for s in recurrent_states]
+        return recurrent_states.to(dtype=torch.float32) if recurrent_states.dtype != torch.float32 else recurrent_states
+
+    def update_recurrent_state(
+        self,
+        recurrent_states: Union[torch.Tensor, List[torch.Tensor]],
+        layer_idx: int,
+        state_idx: int = 0,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        fp32_states = self._to_fp32_state(recurrent_states)
+        out = super().update_recurrent_state(fp32_states, layer_idx, state_idx=state_idx, **kwargs)
+        if isinstance(out, torch.Tensor) and out.dtype != torch.float32:
+            out = out.to(dtype=torch.float32)
+        return out
+
+    def get_recurrent_state(self, layer_idx: int, state_idx: int = 0) -> Optional[torch.Tensor]:
+        state = super().get_recurrent_state(layer_idx, state_idx=state_idx)
+        if isinstance(state, torch.Tensor) and state.dtype != torch.float32:
+            return state.to(dtype=torch.float32)
+        return state
+
+
+def build_fp32_recurrent_cache(model_or_config: Any) -> Fp32RecurrentDynamicCache:
+    """Constructs a fresh uninterrupted FP32 Gated DeltaNet cache for ``model.generate``."""
+    cfg = getattr(model_or_config, "config", model_or_config)
+    return Fp32RecurrentDynamicCache(config=cfg)
 
 _VISION_MODULE_PREFIXES: Tuple[str, ...] = (
     "visual",

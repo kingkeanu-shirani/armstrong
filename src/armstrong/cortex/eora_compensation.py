@@ -184,11 +184,22 @@ def count_nonzero_grad_trainable_params(model: nn.Module) -> Dict[str, int]:
     }
 
 
-def build_template_disjoint_tool_call_eval(n: int = 50, seed: int = 2027) -> List[Dict[str, Any]]:
+def build_template_disjoint_tool_call_eval(
+    n: int = 50,
+    seed: int = 2027,
+    *,
+    include_tool_schema: bool = True,
+) -> List[Dict[str, Any]]:
     """Build n >= 50 template-disjoint tool-call evaluation items with unseen numeric arguments (Issue 5.4)."""
     import random
 
     rng = random.Random(int(seed))
+    tool_schema_header = (
+        "You have access to a deterministic calculator tool.\n"
+        'To invoke it, emit `<tool_call>{"name": "calc", "expr": "<arithmetic_expression>"}</tool_call>`.\n'
+        "Tool outputs are returned inside `<obs>...</obs>`.\n"
+        "After receiving `<obs>...</obs>`, emit your final integer answer after `FINAL_ANSWER:`.\n\n"
+    )
     templates = [
         ("tpl_poly_eval", lambda a, b, c: (f"Evaluate the cubic polynomial f(x) = {a}*x^2 + {b}*x - {c} at x = {a % 9 + 2}.", str(a * (a % 9 + 2) ** 2 + b * (a % 9 + 2) - c))),
         ("tpl_mod_pow", lambda a, b, c: (f"Find the remainder when {a}^{b % 4 + 2} is divided by {c}.", str(pow(a, b % 4 + 2, c)))),
@@ -210,10 +221,12 @@ def build_template_disjoint_tool_call_eval(n: int = 50, seed: int = 2027) -> Lis
         b = rng.randint(107, 4_999)
         c = rng.randint(53, 2_999)
         prompt, target = fn(a, b, c)
+        full_prompt = f"{tool_schema_header}{prompt}\nFINAL_ANSWER:" if include_tool_schema else f"{prompt}\nFINAL_ANSWER:"
         out.append({
             "item_id": f"tool_eval_{i:04d}",
             "template_id": tpl_id,
-            "prompt": f"{prompt}\nFINAL_ANSWER:",
+            "prompt": full_prompt,
+            "raw_problem": prompt,
             "target": target,
             "domain": "math",
         })

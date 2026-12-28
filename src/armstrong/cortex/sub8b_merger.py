@@ -2770,3 +2770,13 @@ class SubMoeFactorizedExperts3D(nn.Module):
                         self._grad_hook_handles.append(h)
                         attached += 1
         return attached
+
+
+from armstrong.cortex.shlora_recovery import (  # noqa: E402
+    allocate_laminar_singletons,
+    compute_exact_layer_reap_saliency,
+    compute_q35_sub8b_exact_budget,
+    compute_shlora_two_rung_40l_budgets,
+    fit_shared_expert_ridge_down_delta,
+    partition_experts_routing_balanced,
+)

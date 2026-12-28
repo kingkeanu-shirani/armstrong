@@ -37,5 +37,8 @@ artifacts/v112a_pending_gpu_closure/*
 !artifacts/v112a_pending_gpu_closure/vault_v2a_4arm_comparison_v112a.json
 !artifacts/v112a_pending_gpu_closure/detector_shootout_combined_v112a.json
 !artifacts/v112a_pending_gpu_closure/transcripts_sample.jsonl
+!artifacts/v112b_sub8b_recovery_prep/
+artifacts/v112b_sub8b_recovery_prep/*
+!artifacts/v112b_sub8b_recovery_prep/wave16b_prep_summary.json
 artifacts/exploratory_pruning_v111/*.pt
 artifacts/exploratory_pruning_v111/*.npz

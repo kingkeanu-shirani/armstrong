@@ -650,12 +650,20 @@ class _BatchedGenerateSolver:
         enc = {k: v.to(self.device) for k, v in self.tok(prompts, return_tensors="pt", padding=True).items()}
         in_len = int(enc["input_ids"].shape[1])
         t_s = time.perf_counter()
+        from armstrong.cortex.substrate import build_fp32_recurrent_cache
+
+        gen_kwargs: Dict[str, Any] = {
+            "max_new_tokens": self.max_new_tokens,
+            "do_sample": False,
+            "pad_token_id": int(self.tok.pad_token_id or 0),
+            "use_cache": True,
+        }
+        if getattr(self.model, "config", None) is not None:
+            gen_kwargs["past_key_values"] = build_fp32_recurrent_cache(self.model)
         with torch.no_grad():
             out_ids = self.model.generate(
                 **enc,
-                max_new_tokens=self.max_new_tokens,
-                do_sample=False,
-                pad_token_id=int(self.tok.pad_token_id or 0),
+                **gen_kwargs,
             )
         if torch.cuda.is_available():
             torch.cuda.synchronize()

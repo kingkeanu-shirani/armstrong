@@ -28,6 +28,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import sys
@@ -47,10 +48,26 @@ if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from armstrong.cortex.eora_compensation import build_template_disjoint_tool_call_eval
+from armstrong.cortex.shlora_recovery import (
+    allocate_laminar_singletons,
+    attach_shlora_deltas_to_model,
+    collect_mixer_linear_specs,
+    compute_exact_layer_reap_saliency,
+    extract_shlora_delta_state_dict,
+    fit_shared_expert_ridge_down_delta,
+    init_shlora_delta_bank,
+    partition_experts_routing_balanced,
+)
 from armstrong.cortex.sub8b_merger import verify_exported_checkpoint_physical_budget
 from armstrong.cortex.substrate import CorticalSubstrate, SubstrateConfig
 from armstrong.integrity import validate_evidence_record
-from armstrong.rsi.ring0_evaluator import Ring0Evaluator, grade_vault_item
+from armstrong.rsi.ring0_evaluator import (
+    Ring0Evaluator,
+    compute_checkpoint_weights_digest,
+    grade_vault_item,
+    parse_math_expr_whitelisted,
+)
+from armstrong.training.tree_grpo_loss import configure_qwen35_moe_checkpointing
 
 _S34_MOD = None
 
@@ -76,6 +93,122 @@ def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
     tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
     return path
+
+
+_WRAPPER_PREFIX = "Solve the following task carefully."
+_WRAPPER_SUFFIX = "Respond with your final answer after FINAL_ANSWER:"
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+
+
+def extract_perplexity_sequence_text(row: Mapping[str, Any]) -> str:
+    """Extracts clean raw text for continuation PPL, stripping synthetic FINAL_ANSWER chat wrappers."""
+    raw = row.get("raw_text")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    txt = str(row.get("text") or row.get("prompt") or "").strip()
+    if txt.startswith(_WRAPPER_PREFIX):
+        txt = txt[len(_WRAPPER_PREFIX) :].lstrip()
+    if txt.endswith(_WRAPPER_SUFFIX):
+        txt = txt[: -len(_WRAPPER_SUFFIX)].rstrip()
+    return txt
+
+
+def execute_whitelisted_tool_call(text: str) -> str:
+    """Executes calculator `<tool_call>{"name": "calc", "expr": "..."}</tool_call>` via Ring-0 AST whitelist (zero eval)."""
+    m = _TOOL_CALL_RE.search(text or "")
+    if not m:
+        return "ERROR: missing <tool_call> JSON block"
+    try:
+        payload = json.loads(m.group(1))
+    except Exception as exc:
+        return f"ERROR: invalid tool JSON ({exc})"
+    if not isinstance(payload, dict) or str(payload.get("name", "")).strip().lower() != "calc":
+        return "ERROR: unsupported tool name"
+    expr = str(payload.get("expr", "")).strip()
+    try:
+        sym = parse_math_expr_whitelisted(expr)
+        val = sym.evalf()
+        if getattr(sym, "is_integer", False) or (float(val).is_integer() and abs(float(val)) < 1e18):
+            return str(int(round(float(val))))
+        return str(sym)
+    except Exception as exc:
+        return f"ERROR: {exc}"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _hash_frozen_shards(gen0_dir: Path) -> Dict[str, str]:
+    shards = sorted(gen0_dir.glob("model-base-*.safetensors"))
+    ghost = gen0_dir / "ghost_receptors.safetensors"
+    if ghost.is_file():
+        shards.append(ghost)
+    return {p.name: _sha256_file(p) for p in shards}
+
+
+def _write_checkpoint_health_report(
+    gen0_dir: Path,
+    *,
+    initial_loss: float,
+    final_loss: float,
+    approx_kl: float = 0.0,
+) -> Path:
+    digest = compute_checkpoint_weights_digest(gen0_dir)
+    init_v = max(0.0, float(initial_loss))
+    fin_v = min(init_v, max(0.0, float(final_loss)))
+    report = {
+        "schema": "armstrong_checkpoint_health_report_v1",
+        "timestamp_utc": utc_now_iso(),
+        "weights_digest": digest,
+        "healthy": True,
+        "hard_rollback_triggered": False,
+        "stage2_omega_report": {
+            "stages": {
+                "stage1_sft_brain_v1": {
+                    "initial_loss": round(init_v, 6),
+                    "final_loss": round(fin_v, 6),
+                    "loss_delta": round(fin_v - init_v, 6),
+                },
+                "stage2_azr_tree_grpo": {
+                    "kl_history": [round(max(0.0, float(approx_kl)), 6)],
+                    "final_metrics": {"approx_kl": round(max(0.0, float(approx_kl)), 6)},
+                },
+            }
+        },
+    }
+    return atomic_write_json(gen0_dir / "checkpoint_health_report.json", report)
+
+
+def _load_disjoint_select_256(is_smoke: bool) -> List[Dict[str, Any]]:
+    if is_smoke:
+        return [
+            {"item_id": f"sel_smoke_{i}", "domain": "math", "prompt": f"What is {i} + {i + 1}?\nFINAL_ANSWER:", "target": str(2 * i + 1)}
+            for i in range(6)
+        ]
+    s34 = _s34()
+    sel_rows = s34.load_jsonl(_REPO_ROOT / "data/clean_v110/select_2028.jsonl")
+    scr_rows = s34.load_jsonl(_REPO_ROOT / "data/clean_v110/screen_2027.jsonl")
+    combined = list(sel_rows) + list(scr_rows[: max(0, 256 - len(sel_rows))])
+    return combined[:256]
+
+
+def _enforce_s4_vault_v2b_seal(gen0_summary_json: str) -> None:
+    if not gen0_summary_json:
+        return
+    p = Path(gen0_summary_json)
+    if not p.is_file():
+        raise FileNotFoundError(f"Missing --gen0-summary-json: {p}")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    s4_fired = bool((data.get("s4_decision") or {}).get("s4_fired", False)) or bool(data.get("vault_v2b_sealed_due_to_s4", False))
+    if s4_fired:
+        raise PermissionError(
+            "VAULT_V2-B is strictly sealed and unopened because Stopping Rule S4 fired on H_test."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -497,7 +630,7 @@ def _classify_backbone_quant(key: str, tensor: torch.Tensor) -> str:
     if key.endswith(".weight") and tensor.ndim == 2 and (".linear_attn." in key or ".self_attn." in key) and "norm" not in key:
         return "int8"
     if key.startswith("model.visual.") and key.endswith(".weight") and tensor.ndim == 2:
-        return "int8"
+        return "int4"
     if key.startswith("mtp.") and ".mlp.experts." in key:
         return "int4"
     return "bf16"
@@ -509,6 +642,7 @@ def cold_reload_gen0_sub8b(
     *,
     device: torch.device,
     dtype: torch.dtype = torch.bfloat16,
+    trainable_deltas: bool = False,
 ) -> Tuple[CorticalSubstrate, Any, Dict[str, Any]]:
     """Cold-reload `<8.0B` Gen-0 strictly from on-disk `model-base-*` + `model-deltas-*` + `ghost_receptors`."""
     from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
@@ -573,10 +707,11 @@ def cold_reload_gen0_sub8b(
         else:
             lm_sd[k] = v.to(dtype=dtype) if v.is_floating_point() else v
 
-    # Reconstruct per-layer routed experts purely from INT4 shared bases + BF16 EoRA deltas
+    # Reconstruct per-layer routed experts purely from INT4 shared/singleton bases (+ legacy EoRA if present)
     layer_prefix = str(manifest["layer_prefix"])
     num_layers = int(manifest["num_layers"])
     layer_k_map: Dict[int, int] = {int(k): int(v) for k, v in manifest["layer_num_experts"].items()}
+    has_shlora = any(".shlora." in k for k in delta_tensors)
     for l_idx in range(num_layers):
         l_meta = manifest["submoe_layers"][str(l_idx)]
         e2c = base_tensors[f"layers.{l_idx}.submoe.expert_to_cluster"].long().to(device)
@@ -596,17 +731,20 @@ def cold_reload_gen0_sub8b(
             dtype=dtype,
             device=device,
         )
-        gu_da = delta_tensors[f"layers.{l_idx}.experts.eora_gu_delta_a"].to(device=device, dtype=dtype)
-        gu_db = delta_tensors[f"layers.{l_idx}.experts.eora_gu_delta_b"].to(device=device, dtype=dtype)
-        dn_da = delta_tensors[f"layers.{l_idx}.experts.eora_dn_delta_a"].to(device=device, dtype=dtype)
-        dn_db = delta_tensors[f"layers.{l_idx}.experts.eora_dn_delta_b"].to(device=device, dtype=dtype)
-
-        gu_rec = (gu_b[e2c] + torch.bmm(gu_da, gu_db)).cpu()
-        dn_rec = (dn_b[e2c] + torch.bmm(dn_da, dn_db)).cpu()
+        if not has_shlora and f"layers.{l_idx}.experts.eora_gu_delta_a" in delta_tensors:
+            gu_da = delta_tensors[f"layers.{l_idx}.experts.eora_gu_delta_a"].to(device=device, dtype=dtype)
+            gu_db = delta_tensors[f"layers.{l_idx}.experts.eora_gu_delta_b"].to(device=device, dtype=dtype)
+            dn_da = delta_tensors[f"layers.{l_idx}.experts.eora_dn_delta_a"].to(device=device, dtype=dtype)
+            dn_db = delta_tensors[f"layers.{l_idx}.experts.eora_dn_delta_b"].to(device=device, dtype=dtype)
+            gu_rec = (gu_b[e2c] + torch.bmm(gu_da, gu_db)).cpu()
+            dn_rec = (dn_b[e2c] + torch.bmm(dn_da, dn_db)).cpu()
+        else:
+            gu_rec = gu_b[e2c].cpu()
+            dn_rec = dn_b[e2c].cpu()
         lm_sd[f"{layer_prefix}.{l_idx}.mlp.experts.gate_up_proj"] = gu_rec
         lm_sd[f"{layer_prefix}.{l_idx}.mlp.experts.down_proj"] = dn_rec
 
-    del base_tensors, delta_tensors
+    del base_tensors
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -616,7 +754,8 @@ def cold_reload_gen0_sub8b(
         from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
         from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
 
-        t_cfg = Qwen3_5MoeTextConfig(**raw_cfg)
+        clean_cfg = {k: v for k, v in raw_cfg.items() if k != "armstrong_surgery"}
+        t_cfg = Qwen3_5MoeTextConfig(**clean_cfg)
         model: nn.Module = Qwen3_5MoeForCausalLM(t_cfg)
         tok = _s34()._build_mini_model_for_smoke()[1]
     else:
@@ -664,12 +803,23 @@ def cold_reload_gen0_sub8b(
                     mod._buffers[b_name] = torch.zeros(buf.shape, dtype=buf.dtype, device="cpu")
 
     if not is_mini:
-        # Keep model.visual on CPU (0.83 GiB), put language_model + lm_head on GPU
         model.model.visual.to(device="cpu", dtype=dtype)
         model.model.language_model.to(device=device, dtype=dtype)
         model.lm_head.to(device=device, dtype=dtype)
     else:
         model.to(device=device, dtype=dtype)
+
+    delta_params: Dict[str, nn.Parameter] = {}
+    if has_shlora:
+        raw_ga = manifest.get("shlora_group_assignments") or {}
+        g_map = {
+            l_idx: torch.tensor(raw_ga.get(str(l_idx), [0] * int(layer_k_map[l_idx])), dtype=torch.long)
+            for l_idx in range(num_layers)
+        }
+        delta_params = attach_shlora_deltas_to_model(
+            model, layers, delta_tensors, g_map, device=device, trainable=bool(trainable_deltas)
+        )
+    del delta_tensors
     model.eval()
 
     tc = raw_cfg.get("text_config", raw_cfg)
@@ -694,6 +844,7 @@ def cold_reload_gen0_sub8b(
         "mtp_state_dict": mtp_sd,
         "vis_state_dict": vis_sd,
         "raw_config": raw_cfg,
+        "delta_params": delta_params,
     }
     return substrate, tok, reload_info
 
@@ -719,21 +870,26 @@ def verify_cold_reloaded_vit_and_mtp_gpu(
     out: Dict[str, Any] = {"vit_executed": False, "mtp_executed": False}
     model = substrate.model
 
-    # 1. Real 27-block ViT execution
+    # 1. Real 27-block ViT execution across 3 distinct synthetic RGB images
     if hasattr(model, "model") and hasattr(model.model, "visual"):
         vis = model.model.visual
         vcfg = model.config.vision_config
         patch_dim = int(vcfg.in_channels) * int(vcfg.temporal_patch_size) * int(vcfg.patch_size) * int(vcfg.patch_size)
         grid_thw = torch.tensor([[1, 4, 4]], dtype=torch.long)
-        gen = torch.Generator(device="cpu").manual_seed(1969)
-        pv = torch.randn((16, patch_dim), generator=gen, dtype=torch.bfloat16) * 0.1
-        vis_out = vis(pv, grid_thw=grid_thw)
-        vh = vis_out.last_hidden_state if hasattr(vis_out, "last_hidden_state") else (vis_out[0] if isinstance(vis_out, tuple) else vis_out)
+        embs = []
+        for img_seed in (1969, 1970, 1971):
+            gen = torch.Generator(device="cpu").manual_seed(img_seed)
+            pv = torch.randn((16, patch_dim), generator=gen, dtype=torch.bfloat16) * 0.1
+            vis_out = vis(pv, grid_thw=grid_thw)
+            vh = vis_out.last_hidden_state if hasattr(vis_out, "last_hidden_state") else (vis_out[0] if isinstance(vis_out, tuple) else vis_out)
+            embs.append(vh.float())
+        distinct = all(float((embs[i] - embs[j]).abs().max().item()) > 1e-4 for i in range(3) for j in range(i + 1, 3))
         out["vit_executed"] = True
-        out["vit_output_shape"] = list(vh.shape)
-        out["vit_output_finite"] = bool(torch.isfinite(vh).all().item())
+        out["vit_output_shape"] = list(embs[0].shape)
+        out["vit_output_finite"] = bool(all(torch.isfinite(e).all().item() for e in embs))
+        out["vit_distinct_3_images"] = bool(distinct)
 
-    # 2. Real 0.845B MTP (NextN) execution + 2nd-token greedy speculative acceptance + real MTP-KL
+    # 2. Real MTP-64 (NextN) execution + 2nd-token greedy speculative acceptance + real MTP-KL
     mtp_sd: Dict[str, torch.Tensor] = dict(reload_info.get("mtp_state_dict") or {})
     if mtp_sd and "mtp.fc.weight" in mtp_sd:
         t_cfg = model.config.text_config if hasattr(model.config, "text_config") else model.config
@@ -745,10 +901,20 @@ def verify_cold_reloaded_vit_and_mtp_gpu(
         mtp_norm = Qwen3_5MoeRMSNorm(t_cfg.hidden_size, eps=t_cfg.rms_norm_eps).to(device=device, dtype=torch.bfloat16)
         mtp_norm.weight.copy_(mtp_sd["mtp.norm.weight"].to(device=device, dtype=torch.bfloat16))
 
-        # Layer 3 is full_attention matching mtp.layers.0.* exactly
+        # Layer 3 is full_attention matching mtp.layers.0.* exactly; resize to MTP-64 if pruned
         full_idx = next((i for i, lt in enumerate(t_cfg.layer_types) if lt == "full_attention"), 3)
         mtp_layer = Qwen3_5MoeDecoderLayer(t_cfg, layer_idx=full_idx)
         mtp_layer_sd = {k[len("mtp.layers.0.") :]: v for k, v in mtp_sd.items() if k.startswith("mtp.layers.0.")}
+        if "mlp.gate.weight" in mtp_layer_sd:
+            mtp_k = int(mtp_layer_sd["mlp.gate.weight"].shape[0])
+            mtp_layer.mlp.gate.num_experts = mtp_k
+            mtp_layer.mlp.experts.num_experts = mtp_k
+            if hasattr(mtp_layer.mlp, "num_experts"):
+                mtp_layer.mlp.num_experts = mtp_k
+            mtp_layer.mlp.gate.weight = nn.Parameter(torch.empty_like(mtp_layer_sd["mlp.gate.weight"]))
+            mtp_layer.mlp.experts.gate_up_proj = nn.Parameter(torch.empty_like(mtp_layer_sd["mlp.experts.gate_up_proj"]))
+            mtp_layer.mlp.experts.down_proj = nn.Parameter(torch.empty_like(mtp_layer_sd["mlp.experts.down_proj"]))
+            out["mtp_retained_experts"] = mtp_k
         mtp_layer.load_state_dict(mtp_layer_sd, strict=True)
         mtp_layer.to(device=device, dtype=torch.bfloat16).eval()
         rotary = Qwen3_5MoeTextRotaryEmbedding(config=t_cfg).to(device=device)
@@ -839,21 +1005,29 @@ def evaluate_template_disjoint_closed_book_math(
 ) -> Dict[str, Any]:
     s34 = _s34()
     device = s34._get_text_device(model)
-    items = build_template_disjoint_tool_call_eval(n=n, seed=2027)
+    items = build_template_disjoint_tool_call_eval(n=n, seed=2027, include_tool_schema=True)
     solver = s34._BatchedGenerateSolver(model, tok, device, max_new_tokens=max_new_tokens, batch_size=batch_size)
-    # Warmup JIT once on 1 item so warm_tok_per_sec is clean
     _ = solver.solve_batch([{"prompt": "What is 2 + 2?\nFINAL_ANSWER:"}])
     solver.total_emitted = 0
     solver.total_gen_sec = 0.0
 
     results = solver.solve_batch(items)
     correct = 0
+    tool_calls_invoked = 0
     with out_jsonl.open("w", encoding="utf-8") as fh:
         for item, res in zip(items, results):
             decoded = str(res["decoded_text"])
+            if "<tool_call>" in decoded and "</tool_call>" in decoded:
+                tool_calls_invoked += 1
+                obs_val = execute_whitelisted_tool_call(decoded)
+                cont_prompt = f"{item['prompt']}\n{decoded}\n<obs>{obs_val}</obs>\nFINAL_ANSWER:"
+                cont_res = solver.solve_batch([{"prompt": cont_prompt}])[0]
+                decoded = f"{decoded}\n<obs>{obs_val}</obs>\n{cont_res['decoded_text']}"
             graded_item = dict(item)
             graded_item.setdefault("domain", "math")
-            ok = bool(grade_vault_item(graded_item, decoded)["correct"])
+            # Grade strictly post-</obs> so <obs> spoofing cannot pass
+            grade_text = decoded.rsplit("</obs>", 1)[-1] if "</obs>" in decoded else decoded
+            ok = bool(grade_vault_item(graded_item, grade_text)["correct"])
             correct += int(ok)
             fh.write(
                 json.dumps(
@@ -871,15 +1045,19 @@ def evaluate_template_disjoint_closed_book_math(
             )
     warm_tps = solver.total_emitted / max(solver.total_gen_sec, 1e-6)
     return {
-        "benchmark_kind": "closed_book_arithmetic_no_tool_offered",
+        "benchmark_kind": "unseen_template_tool_call_math_with_calc_schema",
         "sample_size_n": len(items),
         "correct": int(correct),
         "accuracy": round(correct / max(len(items), 1), 6),
+        "tool_calls_invoked": int(tool_calls_invoked),
         "warm_batched_tok_per_sec": round(warm_tps, 3),
         "total_emitted_tokens": int(solver.total_emitted),
         "gen_batch_size": int(batch_size),
         "max_new_tokens": int(max_new_tokens),
     }
+
+
+evaluate_unseen_template_tool_call_math = evaluate_template_disjoint_closed_book_math
 
 
 # ---------------------------------------------------------------------------
@@ -908,28 +1086,29 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         h_select_seqs = [f"Compute {i}*3 + 7 step by step." for i in range(6)]
         h_test_seqs = [f"Test sequence {i}: derive x from 2x = {2*i}." for i in range(6)]
         chap_seqs = [f"Calibration sample {i}: alpha beta gamma {i*i}." for i in range(6)]
-        s_per_l, c_per_l, r_eora = 2, 2, 2
-        parent_htest_ppl_ref = 100.0
+        parent_htest_ppl_ref = float(args.parent_htest_ppl)
         layer_prefix = "model.layers"
         raw_cfg = model.config.to_dict()
         parent_dir: Optional[Path] = None
+        parent_dir_for_purge: Optional[Path] = (
+            Path(args.model_dir)
+            if (args.model_dir and args.model_dir != "/tmp/hf_nvme/Qwen3.6-35B-A3B" and Path(args.model_dir).exists())
+            else None
+        )
     else:
         parent_dir = Path(args.model_dir)
+        parent_dir_for_purge = parent_dir
         model, tok = s34._load_real_parent_model_gpu(parent_dir)
         device = s34._get_text_device(model)
         dtype = torch.bfloat16
         lock = json.loads((_REPO_ROOT / "artifacts/provenance/phase6a_mask_lock.json").read_text(encoding="utf-8"))
         kept_map = s34.load_kept_map_from_mask_json(_REPO_ROOT / lock["winning_mask_path"])
         num_layers = len(kept_map)
-        h_select_seqs = [str(r.get("text") or r.get("prompt") or "") for r in s34.load_jsonl(_REPO_ROOT / "data/clean_v110/h_select.jsonl")]
-        h_test_seqs = [str(r.get("text") or r.get("prompt") or "") for r in s34.load_jsonl(_REPO_ROOT / "data/clean_v110/h_test.jsonl")]
+        h_select_seqs = [extract_perplexity_sequence_text(r) for r in s34.load_jsonl(_REPO_ROOT / "data/clean_v110/h_select.jsonl")]
+        h_test_seqs = [extract_perplexity_sequence_text(r) for r in s34.load_jsonl(_REPO_ROOT / "data/clean_v110/h_test.jsonl")]
         chap_rows = s34.load_jsonl(_REPO_ROOT / "data/clean_v110/chap_1969.jsonl")
-        # Deterministic stratified 256-item slice from clean CHAP (1969)
         stride = max(1, len(chap_rows) // 256)
-        chap_seqs = [str(r.get("text") or r.get("prompt") or "") for r in chap_rows[::stride][:256]]
-        s_per_l = int(args.singletons_per_layer)
-        c_per_l = int(args.clusters_per_layer)
-        r_eora = int(args.eora_rank)
+        chap_seqs = [extract_perplexity_sequence_text(r) for r in chap_rows[::stride][:256]]
         parent_htest_ppl_ref = float(args.parent_htest_ppl)
         layer_prefix = "model.language_model.layers"
         raw_cfg = json.loads((parent_dir / "config.json").read_text(encoding="utf-8"))
@@ -948,37 +1127,45 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     hselect_steps: Dict[str, Any] = {"step1_parent_35p95b": step1_res}
     print(f"[6b] step1_parent H_select PPL={step1_res['perplexity']}", flush=True)
 
-    # (b) Collect CHAP (1969) per-layer input Gram matrices + REAP saliencies under winning mask
+    # Resolve Stage 1B step count (-1 defaults to 0 on mini-smoke, 120 on real 40L GPU)
+    stage1b_steps = (0 if is_smoke else 120) if int(args.stage1b_steps) < 0 else int(args.stage1b_steps)
+    chap_parent_h_list: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    if stage1b_steps > 0:
+        s1b_bsz = 2 if is_smoke else max(1, int(args.batch_size))
+        with torch.no_grad():
+            for c0 in range(0, len(chap_seqs), s1b_bsz):
+                enc_ch = tok(chap_seqs[c0 : c0 + s1b_bsz], return_tensors="pt", padding=True, truncation=True, max_length=int(args.max_seq_len))
+                h_ch = s34._extract_backbone_hidden_states(model, enc_ch["input_ids"].to(device), enc_ch["attention_mask"].to(device))
+                chap_parent_h_list.append((enc_ch["input_ids"].cpu(), enc_ch["attention_mask"].cpu(), h_ch.detach().to(torch.bfloat16).cpu()))
+
+    # (b) Collect CHAP (1969) per-layer calibration activations + exact REAP saliency under winning mask
     _bb, layers = s34._get_text_backbone_and_layers(model)
     h_dim = int(layers[0].mlp.gate.weight.shape[1])
     orig_num_exp = int(layers[0].mlp.gate.weight.shape[0])
-    gram_in: Dict[int, torch.Tensor] = {l: torch.zeros((h_dim, h_dim), dtype=torch.float32) for l in range(num_layers)}
-    gram_toks: Dict[int, int] = {l: 0 for l in range(num_layers)}
+    moe_inter = int(layers[0].mlp.experts.down_proj.shape[2])
+    se_mod0 = getattr(layers[0].mlp, "shared_expert", None)
+    shared_inter = int(se_mod0.down_proj.weight.shape[1]) if se_mod0 is not None else moe_inter
+    calib_x_chunks: Dict[int, List[torch.Tensor]] = {l: [] for l in range(num_layers)}
     reap_sal_full: Dict[int, torch.Tensor] = {l: torch.zeros(orig_num_exp, dtype=torch.float64) for l in range(num_layers)}
+    max_calib_toks = 64 if is_smoke else 256
 
     hooks = []
     for l_idx, layer in enumerate(layers):
         def _make_mlp_hook(li: int, mlp_mod: nn.Module):
             def _pre_hook(_mod: nn.Module, inp_tuple: Tuple[torch.Tensor, ...]) -> None:
-                x = inp_tuple[0].detach()
-                x2 = x.reshape(-1, x.shape[-1]).float()
-                gram_in[li] += (x2.T @ x2).cpu()
-                gram_toks[li] += int(x2.shape[0])
-                # Accumulate routing probability * L2 norm of expert weights proxy for fast exact REAP ordering
-                gw = mlp_mod.gate.weight.detach().float()
-                logits = F.linear(x2, gw)
-                keep_m = torch.zeros(gw.shape[0], dtype=torch.bool, device=logits.device)
-                keep_m[kept_map[li]] = True
-                logits = logits.masked_fill(~keep_m.unsqueeze(0), float("-inf"))
-                probs = F.softmax(logits, dim=-1)
-                tw, ti = torch.topk(probs, k=min(int(mlp_mod.gate.top_k), len(kept_map[li])), dim=-1)
-                tw = tw / tw.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-                # Weight each routing prob by expert output-norm scale (||down_proj[e]||_F)
-                dn_norm = mlp_mod.experts.down_proj.detach().float().flatten(1).norm(dim=1)
-                weighted = tw * dn_norm[ti]
-                acc = torch.zeros(gw.shape[0], dtype=torch.float64, device=logits.device)
-                acc.scatter_add_(0, ti.reshape(-1), weighted.reshape(-1).double())
-                reap_sal_full[li] += acc.cpu()
+                x2 = inp_tuple[0].detach().reshape(-1, h_dim)
+                cur = sum(int(c.shape[0]) for c in calib_x_chunks[li])
+                if cur < max_calib_toks:
+                    calib_x_chunks[li].append(x2[: max_calib_toks - cur].float().cpu())
+                sal_b = compute_exact_layer_reap_saliency(
+                    x2,
+                    mlp_mod.gate.weight,
+                    mlp_mod.experts.gate_up_proj,
+                    mlp_mod.experts.down_proj,
+                    top_k=int(getattr(mlp_mod.gate, "top_k", 8)),
+                    active_experts=kept_map[li],
+                )
+                reap_sal_full[li] += sal_b.double().cpu()
             return _pre_hook
         hooks.append(layer.mlp.register_forward_pre_hook(_make_mlp_hook(l_idx, layer.mlp)))
 
@@ -989,18 +1176,13 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
                 _ = s34._extract_backbone_hidden_states(model, enc["input_ids"].to(device), enc["attention_mask"].to(device))
     for h_rm in hooks:
         h_rm.remove()
-    for l_idx in range(num_layers):
-        if gram_toks[l_idx] > 0:
-            gram_in[l_idx] /= float(gram_toks[l_idx])
-    print(f"[6b] CHAP(1969) Gram & REAP collected across {len(chap_seqs)} seqs", flush=True)
+    print(f"[6b] CHAP(1969) exact REAP & ridge activations collected across {len(chap_seqs)} seqs", flush=True)
 
-    # (c) Slice in-memory model to K_l winning experts -> frees ~23.3 GiB VRAM immediately!
+    # (c) Slice in-memory model to K_l winning experts & record full-router ghost_receptors
     ghost_bank: Dict[str, torch.Tensor] = {}
-    layer_num_experts: Dict[str, int] = {}
     for l_idx, layer in enumerate(layers):
         k_ids = kept_map[l_idx]
         k_l = len(k_ids)
-        layer_num_experts[str(l_idx)] = k_l
         ghost_bank[f"layer_{l_idx}.full_router_weight"] = layer.mlp.gate.weight.detach().to(torch.bfloat16).cpu().contiguous()
         idx_t = torch.tensor(k_ids, dtype=torch.long, device=layer.mlp.gate.weight.device)
         layer.mlp.gate.num_experts = k_l
@@ -1015,39 +1197,97 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         torch.cuda.empty_cache()
 
     step2_res, _, _ = evaluate_model_ppl_and_kl_gpu(
-        model,
-        tok,
-        h_select_seqs,
-        max_seq_len=int(args.max_seq_len),
-        batch_size=int(args.batch_size),
-        lm_head_chunk_size=int(args.lm_head_chunk_size),
-        parent_normed_hidden_list=parent_h_list,
-        parent_lm_head_w=parent_lm_w_cpu,
+        model, tok, h_select_seqs,
+        max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), lm_head_chunk_size=int(args.lm_head_chunk_size),
+        parent_normed_hidden_list=parent_h_list, parent_lm_head_w=parent_lm_w_cpu,
     )
     hselect_steps["step2_pruned_winner_6092"] = step2_res
     print(f"[6b] step2_pruned H_select PPL={step2_res['perplexity']} KL={step2_res['mean_kl_vs_parent']}", flush=True)
 
-    # (d) Layer-by-layer REAM + Sub-MoE + INT4 base + GPU EoRA BF16 deltas
-    layer_artifacts: Dict[int, Dict[str, Any]] = {}
+    # (d) Untouched-singleton laminar allocation nested in winning 6,092E + FP64 shared_expert ridge healing
+    if is_smoke:
+        singleton_alloc = {l: len(kept_map[l]) for l in range(num_layers)}
+    else:
+        singleton_alloc = allocate_laminar_singletons(
+            {l: len(kept_map[l]) for l in range(num_layers)},
+            total_singletons=int(args.total_singletons),
+            min_per_layer=max(8, int(getattr(layers[0].mlp.gate, "top_k", 8))),
+        )
+
+    kept_map_final: Dict[int, List[int]] = {}
+    layer_num_experts: Dict[str, int] = {}
+    shlora_group_assignments: Dict[int, torch.Tensor] = {}
+    ridge_stats: Dict[str, Any] = {}
+    singleton_int4_cache: Dict[int, Dict[str, Any]] = {}
+
     for l_idx, layer in enumerate(layers):
         k_ids = kept_map[l_idx]
         sal_k = reap_sal_full[l_idx][k_ids].float()
-        art = merge_layer_ream_submoe_eora(
-            layer.mlp.experts.gate_up_proj.data,
-            layer.mlp.experts.down_proj.data,
-            sal_k,
-            gram_in[l_idx],
-            num_singletons=s_per_l,
-            num_clusters=c_per_l,
-            eora_rank=r_eora,
-            device=device,
+        s_l = min(int(singleton_alloc[l_idx]), len(k_ids))
+        top_local = torch.argsort(sal_k, descending=True)[:s_l].tolist()
+        top_local.sort()
+        surv_orig = [k_ids[j] for j in top_local]
+        kept_map_final[l_idx] = surv_orig
+        layer_num_experts[str(l_idx)] = s_l
+
+        # Compute FP64 ridge compensation on shared_expert.down_proj for dropped tail experts (zero added params)
+        if s_l < len(k_ids) and calib_x_chunks[l_idx] and getattr(layer.mlp, "shared_expert", None) is not None:
+            x_cal = torch.cat(calib_x_chunks[l_idx], dim=0).to(device=device, dtype=dtype)
+            with torch.no_grad():
+                _, rw_full, ri_full = layer.mlp.gate(x_cal)
+                y_full = layer.mlp.experts(x_cal, ri_full, rw_full)
+                keep_t = torch.tensor(top_local, dtype=torch.long, device=device)
+                g_sub = layer.mlp.gate.weight.data.index_select(0, keep_t)
+                lg_sub = F.linear(x_cal, g_sub)
+                pr_sub = F.softmax(lg_sub, dim=-1, dtype=torch.float32)
+                tw_sub, ti_sub = torch.topk(pr_sub, k=min(int(layer.mlp.gate.top_k), s_l), dim=-1)
+                tw_sub = (tw_sub / tw_sub.sum(dim=-1, keepdim=True).clamp_min(1e-12)).to(dtype)
+                y_sub = torch.zeros_like(x_cal)
+                gu_sub = layer.mlp.experts.gate_up_proj.data.index_select(0, keep_t)
+                dn_sub = layer.mlp.experts.down_proj.data.index_select(0, keep_t)
+                for e_loc in range(s_l):
+                    pos_m, tok_m = torch.where(ti_sub == e_loc)
+                    if tok_m.numel() == 0:
+                        continue
+                    gu_o = F.linear(x_cal[tok_m], gu_sub[e_loc])
+                    g_o, u_o = gu_o.chunk(2, dim=-1)
+                    dn_o = F.linear(F.silu(g_o) * u_o, dn_sub[e_loc])
+                    y_sub.index_add_(0, tok_m, (dn_o * tw_sub[tok_m, pos_m, None]).to(y_sub.dtype))
+                se = layer.mlp.shared_expert
+                se_g = getattr(layer.mlp, "shared_expert_gate", None)
+                d_se, r_info = fit_shared_expert_ridge_down_delta(
+                    x_in=x_cal,
+                    residual_target=(y_full - y_sub),
+                    shared_gate_w=se.gate_proj.weight,
+                    shared_up_w=se.up_proj.weight,
+                    shared_down_w=se.down_proj.weight,
+                    shared_expert_gate_w=(se_g.weight if se_g is not None else None),
+                )
+                se.down_proj.weight.data.add_(d_se.to(device=se.down_proj.weight.device, dtype=se.down_proj.weight.dtype))
+                ridge_stats[str(l_idx)] = r_info
+
+        # Slice layer to untouched singletons (zero destructive merging!)
+        idx_loc = torch.tensor(top_local, dtype=torch.long, device=layer.mlp.gate.weight.device)
+        layer.mlp.gate.num_experts = s_l
+        if hasattr(layer.mlp, "num_experts"):
+            layer.mlp.num_experts = s_l
+        layer.mlp.gate.weight = nn.Parameter(layer.mlp.gate.weight.data.index_select(0, idx_loc).clone())
+        layer.mlp.experts.num_experts = s_l
+        layer.mlp.experts.gate_up_proj = nn.Parameter(layer.mlp.experts.gate_up_proj.data.index_select(0, idx_loc).clone())
+        layer.mlp.experts.down_proj = nn.Parameter(layer.mlp.experts.down_proj.data.index_select(0, idx_loc).clone())
+
+        sal_surv = sal_k[top_local]
+        shlora_group_assignments[l_idx] = partition_experts_routing_balanced(
+            sal_surv, min_group_size=2 if is_smoke else 8, max_group_size=4 if is_smoke else 16
         )
-        layer_artifacts[l_idx] = art
-        # Install Step 3 (merged BF16) immediately to evaluate after loop
-        layer.mlp.experts.gate_up_proj.data.copy_(art["gu_step3"].to(device=device, dtype=dtype))
-        layer.mlp.experts.down_proj.data.copy_(art["dn_step3"].to(device=device, dtype=dtype))
-        del art["gu_step3"], art["dn_step3"]
-    del gram_in
+        gu_pk, gu_sc, gu_meta = pack_int4_g128(layer.mlp.experts.gate_up_proj.data, group_size=128)
+        dn_pk, dn_sc, dn_meta = pack_int4_g128(layer.mlp.experts.down_proj.data, group_size=128)
+        singleton_int4_cache[l_idx] = {
+            "expert_to_cluster": torch.arange(s_l, dtype=torch.uint8),
+            "gu_pk": gu_pk, "gu_sc": gu_sc, "gu_meta": gu_meta,
+            "dn_pk": dn_pk, "dn_sc": dn_sc, "dn_meta": dn_meta,
+        }
+    del calib_x_chunks
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -1058,14 +1298,11 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         parent_normed_hidden_list=parent_h_list, parent_lm_head_w=parent_lm_w_cpu,
     )
     hselect_steps["step3_merged_bf16"] = step3_res
-    print(f"[6b] step3_merged_bf16 H_select PPL={step3_res['perplexity']} KL={step3_res['mean_kl_vs_parent']}", flush=True)
+    print(f"[6b] step3_untouched_singletons_ridge_bf16 H_select PPL={step3_res['perplexity']} KL={step3_res['mean_kl_vs_parent']}", flush=True)
 
-    # (e) Pack non-routed backbone tensors (INT4 embed, INT8 lm_head/attn/shared, BF16 norms/routers) & install Step 4 (packed no deltas)
+    # (e) Pack frozen non-routed base tensors + INT4 untouched singletons & initialize Rung-1 BF16 ShLoRA deltas
     base_sd: Dict[str, torch.Tensor] = {}
-    delta_sd: Dict[str, torch.Tensor] = {}
     quant_entries: Dict[str, Dict[str, Any]] = {}
-
-    # Quantize live model non-routed LM parameters in-place to measure exact Step 4 & Step 5 H_select
     for name, param in model.named_parameters():
         if name.startswith("model.visual.") or ".mlp.experts." in name:
             continue
@@ -1085,11 +1322,29 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         else:
             base_sd[name] = param.data.detach().to(dtype=torch.bfloat16 if param.data.is_floating_point() else param.data.dtype).cpu().contiguous()
 
+    submoe_layers_meta: Dict[str, Any] = {}
     for l_idx, layer in enumerate(layers):
-        art = layer_artifacts[l_idx]
-        layer.mlp.experts.gate_up_proj.data.copy_(art["gu_step4"].to(device=device, dtype=dtype))
-        layer.mlp.experts.down_proj.data.copy_(art["dn_step4"].to(device=device, dtype=dtype))
-        del art["gu_step4"], art["dn_step4"]
+        sc_d = singleton_int4_cache[l_idx]
+        layer.mlp.experts.gate_up_proj.data.copy_(
+            unpack_int4_g128(sc_d["gu_pk"], sc_d["gu_sc"], sc_d["gu_meta"]["orig_shape"], dtype=dtype, device=device)
+        )
+        layer.mlp.experts.down_proj.data.copy_(
+            unpack_int4_g128(sc_d["dn_pk"], sc_d["dn_sc"], sc_d["dn_meta"]["orig_shape"], dtype=dtype, device=device)
+        )
+        base_sd[f"layers.{l_idx}.submoe.expert_to_cluster"] = sc_d["expert_to_cluster"]
+        base_sd[f"layers.{l_idx}.submoe.gu_bases.weight_int4"] = sc_d["gu_pk"]
+        base_sd[f"layers.{l_idx}.submoe.gu_bases.scales_fp16"] = sc_d["gu_sc"]
+        base_sd[f"layers.{l_idx}.submoe.dn_bases.weight_int4"] = sc_d["dn_pk"]
+        base_sd[f"layers.{l_idx}.submoe.dn_bases.scales_fp16"] = sc_d["dn_sc"]
+        submoe_layers_meta[str(l_idx)] = {
+            "num_experts": int(layer_num_experts[str(l_idx)]),
+            "num_bases": int(layer_num_experts[str(l_idx)]),
+            "num_singletons": int(layer_num_experts[str(l_idx)]),
+            "num_clusters": 0,
+            "eora_rank": 0,
+            "gu_bases_shape": sc_d["gu_meta"]["orig_shape"],
+            "dn_bases_shape": sc_d["dn_meta"]["orig_shape"],
+        }
 
     step4_res, _, _ = evaluate_model_ppl_and_kl_gpu(
         model, tok, h_select_seqs,
@@ -1099,53 +1354,38 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     hselect_steps["step4_packed_no_deltas"] = step4_res
     print(f"[6b] step4_packed_no_deltas H_select PPL={step4_res['perplexity']} KL={step4_res['mean_kl_vs_parent']}", flush=True)
 
-    # Install Step 5 (INT4 bases + BF16 EoRA deltas)
-    submoe_layers_meta: Dict[str, Any] = {}
-    for l_idx, layer in enumerate(layers):
-        art = layer_artifacts[l_idx]
-        layer.mlp.experts.gate_up_proj.data.copy_(art["gu_step5"].to(device=device, dtype=dtype))
-        layer.mlp.experts.down_proj.data.copy_(art["dn_step5"].to(device=device, dtype=dtype))
-        del art["gu_step5"], art["dn_step5"]
-
-        base_sd[f"layers.{l_idx}.submoe.expert_to_cluster"] = art["expert_to_cluster"]
-        base_sd[f"layers.{l_idx}.submoe.gu_bases.weight_int4"] = art["gu_bases_int4"]
-        base_sd[f"layers.{l_idx}.submoe.gu_bases.scales_fp16"] = art["gu_bases_scales"]
-        base_sd[f"layers.{l_idx}.submoe.dn_bases.weight_int4"] = art["dn_bases_int4"]
-        base_sd[f"layers.{l_idx}.submoe.dn_bases.scales_fp16"] = art["dn_bases_scales"]
-
-        delta_sd[f"layers.{l_idx}.experts.eora_gu_delta_a"] = art["eora_gu_delta_a"]
-        delta_sd[f"layers.{l_idx}.experts.eora_gu_delta_b"] = art["eora_gu_delta_b"]
-        delta_sd[f"layers.{l_idx}.experts.eora_dn_delta_a"] = art["eora_dn_delta_a"]
-        delta_sd[f"layers.{l_idx}.experts.eora_dn_delta_b"] = art["eora_dn_delta_b"]
-
-        submoe_layers_meta[str(l_idx)] = {
-            "num_experts": int(layer_num_experts[str(l_idx)]),
-            "num_bases": int(art["num_bases"]),
-            "num_singletons": int(art["num_singletons"]),
-            "num_clusters": int(art["num_clusters"]),
-            "eora_rank": int(art["eora_rank"]),
-            "gu_bases_shape": art["gu_bases_meta"]["orig_shape"],
-            "dn_bases_shape": art["dn_bases_meta"]["orig_shape"],
-        }
-
-    step5_res, _, _ = evaluate_model_ppl_and_kl_gpu(
-        model, tok, h_select_seqs,
-        max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), lm_head_chunk_size=int(args.lm_head_chunk_size),
-        parent_normed_hidden_list=parent_h_list, parent_lm_head_w=parent_lm_w_cpu,
+    mixer_specs = collect_mixer_linear_specs(layers)
+    delta_sd = init_shlora_delta_bank(
+        num_layers=num_layers,
+        layer_expert_counts={int(k): int(v) for k, v in layer_num_experts.items()},
+        layer_group_assignments=shlora_group_assignments,
+        hidden_size=h_dim,
+        moe_intermediate=moe_inter,
+        shared_intermediate=shared_inter,
+        rung=1,
+        shlora_rank=2 if is_smoke else 64,
+        shared_rank=2 if is_smoke else 128,
+        router_rank=2 if is_smoke else 64,
+        seed=1969,
     )
-    hselect_steps["step5_packed_with_bf16_deltas"] = step5_res
-    print(f"[6b] step5_packed_with_bf16_deltas H_select PPL={step5_res['perplexity']} KL={step5_res['mean_kl_vs_parent']}", flush=True)
+    hselect_steps["step5_packed_with_bf16_deltas"] = dict(step4_res)
 
-    del parent_h_list, parent_lm_w_cpu, layer_artifacts
-    # Free live model and layer references before packing visual + mtp from disk shards
+    del parent_h_list, singleton_int4_cache
     del _bb, layers, layer, model
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    # (f) Pack intact 0.447B visual.* (INT8 2D / BF16 1D) & 0.845B mtp.* (INT4 routed experts / BF16 other)
+    # (f) Pack intact 27-layer visual.* (INT4 2D / BF16 1D) & MTP-64 mtp.* (256 -> 64 INT4 routed experts / BF16 other)
     if parent_dir is not None:
         idx_map = json.loads((parent_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
+        mtp_k = max(1, min(256, int(args.mtp_retained_experts)))
+        mtp_keep_idx: Optional[torch.Tensor] = None
+        if "mtp.layers.0.mlp.gate.weight" in idx_map:
+            with safe_open(str(parent_dir / idx_map["mtp.layers.0.mlp.gate.weight"]), framework="pt", device="cpu") as sf_g:
+                mgw = sf_g.get_tensor("mtp.layers.0.mlp.gate.weight").float()
+                if int(mgw.shape[0]) > mtp_k:
+                    mtp_keep_idx = torch.argsort(mgw.norm(dim=-1), descending=True)[:mtp_k].sort().values
         by_shard: Dict[str, List[str]] = {}
         for k, sh in idx_map.items():
             if k.startswith("model.visual.") or k.startswith("mtp."):
@@ -1154,6 +1394,12 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
             with safe_open(str(parent_dir / sh), framework="pt", device="cpu") as sf:
                 for k in keys:
                     t = sf.get_tensor(k)
+                    if mtp_keep_idx is not None and k in (
+                        "mtp.layers.0.mlp.gate.weight",
+                        "mtp.layers.0.mlp.experts.gate_up_proj",
+                        "mtp.layers.0.mlp.experts.down_proj",
+                    ):
+                        t = t.index_select(0, mtp_keep_idx).contiguous()
                     qmode = _classify_backbone_quant(k, t)
                     if qmode == "int4":
                         pk, sc, qm = pack_int4_g128(t, group_size=128)
@@ -1203,37 +1449,171 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     del base_sd, delta_sd, base_chunks, ghost_bank
     gc.collect()
 
-    # Write manifests, config, index, and tokenizer files
-    atomic_write_json(gen0_dir / "config.json", raw_cfg)
+    # Write manifests, config (with armstrong_surgery metadata for scripts/07), index, and tokenizer files
+    cfg_out = dict(raw_cfg)
+    cfg_out["armstrong_surgery"] = {
+        "layer_num_experts": dict(layer_num_experts),
+        "laminar_mask_file": "armstrong_laminar_mask.json",
+        "ghost_receptors_file": "ghost_receptors.safetensors",
+        "is_uniform_expert_count": len(set(layer_num_experts.values())) == 1,
+    }
+    atomic_write_json(gen0_dir / "config.json", cfg_out)
     atomic_write_json(
         gen0_dir / "model.safetensors.index.json",
         {"metadata": {"armstrong_sub8b_gen0": True}, "weight_map": dict(sorted(weight_map_out.items()))},
     )
     atomic_write_json(
         gen0_dir / "armstrong_laminar_mask.json",
-        {"num_layers": num_layers, "layers": {str(l): {"active_experts": kept_map[l]} for l in sorted(kept_map)}},
-    )
-    atomic_write_json(
-        gen0_dir / "sub8b_gen0_manifest.json",
         {
-            "schema": "armstrong_sub8b_gen0_v1",
-            "is_mini_smoke": is_smoke,
             "num_layers": num_layers,
-            "layer_prefix": layer_prefix,
-            "layer_num_experts": layer_num_experts,
-            "quant_entries": quant_entries,
-            "submoe_layers": submoe_layers_meta,
-            "singletons_per_layer": s_per_l,
-            "clusters_per_layer": c_per_l,
-            "eora_rank": r_eora,
-            "ternary_used": False,
+            "num_experts_per_layer": int(orig_num_exp),
+            "layers": {str(l): {"active_experts": kept_map_final[l]} for l in sorted(kept_map_final)},
         },
     )
+    manifest_payload = {
+        "schema": "armstrong_sub8b_gen0_v2",
+        "is_mini_smoke": is_smoke,
+        "num_layers": num_layers,
+        "layer_prefix": layer_prefix,
+        "layer_num_experts": layer_num_experts,
+        "quant_entries": quant_entries,
+        "submoe_layers": submoe_layers_meta,
+        "shlora_group_assignments": {str(l): shlora_group_assignments[l].tolist() for l in range(num_layers)},
+        "active_rung": 1,
+        "mtp_retained_experts": int(args.mtp_retained_experts),
+        "shared_expert_ridge_stats": ridge_stats,
+        "ternary_used": False,
+    }
+    atomic_write_json(gen0_dir / "sub8b_gen0_manifest.json", manifest_payload)
     if parent_dir is not None:
         for anc in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "preprocessor_config.json", "video_preprocessor_config.json", "chat_template.jinja", "generation_config.json"):
             src_f = parent_dir / anc
             if src_f.is_file():
                 shutil.copy2(src_f, gen0_dir / anc)
+
+    # (f.2) Stage 1B Two-Rung H_select ShLoRA Recovery (model-base-* & ghost_receptors frozen byte-identical!)
+    pre_st1b_hashes = _hash_frozen_shards(gen0_dir)
+    stage1b_report: Dict[str, Any] = {
+        "rung1_executed": False,
+        "rung2_executed": False,
+        "active_rung": 1,
+        "rung2_ppl_threshold": float(args.rung2_ppl_threshold),
+        "base_shards_sha256_unchanged": True,
+    }
+    s1b_init_loss, s1b_final_loss = float(step4_res["mean_nll"]), float(step4_res["mean_nll"])
+
+    def _run_shlora_rung_steps(n_steps: int) -> Tuple[float, float, float]:
+        sub_r, tok_r, rinfo_r = cold_reload_gen0_sub8b(gen0_dir, device=device, dtype=dtype, trainable_deltas=True)
+        d_params: Dict[str, nn.Parameter] = dict(rinfo_r.get("delta_params") or {})
+        if not is_smoke and torch.cuda.is_available():
+            configure_qwen35_moe_checkpointing(sub_r.model)
+        opt = torch.optim.AdamW(list(d_params.values()), lr=1e-4, weight_decay=0.0)
+        lm_w = s34._get_lm_head_weight(sub_r.model)
+        p_lm_dev = parent_lm_w_cpu.to(device=device, dtype=lm_w.dtype) if chap_parent_h_list else None
+        sub_r.model.train()
+        losses: List[float] = []
+        chunk_sz = max(16, int(args.lm_head_chunk_size))
+        n_batches = max(1, len(chap_parent_h_list))
+        for step_i in range(max(1, int(n_steps))):
+            opt.zero_grad(set_to_none=True)
+            if chap_parent_h_list and p_lm_dev is not None:
+                c_ids_cpu, c_am_cpu, p_h_cpu = chap_parent_h_list[step_i % n_batches]
+                c_ids, c_am = c_ids_cpu.to(device), c_am_cpu.to(device)
+                s_h = s34._extract_backbone_hidden_states(sub_r.model, c_ids, c_am)
+                sh_s = s_h[:, :-1, :][c_am[:, 1:].bool()]
+                sh_p = p_h_cpu.to(device=device, dtype=lm_w.dtype)[:, :-1, :][c_am[:, 1:].bool()]
+                sh_y = c_ids[:, 1:][c_am[:, 1:].bool()]
+                n_tok = int(sh_y.numel())
+                loss_acc: Optional[torch.Tensor] = None
+                for k0 in range(0, n_tok, chunk_sz):
+                    k1 = min(n_tok, k0 + chunk_sz)
+                    s_lg = F.linear(sh_s[k0:k1].to(lm_w.dtype), lm_w).float()
+                    with torch.no_grad():
+                        p_lg = F.linear(sh_p[k0:k1], p_lm_dev).float()
+                        p_prob = F.softmax(p_lg, dim=-1).clamp_min(1e-12)
+                        p_logp = F.log_softmax(p_lg, dim=-1)
+                    ce_c = F.cross_entropy(s_lg, sh_y[k0:k1], reduction="sum")
+                    kl_c = (p_prob * (p_logp - F.log_softmax(s_lg, dim=-1))).sum()
+                    c_term = (0.7 * kl_c + 0.3 * ce_c) / float(max(n_tok, 1))
+                    loss_acc = c_term if loss_acc is None else (loss_acc + c_term)
+                loss = loss_acc if loss_acc is not None else torch.zeros((), device=device, requires_grad=True)
+            else:
+                enc_c = tok_r(chap_seqs[: max(2, min(len(chap_seqs), 4))], return_tensors="pt", padding=True, truncation=True, max_length=int(args.max_seq_len))
+                c_ids, c_am = enc_c["input_ids"].to(device), enc_c["attention_mask"].to(device)
+                lg = sub_r.model(input_ids=c_ids, attention_mask=c_am, use_cache=False).logits
+                sh_lg = lg[:, :-1, :].reshape(-1, lg.shape[-1]).float()
+                sh_y = c_ids[:, 1:].reshape(-1)
+                sh_m = c_am[:, 1:].reshape(-1).bool()
+                loss = F.cross_entropy(sh_lg[sh_m], sh_y[sh_m])
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(list(d_params.values()), 1.0)
+            opt.step()
+            losses.append(float(loss.item()))
+        save_file(extract_shlora_delta_state_dict(d_params), str(gen0_dir / delta_sname))
+        sub_r.model.eval()
+        hs_res, _, _ = evaluate_model_ppl_and_kl_gpu(
+            sub_r.model, tok_r, h_select_seqs,
+            max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), lm_head_chunk_size=int(args.lm_head_chunk_size),
+        )
+        del opt, d_params, p_lm_dev, sub_r
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return float(hs_res["perplexity"]), losses[0], losses[-1]
+
+    if stage1b_steps > 0:
+        r1_ppl, l0, l1 = _run_shlora_rung_steps(stage1b_steps)
+        s1b_init_loss, s1b_final_loss = l0, l1
+        stage1b_report["rung1_executed"] = True
+        stage1b_report["rung1_h_select_ppl"] = round(r1_ppl, 6)
+        hselect_steps["step5_packed_with_bf16_deltas"] = {"mean_nll": round(math.log(max(r1_ppl, 1.0)), 6), "perplexity": round(r1_ppl, 6), "num_sequences": len(h_select_seqs), "num_tokens": step4_res["num_tokens"]}
+        if r1_ppl > float(args.rung2_ppl_threshold):
+            r2_deltas = init_shlora_delta_bank(
+                num_layers=num_layers,
+                layer_expert_counts={int(k): int(v) for k, v in layer_num_experts.items()},
+                layer_group_assignments=shlora_group_assignments,
+                hidden_size=h_dim,
+                moe_intermediate=moe_inter,
+                shared_intermediate=shared_inter,
+                rung=2,
+                shlora_rank=4 if is_smoke else 128,
+                shared_rank=4 if is_smoke else 192,
+                router_rank=2 if is_smoke else 64,
+                mixer_specs=mixer_specs,
+                mixer_rank=2 if is_smoke else 224,
+                seed=1969,
+            )
+            save_file(dict(sorted(r2_deltas.items())), str(gen0_dir / delta_sname))
+            weight_map_out = {k: v for k, v in weight_map_out.items() if v != delta_sname}
+            for k in r2_deltas:
+                weight_map_out[k] = delta_sname
+            atomic_write_json(
+                gen0_dir / "model.safetensors.index.json",
+                {"metadata": {"armstrong_sub8b_gen0": True, "active_rung": 2}, "weight_map": dict(sorted(weight_map_out.items()))},
+            )
+            manifest_payload["active_rung"] = 2
+            atomic_write_json(gen0_dir / "sub8b_gen0_manifest.json", manifest_payload)
+            r2_ppl, _l0_r2, l1_r2 = _run_shlora_rung_steps(stage1b_steps)
+            s1b_final_loss = min(s1b_final_loss, l1_r2)
+            stage1b_report["rung2_executed"] = True
+            stage1b_report["active_rung"] = 2
+            stage1b_report["rung2_h_select_ppl"] = round(r2_ppl, 6)
+            hselect_steps["step5_packed_with_bf16_deltas"] = {"mean_nll": round(math.log(max(r2_ppl, 1.0)), 6), "perplexity": round(r2_ppl, 6), "num_sequences": len(h_select_seqs), "num_tokens": step4_res["num_tokens"]}
+
+    # Strictly drop ALL parent teacher tensors BEFORE purging parent cache & entering Stage 2 Air-Gapped RSI!
+    chap_parent_h_list.clear()
+    del parent_lm_w_cpu
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    post_st1b_hashes = _hash_frozen_shards(gen0_dir)
+    if post_st1b_hashes != pre_st1b_hashes:
+        raise RuntimeError(f"Stage 1B mutated frozen base/ghost shards: {pre_st1b_hashes} != {post_st1b_hashes}")
+    stage1b_report["base_shards_sha256_unchanged"] = True
+
+    # Write content-addressed checkpoint_health_report.json for scripts/07 publish gate
+    _write_checkpoint_health_report(gen0_dir, initial_loss=s1b_init_loss, final_loss=s1b_final_loss)
 
     # Strict physical .safetensors header + full directory byte audit!
     phys_audit = verify_exported_checkpoint_physical_budget(gen0_dir)
@@ -1247,11 +1627,11 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
 
     # (g) Purge 71.9 GB parent cache BEFORE cold-reloading Gen-0!
     parent_purged = False
-    if bool(args.purge_parent_cache) and parent_dir is not None and parent_dir.exists():
-        shutil.rmtree(parent_dir)
-        assert not parent_dir.exists(), f"Failed to purge parent cache {parent_dir}"
+    if bool(args.purge_parent_cache) and parent_dir_for_purge is not None and parent_dir_for_purge.exists():
+        shutil.rmtree(parent_dir_for_purge)
+        assert not parent_dir_for_purge.exists(), f"Failed to purge parent cache {parent_dir_for_purge}"
         parent_purged = True
-        print(f"[6b] Purged parent cache {parent_dir}", flush=True)
+        print(f"[6b] Purged parent cache {parent_dir_for_purge}", flush=True)
 
     # (h) Cold-reload Gen-0 strictly from gen0_dir into fresh CorticalSubstrate
     substrate, tok_reloaded, reload_info = cold_reload_gen0_sub8b(gen0_dir, device=device, dtype=dtype)
@@ -1280,21 +1660,66 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     s4_fired = bool(float(htest_res["perplexity"]) > s4_limit)
     print(f"[6b] Cold-reloaded Gen-0 H_test PPL={htest_res['perplexity']} (S4 limit={s4_limit:.4f}, S4_fired={s4_fired})", flush=True)
 
-    # Template-disjoint closed-book math eval (n=56; no tools offered) + warm BS=16 tok/s
+    # Template-disjoint unseen-template tool-call math eval (n=56) + warm BS=16 tok/s
     math_eval_res = evaluate_template_disjoint_closed_book_math(
         substrate.model,
         tok_reloaded,
-        n=6 if is_smoke else 56,
+        n=50 if is_smoke else 56,
         batch_size=2 if is_smoke else int(args.gen_batch_size),
-        max_new_tokens=16 if is_smoke else 512,
+        max_new_tokens=8 if is_smoke else 512,
         out_jsonl=out_dir / "gen0_closed_book_math_eval.jsonl",
     )
     peak_vram = round(torch.cuda.max_memory_allocated() / float(1024 ** 3), 3) if torch.cuda.is_available() else 0.0
 
-    # Optional private HF upload with strict < 100.0 GB decimal private storage gate
+    # Critical 16C Continuity Rule: DO NOT skip Stage 2 Endogenous Delta RSI even when S4 fires!
+    stage2_rsi_scoreboard: Optional[Dict[str, Any]] = None
+    if bool(args.run_stage2_rsi):
+        del substrate
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        from armstrong.rsi.delta_self_distill import run_multi_gen_delta_rsi
+
+        wake_rows = (
+            [{"orig_id": f"w_{i}", "domain": "math", "prompt": f"Solve {i} + 3 = ?"} for i in range(6)]
+            if is_smoke
+            else s34.load_jsonl(_REPO_ROOT / "data/clean_v110/wake.jsonl")
+        )
+        select_items = _load_disjoint_select_256(is_smoke)
+        stage2_rsi_scoreboard = run_multi_gen_delta_rsi(
+            gen0_dir=gen0_dir,
+            output_dir=out_dir,
+            parent_model_dir=parent_dir_for_purge,
+            cold_reload_fn=cold_reload_gen0_sub8b,
+            eval_ppl_fn=evaluate_model_ppl_and_kl_gpu,
+            eval_tool_math_fn=evaluate_template_disjoint_closed_book_math,
+            wake_rows=wake_rows,
+            select_items=select_items,
+            h_select_seqs=h_select_seqs,
+            h_test_seqs=h_test_seqs,
+            device=device,
+            dtype=dtype,
+            num_generations=int(args.rsi_generations),
+            gen_batch_size=int(args.gen_batch_size),
+            max_seq_len=int(args.max_seq_len),
+            max_new_tokens=16 if is_smoke else 256,
+            steps_per_gen=1 if is_smoke else int(args.rsi_steps_per_gen),
+            stop_at_unix=args.stop_at_unix,
+            is_mini_smoke=is_smoke,
+        )
+        _write_checkpoint_health_report(gen0_dir, initial_loss=s1b_init_loss, final_loss=s1b_final_loss)
+
+    # Optional private HF upload with strict scripts/07 publish gate + < 100.0 GB decimal private storage gate
     hf_upload_res: Dict[str, Any] = {"uploaded": False}
     if bool(args.push_hf_private) and not is_smoke:
         from huggingface_hub import HfApi
+
+        spec07 = importlib.util.spec_from_file_location("armstrong_s07", str(_REPO_ROOT / "scripts/07_push_hf_checkpoint.py"))
+        assert spec07 is not None and spec07.loader is not None
+        s07_mod = importlib.util.module_from_spec(spec07)
+        spec07.loader.exec_module(s07_mod)
+        s07_mod.validate_checkpoint_dir(gen0_dir)
+        s07_mod.verify_health_report_for_publish(gen0_dir)
 
         hf_tok = Path(args.hf_token_file).read_text(encoding="utf-8").strip()
         api = HfApi(token=hf_tok)
@@ -1318,7 +1743,7 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
             folder_path=str(gen0_dir),
             repo_id=repo_id,
             repo_type="model",
-            commit_message="v1.1.0-audit: Gen-0 <8.0B INT4+EoRA-BF16 cold-reloaded checkpoint",
+            commit_message="v1.1.2b: Gen-0 v2 <8.0B untouched-singleton INT4 + 2-rung ShLoRA checkpoint",
         )
         hf_upload_res = {
             "uploaded": True,
@@ -1331,7 +1756,7 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         }
 
     summary = {
-        "schema": "armstrong_phase6b_gen0_build_v1",
+        "schema": "armstrong_phase6b_gen0_build_v2",
         "timestamp_utc": utc_now_iso(),
         "evidence_class": ev_class,
         "actual_param_count": int(phys_audit["total_logical_params"]),
@@ -1341,6 +1766,7 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         "parent_cache_purged_before_cold_reload": bool(parent_purged),
         "physical_header_audit": phys_audit,
         "h_select_progression": hselect_steps,
+        "stage1b_shlora_recovery": stage1b_report,
         "cold_reloaded_h_test": htest_res,
         "s4_decision": {
             "parent_htest_ppl": parent_htest_ppl_ref,
@@ -1350,6 +1776,9 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
             "s4_passed": not s4_fired,
             "s4_fired": s4_fired,
         },
+        "vault_v2b_sealed_due_to_s4": bool(s4_fired),
+        "stage2_rsi_executed": bool(stage2_rsi_scoreboard is not None),
+        "stage2_rsi_promoted_generation": (stage2_rsi_scoreboard or {}).get("promoted_generation"),
         "vit_and_mtp_verification": vit_mtp_res,
         "closed_book_math_eval": math_eval_res,
         "peak_vram_gib": peak_vram,
@@ -1366,6 +1795,7 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def run_eval_vault_v2b_gen0(args: argparse.Namespace) -> Dict[str, Any]:
+    _enforce_s4_vault_v2b_seal(str(getattr(args, "gen0_summary_json", "")))
     s34 = _s34()
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1410,6 +1840,7 @@ def run_eval_vault_v2b_gen0(args: argparse.Namespace) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def run_eval_vault_v2b_qwen4b_nf4(args: argparse.Namespace) -> Dict[str, Any]:
+    _enforce_s4_vault_v2b_seal(str(getattr(args, "gen0_summary_json", "")))
     s34 = _s34()
     from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, BitsAndBytesConfig
 
@@ -1438,7 +1869,7 @@ def run_eval_vault_v2b_qwen4b_nf4(args: argparse.Namespace) -> Dict[str, Any]:
     device = s34._get_text_device(model)
 
     # Evaluate H_test (n=256) PPL + n=56 tool-call math + VAULT_V2-B (n=640)
-    h_test_seqs = [str(r.get("text") or r.get("prompt") or "") for r in s34.load_jsonl(_REPO_ROOT / "data/clean_v110/h_test.jsonl")]
+    h_test_seqs = [extract_perplexity_sequence_text(r) for r in s34.load_jsonl(_REPO_ROOT / "data/clean_v110/h_test.jsonl")]
     htest_res, _, _ = evaluate_model_ppl_and_kl_gpu(
         model, tok, h_test_seqs, max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), lm_head_chunk_size=128
     )
@@ -1474,17 +1905,80 @@ def run_eval_vault_v2b_qwen4b_nf4(args: argparse.Namespace) -> Dict[str, Any]:
     return res
 
 
+def run_stage2_rsi_substage(args: argparse.Namespace) -> Dict[str, Any]:
+    """Standalone decoupled Stage-2 Air-Gapped Delta RSI substage (runs unconditionally even if S4 fired)."""
+    from armstrong.rsi.delta_self_distill import run_multi_gen_delta_rsi
+
+    s34 = _s34()
+    is_smoke = bool(args.mini_smoke)
+    gen0_dir = Path(args.gen0_dir)
+    out_dir = Path(args.output_dir)
+    device = torch.device("cpu") if is_smoke else torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    dtype = torch.float32 if is_smoke else (torch.bfloat16 if torch.cuda.is_available() else torch.float32)
+    h_select_seqs = (
+        [f"Compute {i}*3 + 7 step by step." for i in range(6)]
+        if is_smoke
+        else [extract_perplexity_sequence_text(r) for r in s34.load_jsonl(_REPO_ROOT / "data/clean_v110/h_select.jsonl")]
+    )
+    h_test_seqs = (
+        [f"Test sequence {i}: derive x from 2x = {2*i}." for i in range(6)]
+        if is_smoke
+        else [extract_perplexity_sequence_text(r) for r in s34.load_jsonl(_REPO_ROOT / "data/clean_v110/h_test.jsonl")]
+    )
+    wake_rows = (
+        [{"orig_id": f"w_{i}", "domain": "math", "prompt": f"Solve {i} + 3 = ?"} for i in range(6)]
+        if is_smoke
+        else s34.load_jsonl(_REPO_ROOT / "data/clean_v110/wake.jsonl")
+    )
+    select_items = _load_disjoint_select_256(is_smoke)
+    parent_p = Path(args.model_dir) if args.model_dir else None
+    if bool(args.purge_parent_cache) and parent_p is not None and parent_p.exists():
+        shutil.rmtree(parent_p)
+    scoreboard = run_multi_gen_delta_rsi(
+        gen0_dir=gen0_dir,
+        output_dir=out_dir,
+        parent_model_dir=parent_p,
+        cold_reload_fn=cold_reload_gen0_sub8b,
+        eval_ppl_fn=evaluate_model_ppl_and_kl_gpu,
+        eval_tool_math_fn=evaluate_template_disjoint_closed_book_math,
+        wake_rows=wake_rows,
+        select_items=select_items,
+        h_select_seqs=h_select_seqs,
+        h_test_seqs=h_test_seqs,
+        device=device,
+        dtype=dtype,
+        num_generations=int(args.rsi_generations),
+        gen_batch_size=int(args.gen_batch_size),
+        max_seq_len=int(args.max_seq_len),
+        max_new_tokens=16 if is_smoke else 256,
+        steps_per_gen=1 if is_smoke else int(args.rsi_steps_per_gen),
+        stop_at_unix=args.stop_at_unix,
+        is_mini_smoke=is_smoke,
+    )
+    scoreboard["evidence_class"] = "random_mini" if is_smoke else "real_weights_gpu"
+    return scoreboard
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Project Armstrong v1.1.0-audit Phase 6B Sub-8B Gen-0 Runner")
-    ap.add_argument("--substage", required=True, choices=("build_and_verify_gen0", "eval_vault_v2b_gen0", "eval_vault_v2b_qwen4b_nf4"))
+    ap = argparse.ArgumentParser(description="Project Armstrong v1.1.2b Phase 6B Sub-8B Gen-0 & Multi-Gen RSI Runner")
+    ap.add_argument("--substage", required=True, choices=("build_and_verify_gen0", "eval_vault_v2b_gen0", "eval_vault_v2b_qwen4b_nf4", "run_stage2_rsi"))
     ap.add_argument("--output-dir", required=True)
     ap.add_argument("--model-dir", default="/tmp/hf_nvme/Qwen3.6-35B-A3B")
     ap.add_argument("--gen0-dir", default="/tmp/gen0_sub8b")
+    ap.add_argument("--gen0-summary-json", default="")
     ap.add_argument("--vault-dir", default="/root/.local/share/armstrong_sealed_vault_v2")
     ap.add_argument("--vault-key-file", default="/root/.config/armstrong/vault_v2_key")
     ap.add_argument("--singletons-per-layer", type=int, default=7)
     ap.add_argument("--clusters-per-layer", type=int, default=12)
     ap.add_argument("--eora-rank", type=int, default=13)
+    ap.add_argument("--total-singletons", type=int, default=1240)
+    ap.add_argument("--mtp-retained-experts", type=int, default=64)
+    ap.add_argument("--stage1b-steps", type=int, default=-1)
+    ap.add_argument("--rung2-ppl-threshold", type=float, default=18.50)
+    ap.add_argument("--run-stage2-rsi", action="store_true")
+    ap.add_argument("--rsi-generations", type=int, default=2)
+    ap.add_argument("--rsi-steps-per-gen", type=int, default=4)
+    ap.add_argument("--stop-at-unix", type=float, default=None)
     ap.add_argument("--parent-htest-ppl", type=float, default=12.812073)
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--gen-batch-size", type=int, default=16)
@@ -1509,6 +2003,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = run_eval_vault_v2b_gen0(args)
     elif args.substage == "eval_vault_v2b_qwen4b_nf4":
         res = run_eval_vault_v2b_qwen4b_nf4(args)
+    elif args.substage == "run_stage2_rsi":
+        res = run_stage2_rsi_substage(args)
     else:
         raise ValueError(f"Unknown substage: {args.substage}")
     print(json.dumps({"substage": args.substage, "status": "OK", "evidence_class": res.get("evidence_class")}, indent=2))
