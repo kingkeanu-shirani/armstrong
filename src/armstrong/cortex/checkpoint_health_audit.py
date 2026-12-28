@@ -179,8 +179,8 @@ def audit_checkpoint_reports(
     cfg: Optional[CheckpointHealthConfig] = None,
 ) -> CheckpointHealthReport:
     """
-    Audits live base-vs-candidate metrics plus Stage-1 Proof-2 and Stage-2 SFT/RLVR
-    JSON reports, triggering hard rollback / clean-base re-anchoring on damage.
+    Fail-closed auditor for live base-vs-candidate metrics plus Stage-1 / Stage-2 reports (Issues 4.1, 4.2, 6.3).
+    Fails closed on empty `{}` reports, missing required fields, and any `NaN`/`inf` metric.
     """
     c = cfg if cfg is not None else CheckpointHealthConfig()
     reasons: List[str] = []
@@ -189,112 +189,188 @@ def audit_checkpoint_reports(
     hijack = False
 
     rep = CheckpointHealthReport(
-        healthy=True,
+        healthy=False,
         reanchor_recommended=False,
         hard_rollback_triggered=False,
-        recommended_anchor="keep_candidate",
+        recommended_anchor="clean_base_qwen36",
     )
 
-    if live_metrics is not None:
-        rep.base_perplexity = float(live_metrics["base_perplexity"])
-        rep.candidate_perplexity = float(live_metrics["candidate_perplexity"])
-        rep.perplexity_ratio = float(live_metrics["perplexity_ratio"])
-        rep.mean_kl_vs_base = float(live_metrics["mean_kl_vs_base"])
-        rep.max_kl_vs_base = float(live_metrics["max_kl_vs_base"])
+    if stage1_proof2_report is None and stage2_omega_report is None and live_metrics is None:
+        reasons.append("no_audit_evidence_provided")
+        rollback = True
+        reanchor = True
 
-        if (not math.isfinite(rep.perplexity_ratio)) or rep.perplexity_ratio > c.max_perplexity_ratio:
-            reasons.append(
-                f"perplexity_ratio={rep.perplexity_ratio:.4f} > {c.max_perplexity_ratio:.4f}"
-            )
+    if live_metrics is not None:
+        req_live = ("base_perplexity", "candidate_perplexity", "perplexity_ratio", "mean_kl_vs_base", "max_kl_vs_base")
+        if not isinstance(live_metrics, Mapping) or not live_metrics:
+            reasons.append("empty_live_metrics")
             rollback = True
             reanchor = True
-        if (not math.isfinite(rep.mean_kl_vs_base)) or rep.mean_kl_vs_base > c.max_approx_kl:
-            reasons.append(f"mean_kl_vs_base={rep.mean_kl_vs_base:.6f} > {c.max_approx_kl:.6f}")
-            rollback = True
-            reanchor = True
+        else:
+            missing_l = [k for k in req_live if k not in live_metrics or live_metrics[k] is None]
+            if missing_l:
+                reasons.append(f"missing_live_metrics_fields:{missing_l}")
+                rollback = True
+                reanchor = True
+            else:
+                rep.base_perplexity = float(live_metrics["base_perplexity"])
+                rep.candidate_perplexity = float(live_metrics["candidate_perplexity"])
+                rep.perplexity_ratio = float(live_metrics["perplexity_ratio"])
+                rep.mean_kl_vs_base = float(live_metrics["mean_kl_vs_base"])
+                rep.max_kl_vs_base = float(live_metrics["max_kl_vs_base"])
+                for k_name, v_num in (
+                    ("base_perplexity", rep.base_perplexity),
+                    ("candidate_perplexity", rep.candidate_perplexity),
+                    ("perplexity_ratio", rep.perplexity_ratio),
+                    ("mean_kl_vs_base", rep.mean_kl_vs_base),
+                    ("max_kl_vs_base", rep.max_kl_vs_base),
+                ):
+                    if not math.isfinite(v_num) or v_num < 0.0:
+                        reasons.append(f"invalid_live_metric:{k_name}={v_num}")
+                        rollback = True
+                        reanchor = True
+                if math.isfinite(rep.perplexity_ratio) and rep.perplexity_ratio > c.max_perplexity_ratio:
+                    reasons.append(
+                        f"perplexity_ratio={rep.perplexity_ratio:.4f} > {c.max_perplexity_ratio:.4f}"
+                    )
+                    rollback = True
+                    reanchor = True
+                if math.isfinite(rep.mean_kl_vs_base) and rep.mean_kl_vs_base > c.max_approx_kl:
+                    reasons.append(f"mean_kl_vs_base={rep.mean_kl_vs_base:.6f} > {c.max_approx_kl:.6f}")
+                    rollback = True
+                    reanchor = True
 
     if stage1_proof2_report is not None:
-        ghost = stage1_proof2_report.get("ghost_alarm_metrics", {}) or {}
-        counts = ghost.get("counts_by_kind", {}) or {}
-        tool = stage1_proof2_report.get("neuromorphic_tool_pruned", {}) or {}
-        far = ghost.get("reason_false_alarm_rate")
-        none_cnt = counts.get("NONE")
-        prefill_skips = tool.get("prefill_skip_invocations")
-        d_reason = tool.get("D_reason")
+        if not isinstance(stage1_proof2_report, Mapping) or not stage1_proof2_report:
+            reasons.append("empty_stage1_proof2_report")
+            rollback = True
+            reanchor = True
+        else:
+            ghost = stage1_proof2_report.get("ghost_alarm_metrics")
+            tool = stage1_proof2_report.get("neuromorphic_tool_pruned")
+            if not isinstance(ghost, Mapping) or "reason_false_alarm_rate" not in ghost or ghost["reason_false_alarm_rate"] is None:
+                reasons.append("missing_stage1_reason_false_alarm_rate")
+                rollback = True
+            else:
+                far_v = float(ghost["reason_false_alarm_rate"])
+                rep.reason_false_alarm_rate = far_v
+                if (not math.isfinite(far_v)) or far_v < 0.0 or far_v > c.max_reason_far:
+                    reasons.append(f"reason_false_alarm_rate={far_v} invalid or > {c.max_reason_far:.4f}")
+                    rollback = True
+            counts = (ghost.get("counts_by_kind") if isinstance(ghost, Mapping) else None) or {}
+            none_cnt = counts.get("NONE") if isinstance(counts, Mapping) else None
+            prefill_skips = tool.get("prefill_skip_invocations") if isinstance(tool, Mapping) else None
+            d_reason = tool.get("D_reason") if isinstance(tool, Mapping) else None
 
-        if far is not None:
-            rep.reason_false_alarm_rate = float(far)
-            if rep.reason_false_alarm_rate > c.max_reason_far:
+            if none_cnt is not None:
+                rep.reason_none_count = int(none_cnt)
+            if prefill_skips is not None:
+                rep.prefill_skip_invocations = int(prefill_skips)
+            if d_reason is not None:
+                dr_v = float(d_reason)
+                rep.d_reason_accuracy = dr_v
+                if not math.isfinite(dr_v):
+                    reasons.append(f"non_finite_d_reason_accuracy={dr_v}")
+                    rollback = True
+
+            if (
+                rep.reason_none_count is not None
+                and rep.reason_none_count < c.min_reason_none_count
+                and (rep.prefill_skip_invocations or 0) > 0
+            ):
+                hijack = True
                 reasons.append(
-                    f"reason_false_alarm_rate={rep.reason_false_alarm_rate:.4f} > {c.max_reason_far:.4f}"
+                    f"ghost_prefill_hijack: NONE={rep.reason_none_count}, "
+                    f"prefill_skip_invocations={rep.prefill_skip_invocations}"
                 )
                 rollback = True
-        if none_cnt is not None:
-            rep.reason_none_count = int(none_cnt)
-        if prefill_skips is not None:
-            rep.prefill_skip_invocations = int(prefill_skips)
-        if d_reason is not None:
-            rep.d_reason_accuracy = float(d_reason)
-
-        if (
-            rep.reason_none_count is not None
-            and rep.reason_none_count < c.min_reason_none_count
-            and (rep.prefill_skip_invocations or 0) > 0
-        ):
-            hijack = True
-            reasons.append(
-                f"ghost_prefill_hijack: NONE={rep.reason_none_count}, "
-                f"prefill_skip_invocations={rep.prefill_skip_invocations}"
-            )
-            rollback = True
 
     if stage2_omega_report is not None:
-        stages = stage2_omega_report.get("stages", stage2_omega_report) or {}
-        sft = stages.get("stage1_sft_brain_v1", {}) or {}
-        rlvr = stages.get("stage2_azr_tree_grpo", {}) or {}
-
-        if "initial_loss" in sft and "final_loss" in sft:
-            init_l = float(sft["initial_loss"])
-            fin_l = float(sft["final_loss"])
-            delta_l = float(sft.get("loss_delta", fin_l - init_l))
-            rep.sft_initial_loss = init_l
-            rep.sft_final_loss = fin_l
-            rep.sft_loss_delta = delta_l
-            if delta_l > c.max_sft_loss_delta or (init_l > 0.0 and fin_l > init_l * c.max_sft_loss_ratio):
-                reasons.append(
-                    f"sft_loss_degraded: {init_l:.4f} -> {fin_l:.4f} (delta={delta_l:+.4f})"
-                )
+        if not isinstance(stage2_omega_report, Mapping) or not stage2_omega_report:
+            reasons.append("empty_stage2_omega_report")
+            rollback = True
+            reanchor = True
+        else:
+            stages = stage2_omega_report.get("stages", stage2_omega_report)
+            if not isinstance(stages, Mapping) or not stages:
+                reasons.append("empty_stage2_stages")
                 rollback = True
                 reanchor = True
+            else:
+                sft = stages.get("stage1_sft_brain_v1")
+                rlvr = stages.get("stage2_azr_tree_grpo")
+                has_any_stage_metric = False
+                if isinstance(sft, Mapping) and ("initial_loss" in sft or "final_loss" in sft):
+                    if "initial_loss" not in sft or "final_loss" not in sft:
+                        reasons.append("incomplete_sft_loss_fields")
+                        rollback = True
+                        reanchor = True
+                    else:
+                        has_any_stage_metric = True
+                        init_l = float(sft["initial_loss"])
+                        fin_l = float(sft["final_loss"])
+                        delta_l = float(sft.get("loss_delta", fin_l - init_l))
+                        rep.sft_initial_loss = init_l
+                        rep.sft_final_loss = fin_l
+                        rep.sft_loss_delta = delta_l
+                        if (
+                            (not math.isfinite(init_l))
+                            or (not math.isfinite(fin_l))
+                            or (not math.isfinite(delta_l))
+                            or init_l < 0.0
+                            or fin_l < 0.0
+                            or delta_l > c.max_sft_loss_delta
+                            or (init_l > 0.0 and fin_l > init_l * c.max_sft_loss_ratio)
+                        ):
+                            reasons.append(
+                                f"sft_loss_degraded_or_invalid: {init_l} -> {fin_l} (delta={delta_l})"
+                            )
+                            rollback = True
+                            reanchor = True
 
-        kl_hist = [float(x) for x in (rlvr.get("kl_history") or [])]
-        fin_metrics = rlvr.get("final_metrics", {}) or {}
-        if "approx_kl" in fin_metrics:
-            kl_hist.append(float(fin_metrics["approx_kl"]))
-        if kl_hist:
-            max_kl = max(kl_hist)
-            rep.rlvr_max_approx_kl = max_kl
-            if (not math.isfinite(max_kl)) or max_kl > c.max_approx_kl:
-                reasons.append(f"rlvr_approx_kl_explosion: max={max_kl:.6g} > {c.max_approx_kl}")
-                rollback = True
-                reanchor = True
+                if isinstance(rlvr, Mapping) and rlvr:
+                    kl_hist = [float(x) for x in (rlvr.get("kl_history") or [])]
+                    fin_metrics = rlvr.get("final_metrics", {}) or {}
+                    if "approx_kl" in fin_metrics:
+                        kl_hist.append(float(fin_metrics["approx_kl"]))
+                    if kl_hist:
+                        has_any_stage_metric = True
+                        if any((not math.isfinite(x)) or x < 0.0 for x in kl_hist):
+                            rep.rlvr_max_approx_kl = float("nan")
+                            reasons.append("rlvr_approx_kl_non_finite_or_negative")
+                            rollback = True
+                            reanchor = True
+                        else:
+                            max_kl = max(kl_hist)
+                            rep.rlvr_max_approx_kl = max_kl
+                            if max_kl > c.max_approx_kl:
+                                reasons.append(f"rlvr_approx_kl_explosion: max={max_kl:.6g} > {c.max_approx_kl}")
+                                rollback = True
+                                reanchor = True
 
-        gn = rlvr.get("final_cortex_logit_grad_norm")
-        if gn is not None:
-            rep.rlvr_max_grad_norm = float(gn)
-            if (not math.isfinite(rep.rlvr_max_grad_norm)) or rep.rlvr_max_grad_norm > c.max_grad_norm_alert:
-                reasons.append(
-                    f"rlvr_grad_norm_spike={rep.rlvr_max_grad_norm:.4f} > {c.max_grad_norm_alert:.4f}"
-                )
-                rollback = True
-                reanchor = True
+                    gn = rlvr.get("final_cortex_logit_grad_norm")
+                    if gn is not None:
+                        has_any_stage_metric = True
+                        gn_v = float(gn)
+                        rep.rlvr_max_grad_norm = gn_v
+                        if (not math.isfinite(gn_v)) or gn_v < 0.0 or gn_v > c.max_grad_norm_alert:
+                            reasons.append(
+                                f"rlvr_grad_norm_invalid_or_spike={gn_v} > {c.max_grad_norm_alert:.4f}"
+                            )
+                            rollback = True
+                            reanchor = True
+
+                if not has_any_stage_metric:
+                    reasons.append("stage2_report_missing_required_metrics")
+                    rollback = True
+                    reanchor = True
 
     rep.prefill_skip_hijack_detected = hijack
     rep.hard_rollback_triggered = rollback
     rep.reanchor_recommended = reanchor
     rep.healthy = not rollback
     rep.reasons = reasons
-    rep.recommended_anchor = "clean_base_qwen35" if reanchor else ("recalibrate_ghost_sentinels" if rollback else "keep_candidate")
+    rep.recommended_anchor = "clean_base_qwen36" if reanchor else ("recalibrate_ghost_sentinels" if rollback else "keep_candidate")
     return rep
 
 
@@ -389,8 +465,8 @@ class Stage2TrainingRollbackGuard:
 
     def check_sft_step(self, loss_value: float, *, raise_on_rollback: bool = True) -> bool:
         val = float(loss_value)
-        if not math.isfinite(val):
-            reason = f"non_finite_sft_loss={val}"
+        if (not math.isfinite(val)) or val < 0.0:
+            reason = f"invalid_sft_loss={val}"
             self.rollback(reason)
             if raise_on_rollback:
                 raise TrainingDivergenceRollbackError(reason)
@@ -415,18 +491,20 @@ class Stage2TrainingRollbackGuard:
         raise_on_rollback: bool = True,
     ) -> bool:
         kl = float(approx_kl)
-        if (not math.isfinite(kl)) or kl > self.cfg.max_approx_kl:
-            reason = f"rlvr_approx_kl_exceeded: {kl:.6g} > {self.cfg.max_approx_kl:.6g}"
+        if (not math.isfinite(kl)) or kl < 0.0 or kl > self.cfg.max_approx_kl:
+            reason = f"rlvr_approx_kl_invalid_or_exceeded: {kl:.6g} (allowed [0, {self.cfg.max_approx_kl:.6g}])"
             self.rollback(reason)
             if raise_on_rollback:
                 raise TrainingDivergenceRollbackError(reason)
             return False
-        if grad_norm is not None and ((not math.isfinite(float(grad_norm))) or float(grad_norm) > self.cfg.max_grad_norm_alert):
-            reason = f"rlvr_grad_norm_exceeded: {float(grad_norm):.4f} > {self.cfg.max_grad_norm_alert:.4f}"
-            self.rollback(reason)
-            if raise_on_rollback:
-                raise TrainingDivergenceRollbackError(reason)
-            return False
+        if grad_norm is not None:
+            gn = float(grad_norm)
+            if (not math.isfinite(gn)) or gn < 0.0 or gn > self.cfg.max_grad_norm_alert:
+                reason = f"rlvr_grad_norm_invalid_or_exceeded: {gn:.4f} (allowed [0, {self.cfg.max_grad_norm_alert:.4f}])"
+                self.rollback(reason)
+                if raise_on_rollback:
+                    raise TrainingDivergenceRollbackError(reason)
+                return False
         return True
 
 

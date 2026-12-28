@@ -30,3 +30,6 @@ artifacts/*
 !artifacts/audit_overhaul_v110/TECHNICAL_ISSUES_CLOSURE_LEDGER.md
 !artifacts/audit_overhaul_v110/cloud_spend_and_storage_receipt.json
 !artifacts/audit_overhaul_v110/transcripts_sample.jsonl
+artifacts/audit_overhaul_v110/phase6_downloads/
+artifacts/exploratory_pruning_v111/*.pt
+artifacts/exploratory_pruning_v111/*.npz

@@ -1535,7 +1535,7 @@ class CerebellarSkillCompiler:
         from a ``brain_v1`` transcript via ``cognitive_grammar.extract_verified_skill_traces``
         and compiles them into an AST-audited, fuzzed Cerebellar MCP skill.
         """
-        from armstrong.experimental.cognitive_grammar import extract_verified_skill_traces
+        from armstrong.runtime.live_decoder import extract_verified_skill_traces
 
         chains = extract_verified_skill_traces(trace_text, min_steps=min_steps)
         if not chains:

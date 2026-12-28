@@ -33,7 +33,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask
-from armstrong.experimental.connectome_3d import PLASTIC_LOBES, Connectome3DTopology, FunctionalLobe
 from armstrong.cortex.ridge_compensation import (
     _compute_kl_divergence,
     _resolve_3d_down_proj_tensor,
@@ -42,12 +41,9 @@ from armstrong.cortex.ridge_compensation import (
     validate_calibration_seed,
 )
 from armstrong.cortex.substrate import CorticalSubstrate
-from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 
 DEFAULT_GROUP_SIZE: int = 64
 DEFAULT_PACK_GROUP_SIZE: int = 128
-REFERENCE_22P89B_TOTAL_PARAMS: int = 22_890_000_000
-REFERENCE_22P89B_PROTECTED_FRAC: float = 0.085  # embeddings, lm_head, ViT, routers, MTP, norms, shared
 
 _HADAMARD_CACHE: Dict[Tuple[int, str, torch.dtype], torch.Tensor] = {}
 _RADEMACHER_CACHE: Dict[Tuple[int, int, str], torch.Tensor] = {}
@@ -286,21 +282,6 @@ class ExpertPrecisionLedger:
         rn = max(1, self.total_routed_numel())
         return (float(self.total_routed_bytes()) * 8.0) / float(rn)
 
-    def projected_22p89b_gb(self, *, pack_profile: str = "option_a") -> float:
-        """
-        Projects this exact bitwidth allocation onto the 22.89B Brodmann checkpoint
-        using the measured 26-shard `beyblado5/armstrong-18b-a3b-brodmann-v070-rsi`
-        component byte breakdown (83.70% `lm_routed_experts` = 35.6953 GiB;
-        16.30% non-routed + ghost = 6.9887 GiB BF16 floor).
-        """
-        return project_22p89b_checkpoint_gb(
-            self.effective_routed_bpw(),
-            routed_retention=1.0,
-            pack_profile=pack_profile,
-            group_size=self.group_size,
-            shared_bpw=effective_bpw_with_scales(self.shared_expert_bits, self.group_size),
-        )
-
     def snapshot(self) -> Dict[str, Any]:
         return {
             "protected_bytes": int(self.protected_bytes),
@@ -326,7 +307,6 @@ class ExpertPrecisionLedger:
             "bf16_baseline_bytes": bf16_b,
             "compression_ratio_vs_bf16": round(bf16_b / max(comp_b, 1), 4),
             "effective_routed_bpw": round(self.effective_routed_bpw(), 4),
-            "projected_22p89b_gb": self.projected_22p89b_gb(),
             "bitwidth_expert_histogram": dict(sorted(bit_hist.items())),
         }
 
@@ -421,7 +401,7 @@ class HybridMoeMixedPrecisionCompressor:
         self,
         substrate: CorticalSubstrate,
         laminar_mask: BrodmannLaminarMask,
-        topology: Optional[Connectome3DTopology] = None,
+        topology: Optional[Any] = None,
     ) -> Tuple[ExpertPrecisionLedger, Dict[str, Any]]:
         # Snapshot protected parameter fingerprints BEFORE compression to assert 0.0 mutation
         protected_before: Dict[str, torch.Tensor] = {}
@@ -786,219 +766,8 @@ class GdnRecurrentStateGuard:
 
 
 # ---------------------------------------------------------------------------
-# 5. Structural Gen-2 / Gen-3 Expert + Intra-Expert SVD Cut & Rung-4 Iso-Byte Swap
+# 5. Progressive Skill Crystallization Prune
 # ---------------------------------------------------------------------------
-
-
-@torch.no_grad()
-def apply_structural_gen_cut(
-    substrate: CorticalSubstrate,
-    laminar_mask: BrodmannLaminarMask,
-    ledger: ExpertPrecisionLedger,
-    *,
-    cut_tier: str = "gen3",
-    svd_rank_ratio: float = 0.50,
-) -> Dict[str, Any]:
-    """
-    Applies structural Matryoshka / Gen-2 (`~11.8B` equiv) / Gen-3 (`~9B`, `~2.5B`-active equiv)
-    expert pruning + intra-expert low-rank SVD compression on cold associative unlocked experts,
-    strictly protecting locked `super_experts`, `outlier_experts`, `shared_expert`, routers, and `mtp.*`.
-    """
-    if cut_tier == "none":
-        return {"cut_tier": "none", "experts_pruned": 0, "svd_experts_compressed": 0, "bytes_saved": 0}
-
-    retention = 0.72 if cut_tier == "gen2" else 0.58
-    bytes_before = ledger.total_compressed_bytes()
-    experts_pruned = 0
-    svd_compressed = 0
-    blocks = {l_idx: (mlp, gate) for l_idx, mlp, gate in substrate.discover_moe_blocks()}
-
-    for l_idx, spec in sorted(laminar_mask.layers.items()):
-        if l_idx not in blocks:
-            continue
-        mlp, _gate = blocks[l_idx]
-        locked = set(spec.super_experts) | set(spec.outlier_experts)
-        unlocked = [e for e in spec.active_experts if e not in locked]
-        unlocked_ranked = sorted(
-            unlocked,
-            key=lambda e: (-(float(spec.chap_scores[e]) if e < len(spec.chap_scores) else 1.0), e),
-        )
-        # Keep at least top_k + 4 experts active so 4-lobe connectome stays intact
-        min_keep = max(int(substrate.cfg.num_experts_per_tok) + 4, len(locked) + 4)
-        target_active = max(min_keep, int(round(len(spec.active_experts) * retention)))
-        target_unlocked = max(4, target_active - len(locked))
-
-        kept_unlocked = unlocked_ranked[:target_unlocked]
-        pruned_unlocked = unlocked_ranked[target_unlocked:]
-        if pruned_unlocked:
-            spec.active_experts = sorted(set(locked) | set(kept_unlocked))
-            spec.ghost_dormant_experts = sorted(set(spec.ghost_dormant_experts) | set(pruned_unlocked))
-            for eid in pruned_unlocked:
-                entry = ledger.entries.get((l_idx, eid))
-                if entry is not None:
-                    entry.bits = 0.0
-                    entry.compressed_bytes = 0
-                experts_pruned += 1
-
-        # Apply low-rank SVD compression to the coldest 30% of surviving unlocked experts
-        cold_count = max(1, int(round(0.30 * len(kept_unlocked)))) if kept_unlocked else 0
-        for eid in kept_unlocked[-cold_count:]:
-            tensors = _extract_expert_tensors(mlp, eid)
-            new_vals: Dict[str, torch.Tensor] = {}
-            svd_numel = 0
-            for k, t_w in tensors.items():
-                if t_w.ndim == 2 and min(t_w.shape) >= 4:
-                    m_dim, n_dim = int(t_w.shape[0]), int(t_w.shape[1])
-                    r = max(2, min(min(m_dim, n_dim) - 1, int(round(min(m_dim, n_dim) * svd_rank_ratio))))
-                    u, s, vh = torch.linalg.svd(t_w.float(), full_matrices=False)
-                    approx = (u[:, :r] * s[:r].unsqueeze(0)) @ vh[:r, :]
-                    new_vals[k] = approx.to(dtype=t_w.dtype)
-                    svd_numel += r * (m_dim + n_dim)
-                else:
-                    new_vals[k] = t_w
-                    svd_numel += int(t_w.numel())
-            _write_expert_tensors(mlp, eid, new_vals)
-            entry = ledger.entries.get((l_idx, eid))
-            if entry is not None and entry.bits > 0.0:
-                entry.numel = min(entry.numel, svd_numel)
-                entry.compressed_bytes = estimate_tensor_compressed_bytes(
-                    entry.numel, entry.bits, ledger.group_size
-                )
-                entry.svd_rank = max(2, int(round(svd_rank_ratio * 100)))
-            svd_compressed += 1
-
-    bytes_after = ledger.total_compressed_bytes()
-    return {
-        "cut_tier": str(cut_tier),
-        "retention": float(retention),
-        "experts_pruned": int(experts_pruned),
-        "svd_experts_compressed": int(svd_compressed),
-        "bytes_before": int(bytes_before),
-        "bytes_after": int(bytes_after),
-        "bytes_saved": int(bytes_before - bytes_after),
-        "projected_22p89b_gb": ledger.projected_22p89b_gb(),
-    }
-
-
-@torch.no_grad()
-def apply_isobyte_precision_swap(
-    substrate: CorticalSubstrate,
-    topology: Connectome3DTopology,
-    ledger: ExpertPrecisionLedger,
-    *,
-    layer_idx: int,
-    target_lobe: FunctionalLobe,
-    promote_bits: float = 4.0,
-    demote_bits: float = 1.58,
-) -> Dict[str, Any]:
-    """
-    Rung-4 Iso-Byte Precision Swap (`byte_delta <= 0`):
-      Promotes a high-salience low-bit unlocked expert in `(layer_idx, target_lobe)` up to
-      `promote_bits` (`4.0-bit`) ONLY by demoting (or zero-bit evicting) enough low-salience
-      non-target unlocked donor expert(s) so `total_bytes_after <= total_bytes_before`.
-    """
-    bytes_before = ledger.total_compressed_bytes()
-    blocks = {l_i: (mlp, gate) for l_i, mlp, gate in substrate.discover_moe_blocks()}
-    if layer_idx not in blocks:
-        return {"swapped": False, "reason": "invalid_layer", "bytes_before": bytes_before, "bytes_after": bytes_before, "byte_delta": 0}
-
-    target_unlocked = topology.unlocked_experts_in_lobe(layer_idx, target_lobe)
-    promo_candidates = [
-        (ledger.entries[(layer_idx, eid)].saliency, eid)
-        for eid in target_unlocked
-        if (layer_idx, eid) in ledger.entries
-        and 0.0 < ledger.entries[(layer_idx, eid)].bits < float(promote_bits)
-    ]
-    if not promo_candidates:
-        return {"swapped": False, "reason": "no_promotable_target_expert", "bytes_before": bytes_before, "bytes_after": bytes_before, "byte_delta": 0}
-    promo_candidates.sort(key=lambda x: (-x[0], x[1]))
-    promo_eid = promo_candidates[0][1]
-    promo_entry = ledger.entries[(layer_idx, promo_eid)]
-
-    new_promo_bytes = estimate_tensor_compressed_bytes(promo_entry.numel, promote_bits, ledger.group_size)
-    needed_bytes = max(0, new_promo_bytes - promo_entry.compressed_bytes)
-
-    # Gather coldest non-target unlocked donors across layer_idx (and fallback all layers if needed)
-    donor_pool: List[Tuple[int, float, int, int, float]] = []
-    for (l_i, eid), ent in ledger.entries.items():
-        if ent.locked or ent.bits <= 0.0:
-            continue
-        if l_i == layer_idx and eid == promo_eid:
-            continue
-        if ent.lobe == target_lobe.value:
-            continue
-        # Prefer demoting higher-bit donors to demote_bits; if already at <= demote_bits, allow dormant 0-bit eviction
-        target_d_bits = float(demote_bits) if ent.bits > float(demote_bits) + 0.05 else 0.0
-        new_d_bytes = estimate_tensor_compressed_bytes(ent.numel, target_d_bits, ledger.group_size)
-        savings = ent.compressed_bytes - new_d_bytes
-        if savings > 0:
-            same_layer_prio = 0 if l_i == layer_idx else 1
-            donor_pool.append((same_layer_prio, ent.saliency, l_i, eid, target_d_bits))
-
-    donor_pool.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-    chosen_donors: List[Tuple[int, int, float]] = []
-    accum_savings = 0
-    for _prio, _sal, d_l, d_eid, d_bits in donor_pool:
-        ent = ledger.entries[(d_l, d_eid)]
-        new_d_bytes = estimate_tensor_compressed_bytes(ent.numel, d_bits, ledger.group_size)
-        chosen_donors.append((d_l, d_eid, d_bits))
-        accum_savings += ent.compressed_bytes - new_d_bytes
-        if accum_savings >= needed_bytes:
-            break
-
-    if accum_savings < needed_bytes:
-        return {"swapped": False, "reason": "insufficient_isobyte_donor_budget", "bytes_before": bytes_before, "bytes_after": bytes_before, "byte_delta": 0}
-
-    # Apply target expert upgrade (from master FP16 cache if present, else re-quantize live weight at promote_bits)
-    mlp_t, _ = blocks[layer_idx]
-    src_t = ledger.master_expert_slices.get((layer_idx, promo_eid)) or _extract_expert_tensors(mlp_t, promo_eid)
-    up_vals: Dict[str, torch.Tensor] = {}
-    for k, w in src_t.items():
-        deq, _ = quantize_tensor_lowbit(
-            w,
-            promote_bits,
-            group_size=ledger.group_size,
-            use_hadamard=ledger.use_hadamard,
-            hadamard_seed=promo_entry.hadamard_seed + hash(k) % 97,
-        )
-        up_vals[k] = deq
-    _write_expert_tensors(mlp_t, promo_eid, up_vals)
-    promo_entry.bits = float(promote_bits)
-    promo_entry.compressed_bytes = int(new_promo_bytes)
-
-    # Apply donor downgrades
-    demoted_ids: List[Tuple[int, int, float]] = []
-    for d_l, d_eid, d_bits in chosen_donors:
-        mlp_d, _ = blocks[d_l]
-        ent = ledger.entries[(d_l, d_eid)]
-        src_d = ledger.master_expert_slices.get((d_l, d_eid)) or _extract_expert_tensors(mlp_d, d_eid)
-        dn_vals: Dict[str, torch.Tensor] = {}
-        for k, w in src_d.items():
-            deq, _ = quantize_tensor_lowbit(
-                w,
-                d_bits,
-                group_size=ledger.group_size,
-                use_hadamard=ledger.use_hadamard,
-                hadamard_seed=ent.hadamard_seed + hash(k) % 97,
-            )
-            dn_vals[k] = deq
-        _write_expert_tensors(mlp_d, d_eid, dn_vals)
-        ent.bits = float(d_bits)
-        ent.compressed_bytes = estimate_tensor_compressed_bytes(ent.numel, d_bits, ledger.group_size)
-        demoted_ids.append((d_l, d_eid, d_bits))
-
-    bytes_after = ledger.total_compressed_bytes()
-    return {
-        "swapped": True,
-        "layer_idx": int(layer_idx),
-        "target_lobe": target_lobe.value,
-        "promoted_expert_id": int(promo_eid),
-        "promoted_to_bits": float(promote_bits),
-        "demoted_expert_ids": demoted_ids,
-        "bytes_before": int(bytes_before),
-        "bytes_after": int(bytes_after),
-        "byte_delta": int(bytes_after - bytes_before),
-    }
 
 
 @torch.no_grad()
@@ -1195,7 +964,7 @@ def heal_compressed_moe_and_mtp(
     reference_snap: Mapping[str, Any],
     d_reason_inputs: Sequence[torch.Tensor],
     *,
-    nullspace_consolidator: Optional[NullSpaceSleepConsolidator] = None,
+    nullspace_consolidator: Optional[Any] = None,
     ridge_lambda: float = 1e-2,
     trust_region_ratio: float = 0.35,
     layer_indices: Optional[Sequence[int]] = None,
@@ -1391,110 +1160,6 @@ VALID_PACK_FORMATS: Tuple[str, ...] = ("ternary_uint8", "mixed2p5_uint8", "hybri
 VALID_PACK_PROFILES: Tuple[str, ...] = ("routed_only_bf16", "option_a")
 MAX_HUB4_SLOTS_40L: int = 720
 MAX_HUB4_ACTIVE_FRAC: float = 0.05
-REFERENCE_40L_BRODMANN_ACTIVE_EXPERTS: int = 6092
-REFERENCE_40L_BRODMANN_LOCKED_EXPERTS: int = 661
-
-# Exact component byte breakdown measured across all 26 shards of
-# beyblado5/armstrong-18b-a3b-brodmann-v070-rsi (tie_word_embeddings=False):
-#   83.70% lm_routed_experts = 35.6953 GiB;
-#   16.30% non-routed + ghost sidecar = 6.9887 GiB BF16 floor (7.5041 GB decimal).
-V070_RSI_EXACT_COMPONENT_BYTES: Dict[str, int] = {
-    "lm_routed_experts": 38_327_549_952,
-    "gdn_mixers": 2_023_107_840,
-    "mtp_routed_experts": 1_610_612_736,
-    "embed_tokens": 1_017_118_720,
-    "lm_head": 1_017_118_720,
-    "visual_vit": 893_142_496,
-    "full_attn_mixers": 545_269_760,
-    "shared_expert": 251_822_080,
-    "mtp_other": 78_668_800,
-    "router_gates": 24_952_832,
-    "norms": 331_776,
-    "ghost_receptors": 41_947_056,
-}
-
-
-def project_22p89b_checkpoint_breakdown(
-    effective_routed_bpw: float,
-    *,
-    routed_retention: float = 1.0,
-    pack_profile: str = "option_a",
-    group_size: int = DEFAULT_PACK_GROUP_SIZE,
-    shared_bpw: Optional[float] = None,
-    mixer_bpw: Optional[float] = None,
-    mtp_routed_bpw: Optional[float] = None,
-    protected_bpw: float = 16.0,
-) -> Dict[str, Any]:
-    """
-    Exact 26-shard `beyblado5/armstrong-18b-a3b-brodmann-v070-rsi` byte projection model.
-    Replaces the legacy hardcoded 5.2% non-routed BF16 assumption with the measured
-    16.30% non-routed + ghost BF16 floor (`6.9887 GiB` / `7.5041 GB` decimal).
-    """
-    if pack_profile not in VALID_PACK_PROFILES:
-        raise ValueError(f"Unsupported pack_profile {pack_profile!r}; expected one of {VALID_PACK_PROFILES}.")
-    scale_overhead = 16.0 / float(max(1, int(group_size)))
-    if pack_profile == "option_a":
-        eff_mtp_r = float(1.60 + scale_overhead) if mtp_routed_bpw is None else float(mtp_routed_bpw)
-        eff_mixer = float(4.00 + scale_overhead) if mixer_bpw is None else float(mixer_bpw)
-        eff_shared = float(8.00 + scale_overhead) if shared_bpw is None else float(shared_bpw)
-    else:
-        eff_mtp_r = 16.0 if mtp_routed_bpw is None else float(mtp_routed_bpw)
-        eff_mixer = 16.0 if mixer_bpw is None else float(mixer_bpw)
-        eff_shared = 16.0 if shared_bpw is None else float(shared_bpw)
-
-    eff_prot = float(protected_bpw)
-    cb = V070_RSI_EXACT_COMPONENT_BYTES
-    comp_bytes: Dict[str, int] = {
-        "lm_routed_experts": int(round(cb["lm_routed_experts"] * float(routed_retention) * (float(effective_routed_bpw) / 16.0))),
-        "mtp_routed_experts": int(round(cb["mtp_routed_experts"] * (eff_mtp_r / 16.0))),
-        "gdn_mixers": int(round(cb["gdn_mixers"] * (eff_mixer / 16.0))),
-        "full_attn_mixers": int(round(cb["full_attn_mixers"] * (eff_mixer / 16.0))),
-        "visual_vit": int(round(cb["visual_vit"] * (eff_mixer / 16.0))),
-        "embed_tokens": int(round(cb["embed_tokens"] * (eff_mixer / 16.0))),
-        "lm_head": int(round(cb["lm_head"] * (eff_mixer / 16.0))),
-        "shared_expert": int(round(cb["shared_expert"] * (eff_shared / 16.0))),
-        "router_gates": int(round(cb["router_gates"] * (eff_prot / 16.0))),
-        "norms": int(round(cb["norms"] * (eff_prot / 16.0))),
-        "mtp_other": int(round(cb["mtp_other"] * (eff_prot / 16.0))),
-        "ghost_receptors": int(round(cb["ghost_receptors"] * (eff_prot / 16.0))),
-    }
-    total_bytes = sum(comp_bytes.values())
-    non_routed_floor_bytes = sum(v for k, v in cb.items() if k != "lm_routed_experts")
-    return {
-        "pack_profile": pack_profile,
-        "routed_retention": float(routed_retention),
-        "effective_routed_bpw": round(float(effective_routed_bpw), 6),
-        "components_bytes": comp_bytes,
-        "non_routed_bf16_floor_gib": round(non_routed_floor_bytes / float(1024 ** 3), 4),
-        "total_bytes": int(total_bytes),
-        "total_gib": round(total_bytes / float(1024 ** 3), 4),
-        "total_gb_decimal": round(total_bytes / 1e9, 4),
-    }
-
-
-def project_22p89b_checkpoint_gb(
-    effective_routed_bpw: float,
-    *,
-    routed_retention: float = 1.0,
-    pack_profile: str = "option_a",
-    group_size: int = DEFAULT_PACK_GROUP_SIZE,
-    shared_bpw: Optional[float] = None,
-    mixer_bpw: Optional[float] = None,
-    mtp_routed_bpw: Optional[float] = None,
-    protected_bpw: float = 16.0,
-) -> float:
-    """Projects physical 40L 22.89B checkpoint size in GiB (`1024**3` bytes) from exact 26-shard v070-rsi bytes."""
-    bd = project_22p89b_checkpoint_breakdown(
-        effective_routed_bpw,
-        routed_retention=routed_retention,
-        pack_profile=pack_profile,
-        group_size=group_size,
-        shared_bpw=shared_bpw,
-        mixer_bpw=mixer_bpw,
-        mtp_routed_bpw=mtp_routed_bpw,
-        protected_bpw=protected_bpw,
-    )
-    return float(bd["total_gib"])
 
 
 def select_hub_precision_buckets(
@@ -2213,14 +1878,11 @@ class BitPackedSafetensorsCodec:
     """
     Physical disk-compacting codec writing real ``uint8`` bit-packed tensors + ``FP16``
     per-group scales + FWHT metadata into ``.safetensors`` checkpoints:
-      - ``routed_only_bf16`` (legacy default): packs only ``lm_routed_experts`` while keeping
-        all non-routed components bitwise untouched in BF16 (``6.9887 GiB`` non-routed floor on v070-rsi).
-      - ``option_a`` (Carbon-signed-off ~4.19 GiB / ~4.50 GB decimal full-model edge pack):
-        * ``lm_routed_experts``: hub4 (<=720 / <=5%) + hub2 locked + plastic ternary
-        * ``mtp_routed_experts``: 1.58-bit ternary (5 trits/uint8 byte + FP16 g128 scales)
-        * ``gdn_mixers``, ``full_attn_mixers``, ``visual_vit``, ``embed_tokens``, ``lm_head``: INT4
-        * ``shared_expert``: INT8 (high dynamic range for FP64 Cholesky ridge healing)
-        * ``router_gates``, 1D RMSNorms, ``A_log``/``dt_bias``/``conv1d``, ``mtp_other``, ``ghost_receptors``: BF16
+      - ``routed_only_bf16``: packs only ``lm_routed_experts`` while keeping non-routed
+        components in BF16.
+      - ``option_a``: full-model quantization profile packing routed experts, MTP routed
+        experts (ternary), mixers/ViT/embeddings/lm_head (INT4), and shared_expert (INT8)
+        while keeping router gates, norms, A_log/dt_bias/conv1d, and ghost_receptors in BF16.
     """
 
     def __init__(

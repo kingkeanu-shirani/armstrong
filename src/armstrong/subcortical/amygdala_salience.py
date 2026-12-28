@@ -12,15 +12,26 @@ Detects irreversible, destructive, trap, or high-stakes action regimes and escal
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from armstrong.experimental.connectome_3d import ThalamicGainMode
-from armstrong.experimental.matryoshka_slicing import MatryoshkaSliceTier
-from armstrong.experimental.recurrent_depth import snapshot_hybrid_cache
-from armstrong.subcortical.basal_ganglia_gate import BasalGangliaDecision, BasalGangliaPathway
+from armstrong.subcortical.basal_ganglia_gate import (
+    BasalGangliaDecision,
+    BasalGangliaPathway,
+    MatryoshkaSliceTier,
+    ThalamicGainMode,
+)
 from armstrong.subcortical.basal_router import ActionMode
+
+
+def _snapshot_hybrid_cache(cache: Any) -> Any:
+    if cache is None:
+        return None
+    if hasattr(cache, "clone") and callable(cache.clone):
+        return cache.clone()
+    return copy.deepcopy(cache)
 
 
 def _quantile_linear(values: Sequence[float], q: float) -> float:
@@ -280,7 +291,7 @@ class AmygdalaSalienceMonitor:
         """
         self.isolated_d2_calls += 1
         eff_unrolls = max(1, int(max_unrolls_override if max_unrolls_override is not None else assessment.recommended_unrolls))
-        read_only_snap = snapshot_hybrid_cache(past_key_values) if (use_cache and past_key_values is not None) else None
+        read_only_snap = _snapshot_hybrid_cache(past_key_values) if (use_cache and past_key_values is not None) else None
 
         rec_out = recurrent_engine(
             input_ids,

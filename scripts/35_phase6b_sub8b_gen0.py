@@ -50,7 +50,7 @@ from armstrong.cortex.eora_compensation import build_template_disjoint_tool_call
 from armstrong.cortex.sub8b_merger import verify_exported_checkpoint_physical_budget
 from armstrong.cortex.substrate import CorticalSubstrate, SubstrateConfig
 from armstrong.integrity import validate_evidence_record
-from armstrong.rsi.ring0_evaluator import Ring0Evaluator
+from armstrong.rsi.ring0_evaluator import Ring0Evaluator, grade_vault_item
 
 _S34_MOD = None
 
@@ -824,11 +824,11 @@ def verify_cold_reloaded_vit_and_mtp_gpu(
 
 
 # ---------------------------------------------------------------------------
-# Template-Disjoint Tool-Call Math Benchmark (n=56, Model-Only Grader)
+# Template-Disjoint Closed-Book Math Benchmark (n=56, Model-Only Grader; NO tools offered)
 # ---------------------------------------------------------------------------
 
 @torch.no_grad()
-def evaluate_template_disjoint_tool_calls(
+def evaluate_template_disjoint_closed_book_math(
     model: nn.Module,
     tok: Any,
     *,
@@ -851,7 +851,9 @@ def evaluate_template_disjoint_tool_calls(
     with out_jsonl.open("w", encoding="utf-8") as fh:
         for item, res in zip(items, results):
             decoded = str(res["decoded_text"])
-            ok = bool(s34.grade_d_split_item(item, decoded))
+            graded_item = dict(item)
+            graded_item.setdefault("domain", "math")
+            ok = bool(grade_vault_item(graded_item, decoded)["correct"])
             correct += int(ok)
             fh.write(
                 json.dumps(
@@ -869,6 +871,7 @@ def evaluate_template_disjoint_tool_calls(
             )
     warm_tps = solver.total_emitted / max(solver.total_gen_sec, 1e-6)
     return {
+        "benchmark_kind": "closed_book_arithmetic_no_tool_offered",
         "sample_size_n": len(items),
         "correct": int(correct),
         "accuracy": round(correct / max(len(items), 1), 6),
@@ -1277,14 +1280,14 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     s4_fired = bool(float(htest_res["perplexity"]) > s4_limit)
     print(f"[6b] Cold-reloaded Gen-0 H_test PPL={htest_res['perplexity']} (S4 limit={s4_limit:.4f}, S4_fired={s4_fired})", flush=True)
 
-    # Template-disjoint tool-call math eval (n=56) + warm BS=16 tok/s
-    tool_res = evaluate_template_disjoint_tool_calls(
+    # Template-disjoint closed-book math eval (n=56; no tools offered) + warm BS=16 tok/s
+    math_eval_res = evaluate_template_disjoint_closed_book_math(
         substrate.model,
         tok_reloaded,
         n=6 if is_smoke else 56,
         batch_size=2 if is_smoke else int(args.gen_batch_size),
         max_new_tokens=16 if is_smoke else 512,
-        out_jsonl=out_dir / "gen0_tool_call_eval.jsonl",
+        out_jsonl=out_dir / "gen0_closed_book_math_eval.jsonl",
     )
     peak_vram = round(torch.cuda.max_memory_allocated() / float(1024 ** 3), 3) if torch.cuda.is_available() else 0.0
 
@@ -1348,7 +1351,7 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
             "s4_fired": s4_fired,
         },
         "vit_and_mtp_verification": vit_mtp_res,
-        "tool_call_eval": tool_res,
+        "closed_book_math_eval": math_eval_res,
         "peak_vram_gib": peak_vram,
         "hf_private_upload": hf_upload_res,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
@@ -1371,6 +1374,8 @@ def run_eval_vault_v2b_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
 
     phys_audit = verify_exported_checkpoint_physical_budget(gen0_dir)
+    if not phys_audit.get("passed", False):
+        raise RuntimeError(f"Gen-0 physical budget gate FAILED before VAULT_V2-B eval: {json.dumps(phys_audit, indent=2)}")
     substrate, tok, _rinfo = cold_reload_gen0_sub8b(gen0_dir, device=device, dtype=dtype)
     r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
     solver = s34._BatchedGenerateSolver(
@@ -1381,19 +1386,11 @@ def run_eval_vault_v2b_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         solver=solver,
         partition="B",
         checkpoint_dir=gen0_dir,
-        arm_fingerprint="phase6b_gen0_sub8b",
         vault_dir=Path(args.vault_dir),
         key_file=Path(args.vault_key_file),
         transcript_pubkey_path=_REPO_ROOT / "artifacts/provenance/vault_v2_transcript_pubkey.pem",
         encrypted_transcript_out=enc_tx,
         allow_offline_fallback=False,
-        runtime_profile={
-            "arm": "gen0_sub8b",
-            "enable_thinking": False,
-            "max_new_tokens": int(args.max_new_tokens),
-            "gen_batch_size": int(args.gen_batch_size),
-            "acc_ghost_enabled": False,
-        },
     )
     res["evidence_class"] = "real_weights_gpu"
     res["actual_param_count"] = int(phys_audit["total_logical_params"])
@@ -1445,8 +1442,8 @@ def run_eval_vault_v2b_qwen4b_nf4(args: argparse.Namespace) -> Dict[str, Any]:
     htest_res, _, _ = evaluate_model_ppl_and_kl_gpu(
         model, tok, h_test_seqs, max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), lm_head_chunk_size=128
     )
-    tool_res = evaluate_template_disjoint_tool_calls(
-        model, tok, n=56, batch_size=int(args.gen_batch_size), max_new_tokens=512, out_jsonl=out_dir / "qwen4b_nf4_tool_call_eval.jsonl"
+    math_eval_res = evaluate_template_disjoint_closed_book_math(
+        model, tok, n=56, batch_size=int(args.gen_batch_size), max_new_tokens=512, out_jsonl=out_dir / "qwen4b_nf4_closed_book_math_eval.jsonl"
     )
 
     r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
@@ -1456,21 +1453,11 @@ def run_eval_vault_v2b_qwen4b_nf4(args: argparse.Namespace) -> Dict[str, Any]:
         solver=solver,
         partition="B",
         checkpoint_dir=Path(repo_id),
-        arm_fingerprint=f"phase6b_qwen35_4b_nf4_{rev[:12]}",
         vault_dir=Path(args.vault_dir),
         key_file=Path(args.vault_key_file),
         transcript_pubkey_path=_REPO_ROOT / "artifacts/provenance/vault_v2_transcript_pubkey.pem",
         encrypted_transcript_out=enc_tx,
         allow_offline_fallback=False,
-        runtime_profile={
-            "arm": "qwen35_4b_nf4",
-            "repo_id": repo_id,
-            "revision": rev,
-            "nf4": True,
-            "enable_thinking": False,
-            "max_new_tokens": int(args.max_new_tokens),
-            "gen_batch_size": int(args.gen_batch_size),
-        },
     )
     res["evidence_class"] = "real_weights_gpu"
     res["actual_param_count"] = int(sum(p.numel() for p in model.parameters()))
@@ -1478,7 +1465,7 @@ def run_eval_vault_v2b_qwen4b_nf4(args: argparse.Namespace) -> Dict[str, Any]:
     res["token_cap"] = int(args.max_new_tokens)
     res["arm"] = "qwen35_4b_nf4"
     res["h_test_ppl"] = htest_res
-    res["tool_call_eval"] = tool_res
+    res["closed_book_math_eval"] = math_eval_res
     res["model_only_tok_per_sec"] = round(solver.total_emitted / max(solver.total_gen_sec, 1e-6), 3)
     res["total_emitted_tokens"] = int(solver.total_emitted)
     res["peak_vram_gib"] = round(torch.cuda.max_memory_allocated() / float(1024 ** 3), 3) if torch.cuda.is_available() else 0.0

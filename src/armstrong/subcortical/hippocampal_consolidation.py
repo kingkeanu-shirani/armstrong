@@ -34,7 +34,6 @@ from armstrong.cerebellum.skill_compiler import (
     VerifiedToolStep,
 )
 from armstrong.cortex.chap_surgery import BrodmannLaminarMask
-from armstrong.experimental.cortical_plasticity import NullSpaceSleepConsolidator
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
@@ -332,7 +331,7 @@ class SharpWaveRippleConsolidator:
         self,
         *,
         skill_compiler: Optional[CerebellarSkillCompiler] = None,
-        nullspace_consolidator: Optional[NullSpaceSleepConsolidator] = None,
+        nullspace_consolidator: Optional[Any] = None,
         min_recurrences: int = 2,
         ridge_lambda: float = 1e-2,
         max_ridge_rank: int = 8,

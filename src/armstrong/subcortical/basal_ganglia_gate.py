@@ -23,11 +23,21 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from armstrong.experimental.connectome_3d import ThalamicGainMode, ThalamicReticularController
-from armstrong.experimental.matryoshka_slicing import MatryoshkaSliceTier
 from armstrong.subcortical.acc_ghost_monitor import AlarmKind, NociceptiveAlarm
 from armstrong.subcortical.basal_router import ActionMode, BasalGangliaRouter, RoutingAction
 from armstrong.subcortical.mtp_free_energy import ComputeRegime, FreeEnergyReading
+
+
+class ThalamicGainMode(str, Enum):
+    BALANCED = "BALANCED"
+    MATRIX_PROPOSER = "MATRIX_PROPOSER"
+    CORE_AUDITOR = "CORE_AUDITOR"
+
+
+class MatryoshkaSliceTier(str, Enum):
+    SLICE_FAST_9P5B = "SLICE_FAST_9P5B"
+    SLICE_MID_12B = "SLICE_MID_12B"
+    SLICE_FULL_22P9B = "SLICE_FULL_22P9B"
 
 
 class BasalGangliaPathway(str, Enum):
@@ -238,7 +248,7 @@ class BasalGangliaGate:
         *,
         routing_entropy: float = 0.0,
         available_cerebellar_tools: Optional[Sequence[str]] = None,
-        trn_controller: Optional[ThalamicReticularController] = None,
+        trn_controller: Optional[Any] = None,
         current_trn_mode: Optional[ThalamicGainMode] = None,
     ) -> BasalGangliaDecision:
         """
@@ -470,6 +480,8 @@ __all__ = [
     "BasalGangliaGate",
     "BasalGangliaGateConfig",
     "BasalGangliaPathway",
+    "MatryoshkaSliceTier",
+    "ThalamicGainMode",
     "calibrate_basal_ganglia_quantiles",
     "evaluate_basal_ganglia_policy",
 ]

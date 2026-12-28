@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "armstrong"
 version = "1.1.0a0"
-description = "Project Armstrong: Neuromorphic Cognitive Core via Developmental MoE Surgery, Ghost-Receptor Nociception, and Cerebellar Tool Compilation"
+description = "Project Armstrong: MoE Pruning, Subcortical Tool Routing, and Cerebellar Tool Compilation"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "Apache-2.0"}
@@ -26,6 +26,8 @@ dependencies = [
     "pyyaml>=6.0.2",
     "tqdm>=4.67.0",
     "rich>=13.9.0",
+    "cryptography>=42.0.0",
+    "datasets>=2.20.0",
 ]
 
 [project.optional-dependencies]
@@ -39,13 +41,9 @@ dev = [
 ]
 
 [project.scripts]
-armstrong-probes = "armstrong.cli:cmd_build_probes"
 armstrong-profile = "armstrong.cli:cmd_profile_chap"
 armstrong-pack = "armstrong.cli:cmd_pack_checkpoint"
 armstrong-demo = "armstrong.cli:cmd_demo_agent"
-
-[project.entry-points."vllm.logits_processors"]
-armstrong_ghost = "armstrong.experimental.vllm_plugin:ArmstrongGhostLogitsProcessor"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -56,5 +54,4 @@ pythonpath = ["src"]
 markers = [
     "real_weights: tests exercising streamed real 40-layer weights from ~/armstrong_recovery",
     "gpu: tests requiring CUDA GPU hardware (skipped tests are reported as UNTESTED, never PASSED)",
-    "experimental: tests targeting quarantined modules under src/armstrong/experimental",
 ]

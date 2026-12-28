@@ -1,25 +1,9 @@
 """
-Project Armstrong — Local Pretrained Anchor Resolver & Wake-Only Micro-Bootstrap (v1.0.5).
+Project Armstrong — Local Pretrained Anchor Resolver (Ring-1).
 
-Ring-1 module (zero ``armstrong.rsi`` imports, zero network calls, zero RunPod APIs,
-zero paid APIs) implementing two capabilities for offline/local ``$0.00`` execution:
-
-  1. ``probe_local_pretrained_anchors(...)``:
-     Scans local Hugging Face / WSL2 / project checkpoint directories for *complete*
-     local weight shard sets (verifying real ``.safetensors`` / ``.bin`` files exist,
-     never mistaking metadata-only caches for loaded weights). Probes CUDA ``sm_120``
-     availability honestly and selects:
-       - ``local_pretrained_40l_cuda`` (only when GPU + complete 40L clean base shards exist)
-       - ``local_pretrained_compact``  (complete compact local weight shards <= 8 GiB)
-       - ``offline_wake_micro_bootstrap`` (CPU-only or no complete local shards)
-
-  2. ``build_wake_micro_bootstrap_corpus(...)`` + ``run_wake_micro_bootstrap(...)``:
-     Deterministic Wake-only tokenizer-aligned micro-pretraining bootstrap executed
-     *before* ``Sub8BStructuralMerger`` export so Gen-0 starts from non-random syntactic
-     and ``<tool_call>`` formatting priors rather than pure uniform random logits.
-     Strict separation invariant: fresh unbootstrapped random weights are always kept
-     separate for mandatory Canary Gate verification (``<= 0.05``), and
-     ``verify_corpus_disjoint_from_eval_prompts(...)`` enforces ``overlap_count == 0``.
+Scans local Hugging Face / WSL2 / project checkpoint directories for complete
+local weight shard sets (verifying real `.safetensors` / `.bin` files exist,
+never mistaking metadata-only caches for loaded weights).
 """
 
 from __future__ import annotations
@@ -266,144 +250,17 @@ def probe_local_pretrained_anchors(
         f"/{cuda_status['compute_capability']}" if cuda_status["compute_capability"] else "/cpu_only"
     )
     reason = (
-        f"no_complete_local_weight_shards_found (metadata_only_dirs={meta_only_cnt}, {host_tag}); "
-        "engaging deterministic Wake-only micro-pretraining bootstrap"
+        f"no_complete_local_weight_shards_found (metadata_only_dirs={meta_only_cnt}, {host_tag})"
     )
     return LocalAnchorProbe(
-        selected_mode="offline_wake_micro_bootstrap",
+        selected_mode="no_local_pretrained_anchor",
         selected_path=None,
         selected_reason=reason,
         cuda_status=cuda_status,
         roots_probed=roots_probed,
         candidates_found=candidates,
-        requires_wake_micro_bootstrap=True,
+        requires_wake_micro_bootstrap=False,
     )
-
-
-def build_wake_micro_bootstrap_corpus(
-    wake_prompts: Sequence[str] = (),
-    *,
-    seed: int = 1969,
-    n_synthetic_per_family: int = 8,
-    include_wake_prompts: int = 6,
-) -> Tuple[List[Dict[str, str]], Dict[str, Any]]:
-    """
-    Builds a deterministic, strictly disjoint Wake-only formatting & tool-call
-    micro-bootstrap corpus (zero eval/vault answers).
-
-    Uses ``SYN_BOOT_*`` synthetic prompt markers and isolated ``random.Random(seed)``
-    so examples never collide with evaluation splits.
-    """
-    rng = random.Random(int(seed) + 91_337)
-    examples: List[Dict[str, str]] = []
-    n_fam = max(2, int(n_synthetic_per_family))
-
-    # Family 1: Structured JSON <tool_call> for arithmetic (python_arith)
-    for idx in range(n_fam):
-        a = rng.randint(2, 19)
-        b = rng.randint(2, 13)
-        c = rng.randint(1, 29)
-        op = "+" if (idx % 2 == 0) else "-"
-        expr = f"({a} * {b}) {op} {c}"
-        examples.append(
-            {
-                "family": "tool_call_json_arith",
-                "prompt": f"SYN_BOOT_ARITH[{idx}]: evaluate ({a} * {b}) {op} {c}\nANSWER:",
-                "target": f'<tool_call>{{"tool":"python_arith","args":{{"expr":"{expr}"}}}}</tool_call>',
-            }
-        )
-
-    # Family 2: Structured JSON <tool_call> for compiled Cerebellar DAG skill
-    for idx in range(n_fam):
-        x = rng.randint(1, 25)
-        a = rng.randint(2, 7)
-        b = rng.randint(1, 9)
-        m = rng.choice([7, 11, 13, 17, 19])
-        examples.append(
-            {
-                "family": "tool_call_json_dag_skill",
-                "prompt": f"SYN_BOOT_DAG[{idx}]: ws_mod_affine_residue x={x} a={a} b={b} m={m}\nANSWER:",
-                "target": (
-                    f'<tool_call>{{"tool":"ws_mod_affine_residue","args":'
-                    f'{{"x":{x},"a":{a},"b":{b},"m":{m}}}}}</tool_call>'
-                ),
-            }
-        )
-
-    # Family 3: Legacy <py>...</py> arithmetic tags
-    for idx in range(max(2, n_fam // 2)):
-        a = rng.randint(3, 15)
-        b = rng.randint(2, 11)
-        examples.append(
-            {
-                "family": "py_tag_arith",
-                "prompt": f"SYN_BOOT_PY[{idx}]: compute {a} * {b} + {idx}\nANSWER:",
-                "target": f"<py>({a} * {b}) + {idx}</py>",
-            }
-        )
-
-    # Family 4: Code synthesis fence formatting
-    code_templates = (
-        ("syn_add_one", "n", "return n + 1"),
-        ("syn_double", "n", "return n + n"),
-        ("syn_square", "n", "return n * n"),
-        ("syn_clip_pos", "n", "return n if n > 0 else 0"),
-    )
-    for idx in range(max(2, n_fam // 2)):
-        fn_name, arg_name, body = code_templates[idx % len(code_templates)]
-        examples.append(
-            {
-                "family": "code_fence_syntax",
-                "prompt": f"SYN_BOOT_CODE[{idx}]: write def {fn_name}({arg_name})\nANSWER:",
-                "target": f"```python\ndef {fn_name}({arg_name}):\n    {body}\n```",
-            }
-        )
-
-    # Family 5: Grid JSON formatting (no <ABSTAIN> targets — Issue 2.5 purge!)
-    for idx in range(max(2, n_fam // 2)):
-        v0 = rng.randint(1, 5)
-        v1 = rng.randint(0, 4)
-        examples.append(
-            {
-                "family": "arc_grid_json",
-                "prompt": f"SYN_BOOT_GRID[{idx}]: mirror [[{v0},{v1}]]\nOUTPUT_GRID=",
-                "target": f"[[{v1},{v0}]]",
-            }
-        )
-
-    # Optional Wake-split prompt-only formatting reinforcement (zero ground truth, zero <ABSTAIN> bias!)
-    wake_used = 0
-    for w_idx, w_prompt in enumerate(list(wake_prompts)[: max(0, int(include_wake_prompts))]):
-        cleaned = str(w_prompt).strip().replace("\n", " ")
-        if not cleaned:
-            continue
-        if "TEST_IN=" in cleaned:
-            head, tail = cleaned.split("TEST_IN=", 1)
-            snippet = f"{head.strip()[:120]} TEST_IN={tail.strip()[:160]}"
-        else:
-            snippet = cleaned[:240]
-        examples.append(
-            {
-                "family": "wake_prompt_format",
-                "prompt": f"{snippet}\nFINAL_ANSWER:",
-                "target": f" [[{w_idx % 5}]]",
-            }
-        )
-        wake_used += 1
-
-    family_counts: Dict[str, int] = {}
-    for ex in examples:
-        fam = ex["family"]
-        family_counts[fam] = family_counts.get(fam, 0) + 1
-
-    meta = {
-        "total_examples": len(examples),
-        "wake_prompts_included": wake_used,
-        "family_counts": family_counts,
-        "seed": int(seed),
-        "contains_eval_answers": False,
-    }
-    return examples, meta
 
 
 def verify_corpus_disjoint_from_eval_prompts(
@@ -411,12 +268,11 @@ def verify_corpus_disjoint_from_eval_prompts(
     eval_prompts: Sequence[str],
 ) -> Dict[str, Any]:
     """
-    Strictly verifies zero exact/normalized prompt overlap between bootstrap examples
-    and caller-provided evaluation prompts. Raises ``ValueError`` if overlap > 0.
+    Strictly verifies zero exact/normalized prompt overlap between training/calibration
+    examples and caller-provided evaluation prompts. Raises ``ValueError`` if overlap > 0.
     """
     corpus_hashes = {_norm_text_sha256(ex["prompt"].split("\nANSWER:")[0].split("\nOUTPUT_GRID=")[0]) for ex in corpus_examples}
     eval_hashes = {_norm_text_sha256(p) for p in eval_prompts if str(p).strip()}
-    # Also check raw full prompt strings
     raw_corpus_hashes = {_norm_text_sha256(ex["prompt"]) for ex in corpus_examples}
     overlap = (corpus_hashes | raw_corpus_hashes) & eval_hashes
     result = {
@@ -427,211 +283,14 @@ def verify_corpus_disjoint_from_eval_prompts(
     }
     if overlap:
         raise ValueError(
-            f"Wake micro-bootstrap corpus leaked {len(overlap)} overlapping prompt(s) into eval split!"
+            f"Corpus leaked {len(overlap)} overlapping prompt(s) into eval split!"
         )
     return result
-
-
-def _encode_byte_pair(prompt: str, target: str, *, vocab_size: int, max_seq_len: int, bos_id: int = 1, eos_id: int = 2) -> Tuple[List[int], List[int]]:
-    p_bytes = [b % vocab_size for b in prompt.encode("utf-8", errors="ignore")]
-    t_bytes = [b % vocab_size for b in target.encode("utf-8", errors="ignore")] + [eos_id % vocab_size]
-    # Reserve room for target + BOS so target supervision is never truncated away
-    max_p = max(1, int(max_seq_len) - 1 - len(t_bytes))
-    if len(p_bytes) > max_p:
-        p_bytes = p_bytes[-max_p:]
-    seq = [bos_id % vocab_size] + p_bytes + t_bytes
-    if len(seq) > int(max_seq_len):
-        seq = seq[-int(max_seq_len):]
-    prefix_len = max(1, len(seq) - len(t_bytes))
-    labels = [-100] * prefix_len + seq[prefix_len:]
-    return seq, labels
-
-
-def _extract_model_logits(out: Any) -> torch.Tensor:
-    if isinstance(out, torch.Tensor):
-        return out
-    if isinstance(out, dict):
-        for key in ("logits", "lm_logits"):
-            val = out.get(key)
-            if isinstance(val, torch.Tensor):
-                return val
-    logits = getattr(out, "logits", None)
-    if isinstance(logits, torch.Tensor):
-        return logits
-    if isinstance(out, (tuple, list)) and out and isinstance(out[0], torch.Tensor):
-        return out[0]
-    raise TypeError(f"Unsupported model output type during Wake bootstrap: {type(out).__name__}")
-
-
-def _make_batched_tensors(
-    encoded: Sequence[Tuple[List[int], List[int]]],
-    *,
-    pad_id: int,
-    device: torch.device,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    max_len = max(len(s) for s, _ in encoded)
-    inp_rows: List[List[int]] = []
-    lbl_rows: List[List[int]] = []
-    for seq, lbl in encoded:
-        pad_n = max_len - len(seq)
-        inp_rows.append(list(seq) + [pad_id] * pad_n)
-        lbl_rows.append(list(lbl) + [-100] * pad_n)
-    return (
-        torch.tensor(inp_rows, dtype=torch.long, device=device),
-        torch.tensor(lbl_rows, dtype=torch.long, device=device),
-    )
-
-
-def _compute_causal_lm_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-    shift_logits = logits[:, :-1, :].float().contiguous()
-    shift_labels = labels[:, 1:].contiguous()
-    return F.cross_entropy(
-        shift_logits.view(-1, shift_logits.shape[-1]),
-        shift_labels.view(-1),
-        ignore_index=-100,
-    )
-
-
-def run_wake_micro_bootstrap(
-    model: nn.Module,
-    corpus_examples: Sequence[Dict[str, str]],
-    *,
-    vocab_size: Optional[int] = None,
-    steps: int = 24,
-    batch_size: int = 4,
-    lr: float = 3e-3,
-    max_seq_len: int = 192,
-    seed: int = 1969,
-    max_grad_norm: float = 1.0,
-) -> Dict[str, Any]:
-    """
-    Executes a deterministic Wake-only byte-tokenizer next-token CE micro-bootstrap
-    on ``model`` (intended strictly BEFORE ``Sub8BStructuralMerger`` export).
-
-    Uses an isolated ``torch.Generator`` (never mutates global RNG state).
-    Returns telemetry with ``loss_before``, ``loss_after``, ``loss_reduced``, and timing.
-    """
-    t0 = time.perf_counter()
-    if not corpus_examples:
-        raise ValueError("corpus_examples must be non-empty for Wake micro-bootstrap.")
-
-    try:
-        param_iter = next(model.parameters())
-        device = param_iter.device
-    except StopIteration:
-        device = torch.device("cpu")
-
-    if vocab_size is None:
-        cfg = getattr(model, "config", None)
-        eff_vocab = int(getattr(cfg, "vocab_size", 256)) if cfg is not None else 256
-    else:
-        eff_vocab = int(vocab_size)
-    eff_vocab = max(256, eff_vocab)
-
-    encoded = [
-        _encode_byte_pair(
-            ex["prompt"],
-            ex["target"],
-            vocab_size=eff_vocab,
-            max_seq_len=max_seq_len,
-        )
-        for ex in corpus_examples
-    ]
-    # Keep fixed eval slice over tool_call examples for clean before/after loss measurement
-    all_inp, all_lbl = _make_batched_tensors(encoded[: min(8, len(encoded))], pad_id=0, device=device)
-
-    was_training = model.training
-    prev_requires = {n: p.requires_grad for n, p in model.named_parameters()}
-    prev_dtypes: Dict[str, torch.dtype] = {}
-    trainable_params: List[nn.Parameter] = []
-    # Train floating-point parameters in FP32 for numerical stability on CPU BF16 stubs
-    for n, p in model.named_parameters():
-        if p.is_floating_point():
-            if p.dtype != torch.float32:
-                prev_dtypes[n] = p.dtype
-                p.data = p.data.to(dtype=torch.float32)
-            p.requires_grad_(True)
-            trainable_params.append(p)
-        else:
-            p.requires_grad_(False)
-
-    if not trainable_params:
-        return {
-            "passed": False,
-            "reason": "no_floating_point_trainable_parameters",
-            "steps": 0,
-            "loss_before": 0.0,
-            "loss_after": 0.0,
-            "loss_reduced": False,
-        }
-
-    # Measure pre-bootstrap CE loss
-    model.eval()
-    with torch.no_grad():
-        loss_before = float(_compute_causal_lm_loss(_extract_model_logits(model(input_ids=all_inp)), all_lbl).item())
-
-    model.train()
-    opt = torch.optim.AdamW(trainable_params, lr=float(lr), weight_decay=0.01)
-    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 7_717)
-    n_ex = len(encoded)
-    eff_bs = max(1, min(int(batch_size), n_ex))
-    eff_steps = max(1, int(steps))
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=eff_steps, eta_min=float(lr) * 0.1)
-    loss_curve: List[float] = []
-
-    for step_i in range(eff_steps):
-        perm = torch.randperm(n_ex, generator=gen)[:eff_bs].tolist()
-        batch_enc = [encoded[idx] for idx in perm]
-        b_inp, b_lbl = _make_batched_tensors(batch_enc, pad_id=0, device=device)
-        opt.zero_grad(set_to_none=True)
-        out = model(input_ids=b_inp)
-        loss = _compute_causal_lm_loss(_extract_model_logits(out), b_lbl)
-        if not torch.isfinite(loss):
-            break
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(trainable_params, float(max_grad_norm))
-        opt.step()
-        sched.step()
-        if step_i == 0 or step_i == eff_steps - 1 or (step_i + 1) % max(1, eff_steps // 4) == 0:
-            loss_curve.append(round(float(loss.item()), 6))
-
-    model.eval()
-    with torch.no_grad():
-        loss_after = float(_compute_causal_lm_loss(_extract_model_logits(model(input_ids=all_inp)), all_lbl).item())
-
-    # Restore original parameter dtypes / requires_grad flags
-    for n, p in model.named_parameters():
-        if n in prev_dtypes:
-            p.data = p.data.to(dtype=prev_dtypes[n])
-        if n in prev_requires:
-            p.requires_grad_(prev_requires[n])
-    if not was_training:
-        model.eval()
-
-    reduced = bool(torch.isfinite(torch.tensor(loss_after)) and loss_after < loss_before)
-    return {
-        "passed": reduced,
-        "steps": eff_steps,
-        "batch_size": eff_bs,
-        "lr": float(lr),
-        "examples_count": n_ex,
-        "vocab_size": eff_vocab,
-        "trainable_params": sum(int(p.numel()) for p in trainable_params),
-        "loss_before": round(loss_before, 6),
-        "loss_after": round(loss_after, 6),
-        "loss_reduction_pct": round(((loss_before - loss_after) / max(loss_before, 1e-9)) * 100.0, 3),
-        "loss_reduced": reduced,
-        "loss_curve_sample": loss_curve,
-        "elapsed_sec": round(time.perf_counter() - t0, 3),
-        "seed": int(seed),
-    }
 
 
 __all__ = [
     "DEFAULT_CACHE_DIRS",
     "LocalAnchorProbe",
-    "build_wake_micro_bootstrap_corpus",
     "probe_local_pretrained_anchors",
-    "run_wake_micro_bootstrap",
     "verify_corpus_disjoint_from_eval_prompts",
 ]

@@ -12,6 +12,248 @@ _OBS_CLOSE_INJECT_RE = re.compile(r"</\s*obs\s*>", re.IGNORECASE)
 _HTML_TRIGGERS = ("<html", "<script", "<style", "<!doctype")
 
 
+def _find_tag_close_gt(text: str, start: int) -> int:
+    """Finds the closing `>` of an XML-style opening or self-closing tag, respecting quotes."""
+    n = len(text)
+    in_quote: Optional[str] = None
+    i = start
+    while i < n:
+        ch = text[i]
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+            elif ch == ">":
+                return i
+        i += 1
+    return -1
+
+
+def extract_obs_char_spans(text: str) -> List[Tuple[int, int]]:
+    """Returns `(start, end)` character spans for every `<obs ...>...</obs>` block in linear time."""
+    if not text:
+        return []
+    spans: List[Tuple[int, int]] = []
+    n = len(text)
+    pos = 0
+    close_tok = "</obs>"
+    close_len = len(close_tok)
+
+    while pos < n:
+        start = text.find("<obs", pos)
+        if start == -1:
+            break
+        after_head = start + 4
+        if after_head >= n:
+            break
+        nxt = text[after_head]
+        if nxt not in (" ", "\t", "\n", "\r", ">"):
+            pos = after_head
+            continue
+        gt_idx = _find_tag_close_gt(text, after_head)
+        if gt_idx == -1:
+            break
+        close_pos = text.find(close_tok, gt_idx + 1)
+        if close_pos == -1:
+            break
+        end = close_pos + close_len
+        spans.append((start, end))
+        pos = end
+    return spans
+
+
+def _spans_overlap(a_start: int, a_end: int, spans: Sequence[Tuple[int, int]]) -> bool:
+    if a_end <= a_start:
+        return False
+    for obs_start, obs_end in spans:
+        if a_start < obs_end and obs_start < a_end:
+            return True
+    return False
+
+
+def _normalize_offset_mapping(offset_mapping: Sequence[Any]) -> List[Tuple[int, int]]:
+    if hasattr(offset_mapping, "tolist"):
+        offset_mapping = offset_mapping.tolist()
+    if len(offset_mapping) == 0:
+        return []
+    first = offset_mapping[0]
+    if hasattr(first, "tolist"):
+        first = first.tolist()
+    if (
+        len(offset_mapping) == 1
+        and isinstance(first, (list, tuple))
+        and (len(first) == 0 or isinstance(first[0], (list, tuple)) or hasattr(first[0], "__len__"))
+        and not (len(first) == 2 and isinstance(first[0], int) and isinstance(first[1], int))
+    ):
+        offset_mapping = first
+    pairs: List[Tuple[int, int]] = []
+    for item in offset_mapping:
+        if hasattr(item, "tolist"):
+            item = item.tolist()
+        pairs.append((int(item[0]), int(item[1])))
+    return pairs
+
+
+def _normalize_token_ids(token_ids: Any) -> List[int]:
+    if hasattr(token_ids, "tolist"):
+        token_ids = token_ids.tolist()
+    if (
+        isinstance(token_ids, (list, tuple))
+        and len(token_ids) == 1
+        and isinstance(token_ids[0], (list, tuple))
+    ):
+        token_ids = token_ids[0]
+    return [int(tid) for tid in token_ids]
+
+
+def _decode_token_ids(tokenizer: Any, token_ids: Sequence[int]) -> str:
+    if not hasattr(tokenizer, "decode"):
+        return ""
+    try:
+        return str(tokenizer.decode(list(token_ids), skip_special_tokens=True))
+    except TypeError:
+        return str(tokenizer.decode(list(token_ids)))
+
+
+def _align_tokens_by_decoding(
+    text: str,
+    token_ids: Sequence[int],
+    tokenizer: Any,
+) -> List[Tuple[int, int]]:
+    n_toks = len(token_ids)
+    spans: List[Tuple[int, int]] = [(0, 0)] * n_toks
+    cursor = 0
+    text_len = len(text)
+    i = 0
+
+    while i < n_toks:
+        piece = _decode_token_ids(tokenizer, [token_ids[i]])
+        group_end = i + 1
+        if "\ufffd" in piece:
+            best_piece = piece
+            max_look = min(n_toks, i + 6)
+            for j in range(i + 2, max_look + 1):
+                candidate = _decode_token_ids(tokenizer, token_ids[i:j])
+                if "\ufffd" not in candidate:
+                    best_piece = candidate
+                    group_end = j
+                    break
+            piece = best_piece
+        if not piece:
+            for k in range(i, group_end):
+                spans[k] = (cursor, cursor)
+            i = group_end
+            continue
+        start_pos: Optional[int] = None
+        matched_len = len(piece)
+        if text.startswith(piece, cursor):
+            start_pos = cursor
+        else:
+            window_end = min(text_len, cursor + max(32, len(piece) * 4))
+            found = text.find(piece, cursor, window_end)
+            if found != -1:
+                start_pos = found
+            else:
+                stripped = piece.lstrip()
+                if stripped and text.startswith(stripped, cursor):
+                    start_pos = cursor
+                    matched_len = len(stripped)
+                elif stripped:
+                    found_s = text.find(stripped, cursor, window_end)
+                    if found_s != -1:
+                        start_pos = found_s
+                        matched_len = len(stripped)
+        if start_pos is not None:
+            end_pos = min(text_len, start_pos + matched_len)
+            cursor = end_pos
+        else:
+            start_pos = cursor
+            end_pos = min(text_len, cursor + matched_len)
+            cursor = end_pos
+        for k in range(i, group_end):
+            spans[k] = (start_pos, end_pos)
+        i = group_end
+    return spans
+
+
+def build_obs_token_mask(
+    text: str,
+    token_ids: Optional[Sequence[int]] = None,
+    tokenizer: Optional[Any] = None,
+    *,
+    offset_mapping: Optional[Sequence[Tuple[int, int]]] = None,
+    obs_char_spans: Optional[Sequence[Tuple[int, int]]] = None,
+) -> List[int]:
+    """Returns a binary mask with `0` on tokens overlapping `<obs ...>...</obs>` and `1` elsewhere."""
+    if not text and token_ids is None and offset_mapping is None:
+        return []
+
+    spans: List[Tuple[int, int]] = (
+        extract_obs_char_spans(text)
+        if obs_char_spans is None
+        else [(int(s), int(e)) for s, e in obs_char_spans if int(e) > int(s)]
+    )
+
+    if offset_mapping is not None:
+        pairs = _normalize_offset_mapping(offset_mapping)
+        return [0 if _spans_overlap(s, e, spans) else 1 for s, e in pairs]
+
+    if tokenizer is not None:
+        target_ids = _normalize_token_ids(token_ids) if token_ids is not None else None
+        if callable(tokenizer):
+            for add_special in ((False, True) if target_ids is not None else (False,)):
+                try:
+                    enc = tokenizer(text, return_offsets_mapping=True, add_special_tokens=add_special)
+                except (NotImplementedError, ValueError, TypeError, KeyError, AttributeError):
+                    break
+                if isinstance(enc, dict) or hasattr(enc, "get"):
+                    raw_offsets = enc.get("offset_mapping")
+                    if raw_offsets is not None:
+                        pairs = _normalize_offset_mapping(raw_offsets)
+                        if target_ids is None:
+                            return [0 if _spans_overlap(s, e, spans) else 1 for s, e in pairs]
+                        raw_ids = enc.get("input_ids")
+                        if raw_ids is not None:
+                            norm_ids = _normalize_token_ids(raw_ids)
+                            if norm_ids == target_ids and len(pairs) == len(target_ids):
+                                return [0 if _spans_overlap(s, e, spans) else 1 for s, e in pairs]
+        if target_ids is None:
+            if hasattr(tokenizer, "encode"):
+                try:
+                    raw_ids = tokenizer.encode(text, add_special_tokens=False)
+                except TypeError:
+                    raw_ids = tokenizer.encode(text)
+            elif callable(tokenizer):
+                enc = tokenizer(text)
+                raw_ids = enc["input_ids"] if isinstance(enc, dict) else enc
+            else:
+                raise TypeError("tokenizer must provide `.encode(text)` or be callable.")
+            target_ids = _normalize_token_ids(raw_ids)
+        aligned_spans = _align_tokens_by_decoding(text, target_ids, tokenizer)
+        return [0 if _spans_overlap(s, e, spans) else 1 for s, e in aligned_spans]
+
+    if not text:
+        return [1] * len(_normalize_token_ids(token_ids)) if token_ids is not None else []
+
+    char_in_obs = [False] * len(text)
+    for obs_start, obs_end in spans:
+        for idx in range(max(0, obs_start), min(len(text), obs_end)):
+            char_in_obs[idx] = True
+
+    byte_mask: List[int] = []
+    for ch_idx, ch in enumerate(text):
+        val = 0 if char_in_obs[ch_idx] else 1
+        byte_mask.extend([val] * len(ch.encode("utf-8")))
+
+    if token_ids is not None:
+        norm_ids = _normalize_token_ids(token_ids)
+        if len(norm_ids) == len(text) and len(byte_mask) != len(norm_ids):
+            return [0 if in_obs else 1 for in_obs in char_in_obs]
+    return byte_mask
+
+
 def _strip_script_and_style_blocks(text: str) -> str:
     """Linear-time O(n) stripper for closed AND unclosed <script>/<style> blocks."""
     out: list[str] = []
@@ -60,7 +302,7 @@ class ThalamusSensoryGate:
     def __init__(
         self,
         max_chars: int = 2048,
-        enable_prefill_skip: bool = True,
+        enable_prefill_skip: bool = False,
         skip_layer_range: Tuple[int, int] = (24, 36),
     ) -> None:
         self.max_chars = max_chars
@@ -88,8 +330,6 @@ class ThalamusSensoryGate:
         routed-MoE prefill skipping, and `False` (or `0`) marks cortical reasoning tokens.
         """
         safe_text = "" if text is None else str(text)
-        from armstrong.experimental.cognitive_grammar import build_obs_token_mask
-
         loss_mask = build_obs_token_mask(
             safe_text,
             token_ids=token_ids,

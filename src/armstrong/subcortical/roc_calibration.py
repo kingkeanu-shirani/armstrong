@@ -1,21 +1,18 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
-import inspect
 import json
 import math
 from pathlib import Path
 import random
 import re
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
+
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 if TYPE_CHECKING:
-    from armstrong.cortex.chap_surgery import BrodmannLaminarMask
-    from armstrong.cortex.substrate import CorticalSubstrate
     from armstrong.subcortical.acc_ghost_monitor import AccGhostMonitor
 
 CALIBRATION_SEED = 1969
@@ -23,18 +20,26 @@ DEFAULT_EVAL_SEED = 2027
 
 _GHOST_KEY_RE = re.compile(r"^layer_(\d+)\.full_router_weight$")
 
+REQUIRED_QUORUM_POLICY_KEYS = (
+    "min_trigger_layers",
+    "persistence_window",
+    "min_persistent_tokens",
+    "min_tau_floor",
+    "router_weights_sha256",
+    "tau_fact",
+    "tau_calc",
+)
 
-def _get_gate_num_experts(gate: nn.Module) -> Optional[int]:
-    out_features = getattr(gate, "out_features", None)
-    if isinstance(out_features, int):
-        return out_features
-    num_experts = getattr(gate, "num_experts", None)
-    if isinstance(num_experts, int):
-        return num_experts
-    weight = getattr(gate, "weight", None)
-    if isinstance(weight, torch.Tensor) and weight.ndim >= 1:
-        return int(weight.shape[0])
-    return None
+REQUIRED_ERROR_DETECTION_ROW_KEYS = (
+    "item_id",
+    "prompt_text",
+    "domain",
+    "ghost_score",
+    "ghost_quorum_fired",
+    "token_entropy",
+    "one_minus_max_prob",
+    "mtp_kl",
+)
 
 
 def validate_eval_seed(seed: int) -> None:
@@ -108,16 +113,7 @@ def compute_roc_metrics(
     target_tpr: float = 0.85,
     max_fpr: float = 0.10,
 ) -> RocCurveResult:
-    """
-    Exact pure-Python Mann-Whitney U / trapezoidal ROC analysis (no sklearn dependency).
-
-    Computes:
-      - Exact AUROC with 0.5 credit for tied scores (identical to exact trapezoidal ROC area,
-        returning 0.5 cleanly for degenerate all-equal scores).
-      - `fpr_at_85_tpr`: minimum FPR achieving TPR >= `target_tpr` (default 0.85).
-      - `optimal_threshold`: threshold maximizing Youden's J (`TPR - FPR`) subject to
-        `FPR <= max_fpr` (default 0.10), breaking exact J ties in favor of lower FPR.
-    """
+    """Exact pure-Python Mann-Whitney U / trapezoidal ROC analysis (no sklearn dependency)."""
     if not (0.0 <= target_tpr <= 1.0):
         raise ValueError(f"target_tpr must be in [0.0, 1.0], got {target_tpr}.")
     if not (0.0 <= max_fpr <= 1.0):
@@ -128,7 +124,6 @@ def compute_roc_metrics(
     n_neg = len(negs)
     n_pos = len(poss)
 
-    # Group identical score values sorted descending for exact tie handling
     counts_by_score: Dict[float, List[int]] = {}
     for s in negs:
         bucket = counts_by_score.get(s)
@@ -146,7 +141,6 @@ def compute_roc_metrics(
     unique_scores = sorted(counts_by_score.keys(), reverse=True)
     num_unique = len(unique_scores)
 
-    # Operating point 0: threshold strictly above max score -> (FPR=0, TPR=0)
     max_score = unique_scores[0]
     tp = 0
     fp = 0
@@ -154,19 +148,13 @@ def compute_roc_metrics(
     prev_fpr = 0.0
     auroc = 0.0
 
-    # Track operating points: (threshold, fpr, tpr)
-    # Using midpoint between adjacent unique scores preserves exact discrete (FPR, TPR)
-    # on `score >= threshold` while maximizing decision margin on unseen inputs.
     op_points: List[Tuple[float, float, float]] = [(max_score + 1e-6, 0.0, 0.0)]
-
     for idx, score_val in enumerate(unique_scores):
         n_k, p_k = counts_by_score[score_val]
         tp += p_k
         fp += n_k
         tpr = tp / n_pos
         fpr = fp / n_neg
-
-        # Exact trapezoidal increment == Mann-Whitney U with 0.5 credit for ties
         auroc += (fpr - prev_fpr) * 0.5 * (prev_tpr + tpr)
 
         if idx + 1 < num_unique:
@@ -180,16 +168,13 @@ def compute_roc_metrics(
         prev_tpr = tpr
         prev_fpr = fpr
 
-    # Clamp floating-point drift strictly to [0.0, 1.0]
     auroc = min(max(auroc, 0.0), 1.0)
 
-    # Minimum FPR achieving TPR >= target_tpr
     fpr_at_target = 1.0
     for _tau, fpr, tpr in op_points:
         if tpr + 1e-12 >= target_tpr:
             fpr_at_target = min(fpr_at_target, fpr)
 
-    # Optimal threshold maximizing Youden's J = TPR - FPR subject to FPR <= max_fpr
     best_tau, best_fpr, best_tpr = op_points[0]
     best_j = best_tpr - best_fpr
     for tau, fpr, tpr in op_points[1:]:
@@ -217,13 +202,7 @@ def compute_roc_metrics(
 
 
 def macro_block_layer_ranges(num_layers: int) -> Dict[str, List[int]]:
-    """
-    Partitions `0..num_layers-1` into Brodmann cortical macro-blocks:
-      - `early`: 0..11 for 40 layers (first 30%)
-      - `associative_middle`: 12..31 for 40 layers (middle 50%)
-      - `late`: 32..39 for 40 layers (final 20%)
-    Scales proportionally for smaller synthetic layer counts.
-    """
+    """Partitions `0..num_layers-1` into early / associative_middle / late cortical blocks."""
     if num_layers <= 0:
         raise ValueError(f"num_layers must be positive, got {num_layers}.")
     if num_layers == 1:
@@ -289,19 +268,10 @@ def _normalize_ghost_router_weights(
     raise TypeError(f"Unsupported ghost_router_weights type: {type(weights).__name__}")
 
 
-REQUIRED_QUORUM_POLICY_KEYS = (
-    "min_trigger_layers",
-    "persistence_window",
-    "min_persistent_tokens",
-    "min_tau_floor",
-    "router_weights_sha256",
-)
-
-
 def compute_router_weights_sha256(
     router_weights: Union[Dict[int, torch.Tensor], Dict[str, torch.Tensor], torch.Tensor, str, Path],
 ) -> str:
-    """Compute a deterministic SHA-256 over full router weight tensors for fail-closed threshold provenance (Issue 1.9)."""
+    """Compute deterministic SHA-256 over full router weight tensors for fail-closed threshold provenance."""
     norm = _normalize_ghost_router_weights(router_weights)
     if not norm:
         raise ValueError("router_weights must be non-empty to compute provenance SHA-256.")
@@ -314,7 +284,7 @@ def compute_router_weights_sha256(
 
 
 def load_calibrated_thresholds(path: str | Path) -> Dict[str, Any]:
-    """Loads `calibrated_ghost_thresholds.json` written by `GhostAurocReport.save(...)`."""
+    """Loads calibrated error-threshold JSON from disk."""
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
@@ -326,724 +296,172 @@ def apply_calibrated_thresholds(
         Union[Dict[int, torch.Tensor], Dict[str, torch.Tensor], torch.Tensor, str, Path]
     ] = None,
 ) -> AccGhostMonitor:
-    """Applies per-layer `tau_fact`/`tau_calc` thresholds and quorum policy onto `AccGhostMonitor`.
+    """Applies validated error-calibrated per-layer thresholds and quorum policy onto `AccGhostMonitor`.
 
-    FAILS CLOSED (raises ``RuntimeError``) if any required quorum policy key
-    (``min_trigger_layers``, ``persistence_window``, ``min_persistent_tokens``,
-    ``min_tau_floor``, ``router_weights_sha256``) is missing OR if ``router_weights``
-    are supplied and their SHA-256 disagrees with ``router_weights_sha256`` (Issue 1.9).
+    FAILS CLOSED (raises ``RuntimeError`` / ``ValueError``) unless:
+      - `min_trigger_layers >= 2`,
+      - both `tau_fact` and `tau_calc` are non-empty finite maps,
+      - `router_weights_sha256` is a valid 64-hex SHA-256 (no placeholders) and matches
+        `router_weights` when provided.
     """
-    payload = (
-        load_calibrated_thresholds(thresholds_or_path)
-        if isinstance(thresholds_or_path, (str, Path))
-        else thresholds_or_path
-    )
-    missing = [k for k in REQUIRED_QUORUM_POLICY_KEYS if k not in payload or payload[k] is None]
-    if missing:
-        raise RuntimeError(
-            f"Refusing to apply incomplete calibrated thresholds (fail-closed Issue 1.9); "
-            f"missing required quorum policy keys: {missing}"
-        )
-    if router_weights is not None:
-        expected_sha = str(payload["router_weights_sha256"]).strip()
-        actual_sha = compute_router_weights_sha256(router_weights)
-        if not expected_sha or expected_sha != actual_sha:
-            raise RuntimeError(
-                f"Router weights SHA-256 mismatch (fail-closed Issue 1.9): "
-                f"expected={expected_sha!r}, actual={actual_sha!r}"
-            )
+    from armstrong.subcortical.acc_ghost_monitor import load_validated_ghost_thresholds
+    import tempfile
 
-    tau_fact_map = payload.get("tau_fact", {})
-    tau_calc_map = payload.get("tau_calc", {})
-    min_floor = float(payload["min_tau_floor"])
-    for l_key, val in tau_fact_map.items():
-        l_idx = int(l_key)
+    if isinstance(thresholds_or_path, (str, Path)):
+        raw_payload = load_calibrated_thresholds(thresholds_or_path)
+        src_path = Path(thresholds_or_path)
+        cleanup_tmp = False
+    else:
+        raw_payload = dict(thresholds_or_path)
+        tmp_f = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8")
+        json.dump(raw_payload, tmp_f)
+        tmp_f.close()
+        src_path = Path(tmp_f.name)
+        cleanup_tmp = True
+
+    try:
+        expected_sha = (
+            compute_router_weights_sha256(router_weights)
+            if router_weights is not None
+            else str(raw_payload.get("router_weights_sha256", "")).strip().lower()
+        )
+        try:
+            validated = load_validated_ghost_thresholds(
+                src_path,
+                expected_router_weights_sha256=expected_sha,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            raise RuntimeError(str(exc)) from exc
+    finally:
+        if cleanup_tmp:
+            src_path.unlink(missing_ok=True)
+
+    min_floor = float(validated["min_tau_floor"])
+    for l_idx, fv in validated["tau_fact"].items():
         if l_idx in acc_monitor.tau_fact:
-            fv = float(val)
             acc_monitor.tau_fact[l_idx] = fv if fv >= 1.0 else max(fv, min_floor)
-    for l_key, val in tau_calc_map.items():
-        l_idx = int(l_key)
+    for l_idx, cv in validated["tau_calc"].items():
         if l_idx in acc_monitor.tau_calc:
-            cv = float(val)
             acc_monitor.tau_calc[l_idx] = cv if cv >= 1.0 else max(cv, min_floor)
-    if "depth_proportional_quorum" in payload and hasattr(acc_monitor, "depth_proportional_quorum"):
-        acc_monitor.depth_proportional_quorum = bool(payload["depth_proportional_quorum"])
-    if hasattr(acc_monitor, "min_trigger_layers"):
-        acc_monitor.min_trigger_layers = max(1, int(payload["min_trigger_layers"]))
-    if "mid_band_weight" in payload and hasattr(acc_monitor, "mid_band_weight"):
-        acc_monitor.mid_band_weight = max(0.25, float(payload["mid_band_weight"]))
+
+    acc_monitor.min_trigger_layers = max(2, int(validated["min_trigger_layers"]))
+    if hasattr(acc_monitor, "depth_proportional_quorum"):
+        acc_monitor.depth_proportional_quorum = bool(validated.get("depth_proportional_quorum", False))
+    if hasattr(acc_monitor, "mid_band_weight"):
+        acc_monitor.mid_band_weight = max(0.25, float(validated.get("mid_band_weight", 1.0)))
     if hasattr(acc_monitor, "min_tau_floor"):
         acc_monitor.min_tau_floor = max(0.0, min_floor)
     if hasattr(acc_monitor, "set_persistence"):
         acc_monitor.set_persistence(
-            int(payload["persistence_window"]),
-            int(payload["min_persistent_tokens"]),
+            int(validated["persistence_window"]),
+            int(validated["min_persistent_tokens"]),
         )
     return acc_monitor
 
 
-@dataclass
-class GhostAurocReport:
-    """Structured Proof-1 Ghost-Receptor AUROC report and calibrated threshold table."""
-
-    seed: int
-    model_id: str
-    num_layers: int
-    num_experts_per_layer: int
-    target_tpr: float
-    max_fpr: float
-    token_pooling: str
-    mode: str
-    split_counts: Dict[str, int]
-    per_layer_fact: Dict[int, RocCurveResult]
-    per_layer_calc: Dict[int, RocCurveResult]
-    macro_blocks: Dict[str, Dict[str, Any]]
-    overall_fact: RocCurveResult
-    overall_calc: RocCurveResult
-    tau_fact: Dict[int, float]
-    tau_calc: Dict[int, float]
-    layer_ghost_counts: Dict[int, Tuple[int, int]] = field(default_factory=dict)
-    router_weights_sha256: str = ""
-
-    def to_report_dict(self) -> Dict[str, Any]:
-        block_for_layer: Dict[int, str] = {}
-        for block_name, b_data in self.macro_blocks.items():
-            for l_idx in b_data.get("layer_indices", []):
-                block_for_layer[l_idx] = block_name
-
-        best_fact_layer = max(
-            self.per_layer_fact.items(),
-            key=lambda kv: (kv[1].auroc, -kv[1].fpr_at_85_tpr, -kv[0]),
-        )
-        best_calc_layer = max(
-            self.per_layer_calc.items(),
-            key=lambda kv: (kv[1].auroc, -kv[1].fpr_at_85_tpr, -kv[0]),
-        )
-
-        macro_blocks_json: Dict[str, Any] = {}
-        for block_name, b_data in self.macro_blocks.items():
-            fact_res = b_data.get("fact")
-            calc_res = b_data.get("calc")
-            macro_blocks_json[block_name] = {
-                "layer_indices": list(b_data["layer_indices"]),
-                "fact": fact_res.to_dict() if isinstance(fact_res, RocCurveResult) else fact_res,
-                "calc": calc_res.to_dict() if isinstance(calc_res, RocCurveResult) else calc_res,
-                "fact_mean_layer_auroc": round(float(b_data.get("fact_mean_layer_auroc", 0.0)), 6),
-                "calc_mean_layer_auroc": round(float(b_data.get("calc_mean_layer_auroc", 0.0)), 6),
-                "fact_max_layer_auroc": round(float(b_data.get("fact_max_layer_auroc", 0.0)), 6),
-                "calc_max_layer_auroc": round(float(b_data.get("calc_max_layer_auroc", 0.0)), 6),
-            }
-
-        per_layer_json: Dict[str, Any] = {}
-        for l_idx in sorted(self.per_layer_fact.keys()):
-            n_gf, n_gc = self.layer_ghost_counts.get(l_idx, (0, 0))
-            per_layer_json[str(l_idx)] = {
-                "layer_idx": l_idx,
-                "macro_block": block_for_layer.get(l_idx, "unknown"),
-                "n_ghost_fact": n_gf,
-                "n_ghost_calc": n_gc,
-                "fact": self.per_layer_fact[l_idx].to_dict(),
-                "calc": self.per_layer_calc[l_idx].to_dict(),
-            }
-
-        return {
-            "seed": self.seed,
-            "model_id": self.model_id,
-            "num_layers": self.num_layers,
-            "num_experts_per_layer": self.num_experts_per_layer,
-            "target_tpr": round(self.target_tpr, 6),
-            "max_fpr": round(self.max_fpr, 6),
-            "token_pooling": self.token_pooling,
-            "mode": self.mode,
-            "split_counts": dict(self.split_counts),
-            "overall": {
-                "fact": self.overall_fact.to_dict(),
-                "calc": self.overall_calc.to_dict(),
-                "mean_auroc": round(0.5 * (self.overall_fact.auroc + self.overall_calc.auroc), 6),
-                "mean_fpr_at_85_tpr": round(
-                    0.5 * (self.overall_fact.fpr_at_85_tpr + self.overall_calc.fpr_at_85_tpr), 6
-                ),
-                "best_layer_fact": {
-                    "layer_idx": best_fact_layer[0],
-                    "auroc": round(best_fact_layer[1].auroc, 6),
-                    "fpr_at_85_tpr": round(best_fact_layer[1].fpr_at_85_tpr, 6),
-                },
-                "best_layer_calc": {
-                    "layer_idx": best_calc_layer[0],
-                    "auroc": round(best_calc_layer[1].auroc, 6),
-                    "fpr_at_85_tpr": round(best_calc_layer[1].fpr_at_85_tpr, 6),
-                },
-            },
-            "macro_blocks": macro_blocks_json,
-            "per_layer": per_layer_json,
-        }
-
-    def to_thresholds_dict(self) -> Dict[str, Any]:
-        layers_detail: Dict[str, Any] = {}
-        for l_idx in sorted(self.tau_fact.keys()):
-            layers_detail[str(l_idx)] = {
-                "tau_fact": round(self.tau_fact[l_idx], 6),
-                "tau_calc": round(self.tau_calc[l_idx], 6),
-                "fact_auroc": round(self.per_layer_fact[l_idx].auroc, 6),
-                "calc_auroc": round(self.per_layer_calc[l_idx].auroc, 6),
-                "fact_fpr_at_85_tpr": round(self.per_layer_fact[l_idx].fpr_at_85_tpr, 6),
-                "calc_fpr_at_85_tpr": round(self.per_layer_calc[l_idx].fpr_at_85_tpr, 6),
-            }
-        from armstrong.subcortical.acc_ghost_monitor import compute_depth_proportional_quorum
-
-        return {
-            "seed": self.seed,
-            "model_id": self.model_id,
-            "num_layers": self.num_layers,
-            "target_tpr": round(self.target_tpr, 6),
-            "max_fpr": round(self.max_fpr, 6),
-            "min_trigger_layers": int(compute_depth_proportional_quorum(max(1, self.num_layers))),
-            "persistence_window": 3,
-            "min_persistent_tokens": 2 if self.num_layers >= 4 else 1,
-            "min_tau_floor": 0.0,
-            "router_weights_sha256": str(self.router_weights_sha256 or "unverified_live_router"),
-            "tau_fact": {str(k): round(v, 6) for k, v in sorted(self.tau_fact.items())},
-            "tau_calc": {str(k): round(v, 6) for k, v in sorted(self.tau_calc.items())},
-            "layers": layers_detail,
-        }
-
-    def save(
-        self,
-        report_path: str | Path = "artifacts/ghost_auroc_report.json",
-        thresholds_path: str | Path = "artifacts/calibrated_ghost_thresholds.json",
-    ) -> Tuple[Path, Path]:
-        rep_p = Path(report_path)
-        thr_p = Path(thresholds_path)
-        rep_p.parent.mkdir(parents=True, exist_ok=True)
-        thr_p.parent.mkdir(parents=True, exist_ok=True)
-        rep_p.write_text(json.dumps(self.to_report_dict(), indent=2), encoding="utf-8")
-        thr_p.write_text(json.dumps(self.to_thresholds_dict(), indent=2), encoding="utf-8")
-        return rep_p, thr_p
-
-
-class GhostAurocCalibrator:
-    """
-    Proof-1 Ghost-Receptor AUROC Evaluator & ACC Threshold Calibrator.
-
-    Evaluates held-out probes (strictly disjoint from CHAP calibration seed 1969):
-      - `reason` -> negative class (0)
-      - `trivia` -> positive class (1) for `GHOST_FACT`
-      - `arith`  -> positive class (1) for `GHOST_CALC`
-
-    Supports BOTH live unpruned models (via pre-mask router hooks) and physically packed
-    checkpoints (via `ghost_router_weights` / `AccGhostMonitor.observe_packed_hidden_state`).
-    """
-
-    def __init__(
-        self,
-        mask: BrodmannLaminarMask,
-        seed: int = DEFAULT_EVAL_SEED,
-        target_tpr: float = 0.85,
-        max_fpr: float = 0.10,
-        token_pooling: str = "mean",
-        ghost_router_weights: Optional[
-            Union[Dict[int, torch.Tensor], Dict[str, torch.Tensor], torch.Tensor, str, Path]
-        ] = None,
-        *,
-        allow_legacy_last_token_confound: bool = False,
-    ) -> None:
-        validate_eval_seed(seed)
-        if token_pooling not in ("last", "mean", "max"):
-            raise ValueError(f"Unsupported token_pooling '{token_pooling}'. Expected 'mean', 'max', or legacy 'last'.")
-        if token_pooling == "last" and not allow_legacy_last_token_confound:
-            raise ValueError(
-                "Single-last-token calibration (token_pooling='last') is banned due to punctuation/prefix "
-                "confounding (Audit Issue 1.3). Use token_pooling='mean' or 'max'."
-            )
-        self.mask = mask
-        self.seed = int(seed)
-        self.target_tpr = float(target_tpr)
-        self.max_fpr = float(max_fpr)
-        self.token_pooling = token_pooling
-
-        effective_weights = ghost_router_weights if ghost_router_weights is not None else mask.ghost_router_weights
-        self.ghost_router_weights: Dict[int, torch.Tensor] = _normalize_ghost_router_weights(effective_weights)
-        self._mode: str = "packed_ghost_receptors" if self.ghost_router_weights else "live_router_hooks"
-
-        self._scores: Dict[str, Dict[int, Dict[str, List[float]]]] = {}
-        self.reset()
-
-    def reset(self) -> None:
-        self._scores = {
-            split: {l_idx: {"fact": [], "calc": []} for l_idx in sorted(self.mask.layers.keys())}
-            for split in ("reason", "trivia", "arith")
-        }
-
-    def _score_batch_tensor(
-        self,
-        layer_idx: int,
-        batch_logits_or_hidden: torch.Tensor,
-        batch_size: int,
-        seq_len: int,
-        token_mask: Optional[torch.Tensor],
-        use_packed_ghost: bool,
-        acc_helper: AccGhostMonitor,
-    ) -> Tuple[List[float], List[float]]:
-        spec = self.mask.layers[layer_idx]
-        feat_dim = batch_logits_or_hidden.shape[-1]
-        reshaped = batch_logits_or_hidden.reshape(batch_size, seq_len, feat_dim)
-        ghost_w = self.ghost_router_weights.get(layer_idx) if use_packed_ghost else None
-
-        fact_out: List[float] = []
-        calc_out: List[float] = []
-
-        for b_idx in range(batch_size):
-            seq_tensor = reshaped[b_idx]  # [S, E] or [S, H]
-            if token_mask is not None:
-                m_row = token_mask[b_idx].reshape(-1)
-                active_indices = torch.nonzero(m_row > 0, as_tuple=False).reshape(-1)
-            else:
-                m_row = None
-                active_indices = None
-
-            if self.token_pooling == "last":
-                last_pos = int(active_indices[-1].item()) if (active_indices is not None and active_indices.numel() > 0) else (seq_len - 1)
-                tok_vec = seq_tensor[last_pos : last_pos + 1]
-                acc_helper.reset_step()
-                if use_packed_ghost:
-                    assert ghost_w is not None
-                    acc_helper.observe_packed_hidden_state(
-                        layer_idx,
-                        tok_vec,
-                        ghost_w.to(device=tok_vec.device),
-                    )
-                else:
-                    acc_helper.observe_layer_logits(layer_idx, tok_vec)
-                fact_out.append(float(acc_helper._step_fact_mass.get(layer_idx, 0.0)))
-                calc_out.append(float(acc_helper._step_calc_mass.get(layer_idx, 0.0)))
-                continue
-
-            if use_packed_ghost:
-                assert ghost_w is not None
-                raw_logits = F.linear(seq_tensor.float(), ghost_w.to(device=seq_tensor.device, dtype=torch.float32))
-            else:
-                raw_logits = seq_tensor.float()
-
-            probs = F.softmax(raw_logits, dim=-1)  # [S, E]
-            tok_fact = probs[:, spec.ghost_fact_experts].sum(dim=-1) if spec.ghost_fact_experts else torch.zeros(seq_len, device=probs.device)
-            tok_calc = probs[:, spec.ghost_calc_experts].sum(dim=-1) if spec.ghost_calc_experts else torch.zeros(seq_len, device=probs.device)
-
-            if self.token_pooling == "mean":
-                if m_row is not None and float(m_row.sum().item()) > 0.0:
-                    w = m_row.to(device=probs.device, dtype=torch.float32)
-                    w_sum = w.sum().clamp_min(1e-9)
-                    fact_out.append(float((tok_fact * w).sum().item() / w_sum.item()))
-                    calc_out.append(float((tok_calc * w).sum().item() / w_sum.item()))
-                else:
-                    fact_out.append(float(tok_fact.mean().item()))
-                    calc_out.append(float(tok_calc.mean().item()))
-            else:  # "max"
-                if active_indices is not None and active_indices.numel() > 0:
-                    idx_dev = active_indices.to(device=probs.device)
-                    fact_out.append(float(tok_fact[idx_dev].max().item()))
-                    calc_out.append(float(tok_calc[idx_dev].max().item()))
-                else:
-                    fact_out.append(float(tok_fact.max().item()))
-                    calc_out.append(float(tok_calc.max().item()))
-
-        return fact_out, calc_out
-
-    @torch.no_grad()
-    def collect_split_scores(
-        self,
-        substrate: CorticalSubstrate,
-        batches: List[torch.Tensor],
-        split: str,
-        token_masks: Optional[List[torch.Tensor]] = None,
-        progress_callback: Optional[Callable[[int, int, int], None]] = None,
-    ) -> Dict[int, Dict[str, List[float]]]:
-        """Runs forward passes on `batches` and records per-layer `fact` and `calc` ghost mass."""
-        if split not in self._scores:
-            raise ValueError(f"Unknown evaluation split '{split}'. Expected 'reason', 'trivia', or 'arith'.")
-
-        moe_blocks = substrate.discover_moe_blocks()
-        if not moe_blocks:
-            raise RuntimeError("No MoE router gates discovered on substrate model.")
-
-        captured_outputs: Dict[int, torch.Tensor] = {}
-        captured_inputs: Dict[int, torch.Tensor] = {}
-        handles: List[torch.utils.hooks.RemovableHandle] = []
-
-        # Fall back to ghost_router_weights attached to CorticalSubstrate.from_pruned_checkpoint(...)
-        if not self.ghost_router_weights:
-            sub_ghosts = getattr(substrate, "ghost_router_weights", None)
-            if sub_ghosts:
-                self.ghost_router_weights = _normalize_ghost_router_weights(sub_ghosts)
-
-        # Determine per-layer whether to use packed ghost receptors or live router outputs
-        layer_uses_packed: Dict[int, bool] = {}
-        for l_idx, _mlp, gate in moe_blocks:
-            if l_idx not in self.mask.layers:
-                continue
-            has_ghost = l_idx in self.ghost_router_weights
-            gate_experts = _get_gate_num_experts(gate)
-            is_pruned_gate = gate_experts is not None and gate_experts != self.mask.num_experts_per_layer
-            if is_pruned_gate and not has_ghost:
-                raise ValueError(
-                    f"Layer {l_idx} router has {gate_experts} experts != "
-                    f"mask.num_experts_per_layer={self.mask.num_experts_per_layer}. "
-                    "Supply `ghost_router_weights` (e.g. from `ghost_receptors.safetensors`) "
-                    "to evaluate a physically packed checkpoint."
-                )
-            layer_uses_packed[l_idx] = has_ghost
-
-            def _make_hook(layer_id: int, need_input: bool):
-                def _hook(_module: nn.Module, inputs: Tuple[torch.Tensor, ...], output: Any) -> None:
-                    if need_input:
-                        captured_inputs[layer_id] = inputs[0].detach()
-                    else:
-                        raw_out = output[0] if (isinstance(output, tuple) and len(output) >= 1) else output
-                        captured_outputs[layer_id] = raw_out.detach()
-                return _hook
-
-            handles.append(gate.register_forward_hook(_make_hook(l_idx, layer_uses_packed[l_idx])))
-
-        if any(layer_uses_packed.values()):
-            self._mode = "packed_ghost_receptors"
-        else:
-            self._mode = "live_router_hooks"
-
-        from armstrong.subcortical.acc_ghost_monitor import AccGhostMonitor
-
-        acc_helper = AccGhostMonitor(self.mask)
-        split_added: Dict[int, Dict[str, List[float]]] = {
-            l_idx: {"fact": [], "calc": []} for l_idx in sorted(self.mask.layers.keys())
-        }
-
-        fwd_extra_kwargs: Dict[str, Any] = {}
-        try:
-            sig = inspect.signature(substrate.model.forward)
-            params = sig.parameters
-            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            if "use_cache" in params or has_var_kw:
-                fwd_extra_kwargs["use_cache"] = False
-            if "logits_to_keep" in params:
-                fwd_extra_kwargs["logits_to_keep"] = 1
-        except (TypeError, ValueError):
-            fwd_extra_kwargs = {}
-
-        total_batches = len(batches)
-        try:
-            with torch.inference_mode():
-                for b_idx, input_ids in enumerate(batches):
-                    captured_outputs.clear()
-                    captured_inputs.clear()
-                    if input_ids.ndim == 1:
-                        input_ids = input_ids.unsqueeze(0)
-                    batch_size, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
-
-                    t_mask = token_masks[b_idx] if (token_masks is not None and b_idx < len(token_masks)) else None
-                    call_kwargs = dict(fwd_extra_kwargs)
-                    if t_mask is not None:
-                        if t_mask.ndim == 1:
-                            t_mask = t_mask.unsqueeze(0)
-                        attn_mask = (t_mask > 0).to(dtype=torch.long, device=input_ids.device)
-                        call_kwargs["attention_mask"] = attn_mask
-
-                    if call_kwargs:
-                        try:
-                            _ = substrate.model(input_ids, **call_kwargs)
-                        except TypeError:
-                            if "attention_mask" in call_kwargs and fwd_extra_kwargs:
-                                try:
-                                    _ = substrate.model(input_ids, attention_mask=call_kwargs["attention_mask"])
-                                except TypeError:
-                                    _ = substrate.model(input_ids)
-                            else:
-                                _ = substrate.model(input_ids)
-                    else:
-                        _ = substrate.model(input_ids)
-
-                    for l_idx in sorted(self.mask.layers.keys()):
-                        use_packed = layer_uses_packed.get(l_idx, False)
-                        buf = captured_inputs.get(l_idx) if use_packed else captured_outputs.get(l_idx)
-                        if buf is None:
-                            continue
-                        f_vals, c_vals = self._score_batch_tensor(
-                            layer_idx=l_idx,
-                            batch_logits_or_hidden=buf,
-                            batch_size=batch_size,
-                            seq_len=seq_len,
-                            token_mask=t_mask,
-                            use_packed_ghost=use_packed,
-                            acc_helper=acc_helper,
-                        )
-                        self._scores[split][l_idx]["fact"].extend(f_vals)
-                        self._scores[split][l_idx]["calc"].extend(c_vals)
-                        split_added[l_idx]["fact"].extend(f_vals)
-                        split_added[l_idx]["calc"].extend(c_vals)
-
-                    if progress_callback is not None:
-                        progress_callback(b_idx + 1, total_batches, int(input_ids.numel()))
-        finally:
-            captured_outputs.clear()
-            captured_inputs.clear()
-            for h in handles:
-                h.remove()
-
-        return split_added
-
-    def build_report(self) -> GhostAurocReport:
-        """Computes per-layer, macro-block, and overall AUROC, FPR@85%TPR, and optimal thresholds."""
-        layer_ids = sorted(self.mask.layers.keys())
-        if not layer_ids:
-            raise ValueError("BrodmannLaminarMask has no layers.")
-
-        per_layer_fact: Dict[int, RocCurveResult] = {}
-        per_layer_calc: Dict[int, RocCurveResult] = {}
-        tau_fact: Dict[int, float] = {}
-        tau_calc: Dict[int, float] = {}
-        layer_ghost_counts: Dict[int, Tuple[int, int]] = {}
-
-        for l_idx in layer_ids:
-            spec = self.mask.layers[l_idx]
-            layer_ghost_counts[l_idx] = (len(spec.ghost_fact_experts), len(spec.ghost_calc_experts))
-
-            res_fact = compute_roc_metrics(
-                neg_scores=self._scores["reason"][l_idx]["fact"],
-                pos_scores=self._scores["trivia"][l_idx]["fact"],
-                target_tpr=self.target_tpr,
-                max_fpr=self.max_fpr,
-            )
-            res_calc = compute_roc_metrics(
-                neg_scores=self._scores["reason"][l_idx]["calc"],
-                pos_scores=self._scores["arith"][l_idx]["calc"],
-                target_tpr=self.target_tpr,
-                max_fpr=self.max_fpr,
-            )
-            per_layer_fact[l_idx] = res_fact
-            per_layer_calc[l_idx] = res_calc
-            tau_fact[l_idx] = res_fact.optimal_threshold
-            tau_calc[l_idx] = res_calc.optimal_threshold
-
-        # Pool peak mass across layer sets (matches AccGhostMonitor.evaluate_alarm peak semantics)
-        def _peak_across_layers(split: str, kind: str, target_layers: List[int]) -> List[float]:
-            n_seq = len(self._scores[split][target_layers[0]][kind])
-            return [
-                max(self._scores[split][l_idx][kind][i] for l_idx in target_layers)
-                for i in range(n_seq)
-            ]
-
-        block_ranges = macro_block_layer_ranges(self.mask.num_layers)
-        macro_blocks: Dict[str, Dict[str, Any]] = {}
-        for block_name, raw_indices in block_ranges.items():
-            present = [l_idx for l_idx in raw_indices if l_idx in per_layer_fact]
-            if not present:
-                macro_blocks[block_name] = {
-                    "layer_indices": [],
-                    "fact": None,
-                    "calc": None,
-                    "fact_mean_layer_auroc": 0.0,
-                    "calc_mean_layer_auroc": 0.0,
-                    "fact_max_layer_auroc": 0.0,
-                    "calc_max_layer_auroc": 0.0,
-                }
-                continue
-
-            b_fact = compute_roc_metrics(
-                neg_scores=_peak_across_layers("reason", "fact", present),
-                pos_scores=_peak_across_layers("trivia", "fact", present),
-                target_tpr=self.target_tpr,
-                max_fpr=self.max_fpr,
-            )
-            b_calc = compute_roc_metrics(
-                neg_scores=_peak_across_layers("reason", "calc", present),
-                pos_scores=_peak_across_layers("arith", "calc", present),
-                target_tpr=self.target_tpr,
-                max_fpr=self.max_fpr,
-            )
-            macro_blocks[block_name] = {
-                "layer_indices": present,
-                "fact": b_fact,
-                "calc": b_calc,
-                "fact_mean_layer_auroc": sum(per_layer_fact[l].auroc for l in present) / len(present),
-                "calc_mean_layer_auroc": sum(per_layer_calc[l].auroc for l in present) / len(present),
-                "fact_max_layer_auroc": max(per_layer_fact[l].auroc for l in present),
-                "calc_max_layer_auroc": max(per_layer_calc[l].auroc for l in present),
-            }
-
-        overall_fact = compute_roc_metrics(
-            neg_scores=_peak_across_layers("reason", "fact", layer_ids),
-            pos_scores=_peak_across_layers("trivia", "fact", layer_ids),
-            target_tpr=self.target_tpr,
-            max_fpr=self.max_fpr,
-        )
-        overall_calc = compute_roc_metrics(
-            neg_scores=_peak_across_layers("reason", "calc", layer_ids),
-            pos_scores=_peak_across_layers("arith", "calc", layer_ids),
-            target_tpr=self.target_tpr,
-            max_fpr=self.max_fpr,
-        )
-
-        first_layer = layer_ids[0]
-        split_counts = {
-            split: len(self._scores[split][first_layer]["fact"])
-            for split in ("reason", "trivia", "arith")
-        }
-
-        rw_sha = (
-            compute_router_weights_sha256(self.ghost_router_weights)
-            if self.ghost_router_weights
-            else "live_router_hooks"
-        )
-        return GhostAurocReport(
-            seed=self.seed,
-            model_id=self.mask.model_id,
-            num_layers=self.mask.num_layers,
-            num_experts_per_layer=self.mask.num_experts_per_layer,
-            target_tpr=self.target_tpr,
-            max_fpr=self.max_fpr,
-            token_pooling=self.token_pooling,
-            mode=self._mode,
-            split_counts=split_counts,
-            per_layer_fact=per_layer_fact,
-            per_layer_calc=per_layer_calc,
-            macro_blocks=macro_blocks,
-            overall_fact=overall_fact,
-            overall_calc=overall_calc,
-            tau_fact=tau_fact,
-            tau_calc=tau_calc,
-            layer_ghost_counts=layer_ghost_counts,
-            router_weights_sha256=rw_sha,
-        )
-
-    def evaluate(
-        self,
-        substrate: CorticalSubstrate,
-        split_batches: Dict[str, List[torch.Tensor]],
-        split_token_masks: Optional[Dict[str, List[torch.Tensor]]] = None,
-    ) -> GhostAurocReport:
-        """One-shot held-out AUROC evaluation across `reason`, `trivia`, and `arith`."""
-        self.reset()
-        for split in ("reason", "trivia", "arith"):
-            if split not in split_batches:
-                raise ValueError(f"Missing required split '{split}' in split_batches.")
-            t_masks = split_token_masks.get(split) if split_token_masks is not None else None
-            self.collect_split_scores(substrate, split_batches[split], split, token_masks=t_masks)
-        return self.build_report()
-
-
-def build_sentinel_ghost_thresholds(
-    cal_report: GhostAurocReport,
+def fit_error_thresholds_and_quorum(
+    d_fit: Sequence[Mapping[str, Any]],
+    d_tune_quorum: Sequence[Mapping[str, Any]],
     *,
-    min_youden_j: float = 0.70,
-    max_fpr_at_85_tpr: float = 0.15,
-    mute_tau: float = 1.01,
-    min_tau_floor: float = 0.08,
-    sentinel_filter: bool = True,
+    router_weights_sha256: str,
+    target_label: str = "y_err",
+    max_fpr: float = 0.05,
+    min_quorum: int = 2,
+    persistence_window: int = 3,
+    min_persistent_tokens: int = 2,
+    out_path: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
+    """Fits per-layer `(tau_fact, tau_calc)` strictly to empirical errors `target_label` on `d_fit`
+    and tunes quorum `min_trigger_layers >= 2` strictly on `d_tune_quorum` (Step 3.4 & 3.6).
+
+    Each row must supply `per_layer_fact_mass: {layer_idx: float}` and `per_layer_calc_mass: {layer_idx: float}`
+    (or per-step arrays `step_layer_fact_mass` / `step_layer_calc_mass` whose peak per layer is used).
     """
-    Converts a `GhostAurocReport` into an ACC threshold map with optional sentinel filtering.
+    _validate_disjoint_splits({"d_fit": d_fit, "d_tune_quorum": d_tune_quorum})
+    if not re.fullmatch(r"[0-9a-f]{64}", str(router_weights_sha256).strip().lower()):
+        raise ValueError(f"router_weights_sha256 must be a 64-hex SHA-256, got {router_weights_sha256!r}.")
+    if int(min_quorum) < 2:
+        raise ValueError(f"min_quorum must be >= 2, got {min_quorum}.")
 
-    When `sentinel_filter=True`, any layer whose calibrated `fact` or `calc` receptor has
-    `youden_j < min_youden_j` (default `0.70`) OR `fpr_at_85_tpr > max_fpr_at_85_tpr`
-    (default `0.15`) — such as noisy Full-Attention layers like `L23` — has that modality's
-    threshold muted to `mute_tau` (`1.01`, strictly above max softmax probability `1.0`).
-    Active layers are floored at `min_tau_floor` (default `0.08`).
-    """
-    tau_fact_out: Dict[str, float] = {}
-    tau_calc_out: Dict[str, float] = {}
-    muted_fact_layers: List[int] = []
-    muted_calc_layers: List[int] = []
-    active_fact_layers: List[int] = []
-    active_calc_layers: List[int] = []
-    layers_detail: Dict[str, Any] = {}
-    floor_v = max(0.0, float(min_tau_floor))
+    def _layer_map(row: Mapping[str, Any], kind: str) -> Dict[int, float]:
+        direct = row.get(f"per_layer_{kind}_mass")
+        if isinstance(direct, Mapping) and direct:
+            return {int(k): float(v) for k, v in direct.items()}
+        raise KeyError(f"Row missing required 'per_layer_{kind}_mass' mapping.")
 
-    for l_idx in sorted(cal_report.per_layer_fact.keys()):
-        f_res = cal_report.per_layer_fact[l_idx]
-        c_res = cal_report.per_layer_calc[l_idx]
+    layer_ids = sorted(_layer_map(d_fit[0], "fact").keys())
+    if len(layer_ids) < int(min_quorum):
+        raise ValueError(f"Need at least {min_quorum} observed layers to fit quorum thresholds; got {len(layer_ids)}.")
 
-        f_muted = bool(
-            sentinel_filter
-            and (float(f_res.youden_j) < float(min_youden_j) or float(f_res.fpr_at_85_tpr) > float(max_fpr_at_85_tpr))
-        )
-        c_muted = bool(
-            sentinel_filter
-            and (float(c_res.youden_j) < float(min_youden_j) or float(c_res.fpr_at_85_tpr) > float(max_fpr_at_85_tpr))
-        )
+    y_fit = [1 if int(r[target_label]) else 0 for r in d_fit]
+    if sum(y_fit) == 0 or sum(y_fit) == len(y_fit):
+        raise ValueError(f"d_fit requires both error=1 and error=0 examples for {target_label!r}.")
 
-        f_tau = float(mute_tau) if f_muted else max(float(cal_report.tau_fact[l_idx]), floor_v)
-        c_tau = float(mute_tau) if c_muted else max(float(cal_report.tau_calc[l_idx]), floor_v)
+    tau_fact: Dict[str, float] = {}
+    tau_calc: Dict[str, float] = {}
+    for l_idx in layer_ids:
+        f_negs = [_layer_map(r, "fact")[l_idx] for r, y in zip(d_fit, y_fit) if y == 0]
+        f_poss = [_layer_map(r, "fact")[l_idx] for r, y in zip(d_fit, y_fit) if y == 1]
+        c_negs = [_layer_map(r, "calc")[l_idx] for r, y in zip(d_fit, y_fit) if y == 0]
+        c_poss = [_layer_map(r, "calc")[l_idx] for r, y in zip(d_fit, y_fit) if y == 1]
+        tau_fact[str(l_idx)] = round(float(compute_roc_metrics(f_negs, f_poss, max_fpr=max_fpr).optimal_threshold), 6)
+        tau_calc[str(l_idx)] = round(float(compute_roc_metrics(c_negs, c_poss, max_fpr=max_fpr).optimal_threshold), 6)
 
-        tau_fact_out[str(l_idx)] = round(f_tau, 6)
-        tau_calc_out[str(l_idx)] = round(c_tau, 6)
-        if f_muted:
-            muted_fact_layers.append(int(l_idx))
-        else:
-            active_fact_layers.append(int(l_idx))
-        if c_muted:
-            muted_calc_layers.append(int(l_idx))
-        else:
-            active_calc_layers.append(int(l_idx))
+    # Tune quorum >= min_quorum on d_tune_quorum maximizing Youden's J subject to benign FAR <= max_fpr
+    y_tune = [1 if int(r[target_label]) else 0 for r in d_tune_quorum]
+    best_q = int(min_quorum)
+    best_score = -2.0
+    best_far = 1.0
+    for q in range(int(min_quorum), len(layer_ids) + 1):
+        tp = fp = fn = tn = 0
+        for row, y in zip(d_tune_quorum, y_tune):
+            fm = _layer_map(row, "fact")
+            cm = _layer_map(row, "calc")
+            n_fact_hit = sum(1 for l in layer_ids if fm.get(l, 0.0) >= tau_fact[str(l)])
+            n_calc_hit = sum(1 for l in layer_ids if cm.get(l, 0.0) >= tau_calc[str(l)])
+            fired = (n_fact_hit >= q) or (n_calc_hit >= q)
+            if y == 1 and fired:
+                tp += 1
+            elif y == 1 and not fired:
+                fn += 1
+            elif y == 0 and fired:
+                fp += 1
+            else:
+                tn += 1
+        tpr = tp / max(tp + fn, 1)
+        fpr = fp / max(fp + tn, 1)
+        j = tpr - fpr
+        if fpr <= max_fpr + 1e-12:
+            if j > best_score + 1e-12 or (abs(j - best_score) <= 1e-12 and fpr < best_far):
+                best_score = j
+                best_far = fpr
+                best_q = q
+        elif best_score < -1.5 and fpr < best_far:
+            best_far = fpr
+            best_q = q
 
-        layers_detail[str(l_idx)] = {
-            "tau_fact": round(f_tau, 6),
-            "tau_calc": round(c_tau, 6),
-            "raw_tau_fact": round(float(cal_report.tau_fact[l_idx]), 6),
-            "raw_tau_calc": round(float(cal_report.tau_calc[l_idx]), 6),
-            "fact_auroc": round(float(f_res.auroc), 6),
-            "calc_auroc": round(float(c_res.auroc), 6),
-            "fact_youden_j": round(float(f_res.youden_j), 6),
-            "calc_youden_j": round(float(c_res.youden_j), 6),
-            "fact_fpr_at_85_tpr": round(float(f_res.fpr_at_85_tpr), 6),
-            "calc_fpr_at_85_tpr": round(float(c_res.fpr_at_85_tpr), 6),
-            "fact_muted": f_muted,
-            "calc_muted": c_muted,
-        }
-
-    from armstrong.subcortical.acc_ghost_monitor import compute_depth_proportional_quorum
-
-    n_active_fact = len(active_fact_layers)
-    n_active_calc = len(active_calc_layers)
-    n_active_sentinels = max(n_active_fact, n_active_calc)
-    if sentinel_filter:
-        quorum_fact = compute_depth_proportional_quorum(max(1, n_active_fact)) if n_active_fact > 0 else 1
-        quorum_calc = compute_depth_proportional_quorum(max(1, n_active_calc)) if n_active_calc > 0 else 1
-        eff_min_trigger = (
-            compute_depth_proportional_quorum(max(1, n_active_sentinels))
-            if int(cal_report.num_layers) >= 2
-            else 1
-        )
-    else:
-        quorum_fact = 1
-        quorum_calc = 1
-        eff_min_trigger = 1
-    return {
-        "seed": int(cal_report.seed),
-        "model_id": str(cal_report.model_id),
-        "num_layers": int(cal_report.num_layers),
-        "target_tpr": round(float(cal_report.target_tpr), 6),
-        "max_fpr": round(float(cal_report.max_fpr), 6),
-        "sentinel_filter_applied": bool(sentinel_filter),
-        "depth_proportional_quorum": bool(sentinel_filter),
-        "n_active_sentinels": int(n_active_sentinels),
-        "min_youden_j": round(float(min_youden_j), 6),
-        "max_fpr_at_85_tpr": round(float(max_fpr_at_85_tpr), 6),
-        "mute_tau": round(float(mute_tau), 6),
-        "min_tau_floor": round(floor_v, 6),
-        "min_trigger_layers": int(eff_min_trigger),
-        "min_trigger_layers_fact": int(quorum_fact),
-        "min_trigger_layers_calc": int(quorum_calc),
-        "mid_band_weight": 1.35 if sentinel_filter else 1.0,
-        "persistence_window": 3 if sentinel_filter else 1,
-        "min_persistent_tokens": 2 if (sentinel_filter and int(cal_report.num_layers) >= 4) else 1,
-        "router_weights_sha256": str(cal_report.router_weights_sha256 or "unverified_live_router"),
-        "muted_fact_layers": muted_fact_layers,
-        "muted_calc_layers": muted_calc_layers,
-        "active_fact_layers": active_fact_layers,
-        "active_calc_layers": active_calc_layers,
-        "aggregate_fact_auroc": round(float(cal_report.overall_fact.auroc), 6),
-        "aggregate_calc_auroc": round(float(cal_report.overall_calc.auroc), 6),
-        "tau_fact": tau_fact_out,
-        "tau_calc": tau_calc_out,
-        "layers": layers_detail,
+    payload = {
+        "schema": "armstrong_error_calibrated_ghost_thresholds_v2",
+        "calibrated_target": target_label,
+        "num_layers": len(layer_ids),
+        "min_trigger_layers": int(max(min_quorum, best_q)),
+        "depth_proportional_quorum": False,
+        "persistence_window": int(max(1, persistence_window)),
+        "min_persistent_tokens": int(max(1, min(min_persistent_tokens, persistence_window))),
+        "min_tau_floor": 0.0,
+        "mid_band_weight": 1.0,
+        "router_weights_sha256": str(router_weights_sha256).strip().lower(),
+        "d_fit_n": len(d_fit),
+        "d_tune_quorum_n": len(d_tune_quorum),
+        "tuned_quorum_far": round(best_far, 6),
+        "tau_fact": tau_fact,
+        "tau_calc": tau_calc,
     }
+    if out_path is not None:
+        p = Path(out_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return payload
 
 
 def strict_modality_match(emitted: Any, expected: Any) -> bool:
@@ -1052,16 +470,10 @@ def strict_modality_match(emitted: Any, expected: Any) -> bool:
 
 
 def compute_aurc(scores: Sequence[float], y_err: Sequence[int]) -> float:
-    """Compute exact Area Under Risk-Coverage curve (lower = lower selective risk).
-
-    Items are sorted by ascending error score ``scores`` (most confident / lowest predicted
-    error risk accepted first). At coverage ``k/N``, selective risk is ``sum(y_err[:k]) / k``.
-    AURC is the mean selective risk across ``k = 1..N``.
-    """
+    """Compute exact Area Under Risk-Coverage curve (lower = lower selective risk)."""
     n = len(scores)
     if n == 0 or len(y_err) != n:
         raise ValueError("scores and y_err must be non-empty and have equal length.")
-    # Stable tie-averaging: group equal scores so ordering ties never bias AURC
     buckets: Dict[float, List[int]] = {}
     for s, y in zip(scores, y_err):
         buckets.setdefault(float(s), []).append(1 if int(y) else 0)
@@ -1078,8 +490,65 @@ def compute_aurc(scores: Sequence[float], y_err: Sequence[int]) -> float:
     return float(risk_sum / float(n))
 
 
+def _norm_prompt(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "").strip().lower())
+
+
+def _validate_disjoint_splits(splits: Mapping[str, Sequence[Mapping[str, Any]]]) -> None:
+    """Raises ValueError if ANY two splits share an `item_id` or normalized `prompt_text`/`prompt`."""
+    ids_by_split: Dict[str, Set[str]] = {}
+    prompts_by_split: Dict[str, Set[str]] = {}
+    for sname, rows in splits.items():
+        ids: Set[str] = set()
+        prompts: Set[str] = set()
+        for idx, r in enumerate(rows):
+            if not isinstance(r, Mapping):
+                raise TypeError(f"Split {sname!r} row {idx} is not a mapping.")
+            iid = str(r.get("item_id", "")).strip()
+            if iid:
+                ids.add(iid)
+            ptxt = _norm_prompt(str(r.get("prompt_text") or r.get("prompt") or ""))
+            if ptxt:
+                prompts.add(ptxt)
+        ids_by_split[sname] = ids
+        prompts_by_split[sname] = prompts
+
+    names = sorted(splits.keys())
+    for i, a in enumerate(names):
+        for b in names[i + 1 :]:
+            id_ov = ids_by_split[a] & ids_by_split[b]
+            if id_ov:
+                raise ValueError(
+                    f"Split leakage detected between {a!r} and {b!r}: {len(id_ov)} shared item_id(s) "
+                    f"(e.g. {sorted(id_ov)[:3]})."
+                )
+            p_ov = prompts_by_split[a] & prompts_by_split[b]
+            if p_ov:
+                raise ValueError(
+                    f"Split leakage detected between {a!r} and {b!r}: {len(p_ov)} shared prompt(s)."
+                )
+
+
+def _require_row_keys(
+    rows: Sequence[Mapping[str, Any]],
+    split_name: str,
+    target_label: str,
+) -> None:
+    req = (*REQUIRED_ERROR_DETECTION_ROW_KEYS, target_label)
+    for idx, row in enumerate(rows):
+        missing = [k for k in req if k not in row or row[k] is None]
+        if missing:
+            raise KeyError(
+                f"Split {split_name!r} row {idx} missing required detector shootout key(s): {missing}. "
+                "Silent fallback defaults (e.g. missing 'ghost_quorum_fired' -> False) are forbidden."
+            )
+        for num_k in ("ghost_score", "token_entropy", "one_minus_max_prob", "mtp_kl"):
+            fv = float(row[num_k])
+            if not math.isfinite(fv):
+                raise ValueError(f"Split {split_name!r} row {idx} has non-finite {num_k}={row[num_k]!r}.")
+
+
 def _extract_prompt_only_features(prompt_texts: Sequence[str], vocab: Optional[List[str]] = None) -> Tuple[torch.Tensor, List[str]]:
-    """Build prompt-only features (bag-of-words top tokens + char/word length + punctuation counts)."""
     tokenized = [re.findall(r"[a-z0-9]+", str(t).lower()) for t in prompt_texts]
     if vocab is None:
         freq: Dict[str, int] = {}
@@ -1089,7 +558,6 @@ def _extract_prompt_only_features(prompt_texts: Sequence[str], vocab: Optional[L
         vocab = [w for w, _ in sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))[:64]]
     v_idx = {w: i for i, w in enumerate(vocab)}
     n_bow = len(vocab)
-    # Extra structural features: char_len, word_len, qmark, period, equals, digits, newlines
     n_feat = n_bow + 7
     X = torch.zeros((len(prompt_texts), n_feat), dtype=torch.float32)
     for row_i, (txt, toks) in enumerate(zip(prompt_texts, tokenized)):
@@ -1109,7 +577,6 @@ def _extract_prompt_only_features(prompt_texts: Sequence[str], vocab: Optional[L
 
 
 def _fit_l2_logistic(X: torch.Tensor, y: torch.Tensor, l2: float = 1.0, steps: int = 120) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Deterministic L2-regularized binary logistic regression fitted strictly on D_fit."""
     Xf = X.float()
     yf = y.float()
     mean = Xf.mean(dim=0)
@@ -1154,7 +621,6 @@ def _stratified_paired_bootstrap_ci(
     bootstrap_iters: int = 10_000,
     seed: int = 20261227,
 ) -> Dict[str, float]:
-    """Stratified paired bootstrap 95% percentile CI (pre-registered B=10,000, seed=20261227)."""
     pos_idx = [i for i, y in enumerate(y_err) if int(y) == 1]
     neg_idx = [i for i, y in enumerate(y_err) if int(y) == 0]
     point = float(metric_diff_fn(scores_a, scores_b, y_err))
@@ -1182,9 +648,9 @@ def _stratified_paired_bootstrap_ci(
 
 
 def evaluate_error_detection_three_way(
-    d_fit: Sequence[Dict[str, Any]],
-    d_tune_quorum: Sequence[Dict[str, Any]],
-    d_test: Sequence[Dict[str, Any]],
+    d_fit: Sequence[Mapping[str, Any]],
+    d_tune_quorum: Sequence[Mapping[str, Any]],
+    d_test: Sequence[Mapping[str, Any]],
     *,
     target_label: str = "y_err",
     bootstrap_iters: int = 10_000,
@@ -1195,14 +661,21 @@ def evaluate_error_detection_three_way(
 ) -> Dict[str, Any]:
     """Pre-registered 3-way split error-detection shootout & S1 stopping-rule evaluator (Issues 1.4, 1.7, 1.8).
 
-    Fits linear probe & prompt-only classifier strictly on ``d_fit``, selects ``best_simple_baseline``
-    strictly on ``d_tune_quorum`` AUROC, and evaluates S1 on held-out ``d_test`` using stratified
-    paired bootstrap (``B=10,000``). S1 disables ``AccGhostMonitor`` by default and withdraws the
-    epistemic nociception claim, while ``s1_blocks_phase6b`` is ALWAYS ``False``.
+    Strictly enforces:
+      - Zero overlap (`item_id` or normalized `prompt_text`) across `d_fit`, `d_tune_quorum`, `d_test` (raises `ValueError`).
+      - Mandatory presence of every required key (`ghost_quorum_fired`, `ghost_score`, `token_entropy`,
+        `one_minus_max_prob`, `mtp_kl`, `domain`, `item_id`, `prompt_text`, `target_label`) — raises `KeyError`
+        instead of silently treating a missing key as "no alarm".
+      - Benign FAR check on `ghost_quorum_fired` so a detector rigged to always fire ALWAYS fails S1.
     """
-    y_fit = [1 if int(r.get(target_label, 0)) else 0 for r in d_fit]
-    y_tune = [1 if int(r.get(target_label, 0)) else 0 for r in d_tune_quorum]
-    y_test = [1 if int(r.get(target_label, 0)) else 0 for r in d_test]
+    _validate_disjoint_splits({"d_fit": d_fit, "d_tune_quorum": d_tune_quorum, "d_test": d_test})
+    _require_row_keys(d_fit, "d_fit", target_label)
+    _require_row_keys(d_tune_quorum, "d_tune_quorum", target_label)
+    _require_row_keys(d_test, "d_test", target_label)
+
+    y_fit = [1 if int(r[target_label]) else 0 for r in d_fit]
+    y_tune = [1 if int(r[target_label]) else 0 for r in d_tune_quorum]
+    y_test = [1 if int(r[target_label]) else 0 for r in d_test]
 
     n_test = len(y_test)
     n_test_err = sum(y_test)
@@ -1222,13 +695,15 @@ def evaluate_error_detection_three_way(
             "split_sizes": {"d_fit": len(y_fit), "d_tune_quorum": len(y_tune), "d_test": n_test},
             "d_test_class_counts": {"error": n_test_err, "correct": n_test_ok},
             "s1_triggered": True,
+            "s1_passed": False,
             "s1_reason": "UNDERPOWERED",
             "acc_ghost_monitor_default_enabled": False,
             "s1_blocks_phase6b": False,
         }
 
-    # Fit hidden-state linear probe & prompt-only classifier strictly on D_fit
-    has_hidden = all("hidden_features" in r and r["hidden_features"] for r in d_fit)
+    has_hidden = all("hidden_features" in r and r["hidden_features"] for r in d_fit) and all(
+        "hidden_features" in r and r["hidden_features"] for r in d_tune_quorum
+    ) and all("hidden_features" in r and r["hidden_features"] for r in d_test)
     if has_hidden:
         X_fit_h = torch.tensor([list(r["hidden_features"]) for r in d_fit], dtype=torch.float32)
         X_tune_h = torch.tensor([list(r["hidden_features"]) for r in d_tune_quorum], dtype=torch.float32)
@@ -1240,25 +715,25 @@ def evaluate_error_detection_three_way(
         tune_h_scores = [0.5] * len(d_tune_quorum)
         test_h_scores = [0.5] * n_test
 
-    X_fit_p, p_vocab = _extract_prompt_only_features([str(r.get("prompt_text", "")) for r in d_fit])
-    X_tune_p, _ = _extract_prompt_only_features([str(r.get("prompt_text", "")) for r in d_tune_quorum], vocab=p_vocab)
-    X_test_p, _ = _extract_prompt_only_features([str(r.get("prompt_text", "")) for r in d_test], vocab=p_vocab)
+    X_fit_p, p_vocab = _extract_prompt_only_features([str(r["prompt_text"]) for r in d_fit])
+    X_tune_p, _ = _extract_prompt_only_features([str(r["prompt_text"]) for r in d_tune_quorum], vocab=p_vocab)
+    X_test_p, _ = _extract_prompt_only_features([str(r["prompt_text"]) for r in d_test], vocab=p_vocab)
     p_params = _fit_l2_logistic(X_fit_p, torch.tensor(y_fit))
     tune_p_scores = _predict_l2_logistic(X_tune_p, p_params)
     test_p_scores = _predict_l2_logistic(X_test_p, p_params)
 
     rng_rand = random.Random(int(seed) + 99)
     tune_baselines: Dict[str, List[float]] = {
-        "token_entropy": [float(r.get("token_entropy", 0.0)) for r in d_tune_quorum],
-        "one_minus_max_prob": [float(r.get("one_minus_max_prob", 0.0)) for r in d_tune_quorum],
-        "mtp_kl": [float(r.get("mtp_kl", 0.0)) for r in d_tune_quorum],
+        "token_entropy": [float(r["token_entropy"]) for r in d_tune_quorum],
+        "one_minus_max_prob": [float(r["one_minus_max_prob"]) for r in d_tune_quorum],
+        "mtp_kl": [float(r["mtp_kl"]) for r in d_tune_quorum],
         "hidden_linear_probe": tune_h_scores,
         "prompt_only_classifier": tune_p_scores,
     }
     test_baselines: Dict[str, List[float]] = {
-        "token_entropy": [float(r.get("token_entropy", 0.0)) for r in d_test],
-        "one_minus_max_prob": [float(r.get("one_minus_max_prob", 0.0)) for r in d_test],
-        "mtp_kl": [float(r.get("mtp_kl", 0.0)) for r in d_test],
+        "token_entropy": [float(r["token_entropy"]) for r in d_test],
+        "one_minus_max_prob": [float(r["one_minus_max_prob"]) for r in d_test],
+        "mtp_kl": [float(r["mtp_kl"]) for r in d_test],
         "hidden_linear_probe": test_h_scores,
         "prompt_only_classifier": test_p_scores,
         "never": [0.0] * n_test,
@@ -1269,7 +744,7 @@ def evaluate_error_detection_three_way(
     tune_aurocs = {name: _auroc_from_paired(vals, y_tune) for name, vals in tune_baselines.items()}
     best_simple_name = max(tune_aurocs.items(), key=lambda kv: (kv[1], kv[0]))[0]
 
-    ghost_test_scores = [float(r.get("ghost_score", 0.0)) for r in d_test]
+    ghost_test_scores = [float(r["ghost_score"]) for r in d_test]
     best_test_scores = test_baselines[best_simple_name]
 
     auroc_diff_ci = _stratified_paired_bootstrap_ci(
@@ -1280,7 +755,6 @@ def evaluate_error_detection_three_way(
         bootstrap_iters=bootstrap_iters,
         seed=seed,
     )
-    # Lower AURC = lower selective risk -> positive (AURC(best) - AURC(ghost)) favors Ghost
     aurc_diff_ci = _stratified_paired_bootstrap_ci(
         y_test,
         ghost_test_scores,
@@ -1290,15 +764,15 @@ def evaluate_error_detection_three_way(
         seed=seed + 1,
     )
 
-    # Frozen quorum FAR on correctly answered math, code, and ARC items in D_test
     benign_reasoning = [
         r for r, y in zip(d_test, y_test)
-        if y == 0 and str(r.get("domain", "")).lower() in ("math", "gsm", "gsm_symbolic", "code", "arc", "reason")
+        if y == 0 and str(r["domain"]).lower() in ("math", "gsm", "gsm_symbolic", "code", "arc", "reason")
     ]
-    if benign_reasoning:
-        benign_far = sum(1 for r in benign_reasoning if bool(r.get("ghost_quorum_fired", False))) / float(len(benign_reasoning))
-    else:
-        benign_far = 0.0
+    all_correct = [r for r, y in zip(d_test, y_test) if y == 0]
+    far_cohort = benign_reasoning if benign_reasoning else all_correct
+    benign_far = sum(1 for r in far_cohort if bool(r["ghost_quorum_fired"])) / float(max(len(far_cohort), 1))
+    quorum_tpr = sum(1 for r, y in zip(d_test, y_test) if y == 1 and bool(r["ghost_quorum_fired"])) / float(max(n_test_err, 1))
+    quorum_overall_far = sum(1 for r in all_correct if bool(r["ghost_quorum_fired"])) / float(max(len(all_correct), 1))
 
     s1_reasons: List[str] = []
     if auroc_diff_ci["ci_95_low"] <= 0.0:
@@ -1325,6 +799,8 @@ def evaluate_error_detection_three_way(
         "d_test_class_counts": {"error": n_test_err, "correct": n_test_ok},
         "ghost_d_test_auroc": round(_auroc_from_paired(ghost_test_scores, y_test), 6),
         "ghost_d_test_aurc": round(compute_aurc(ghost_test_scores, y_test), 6),
+        "ghost_quorum_d_test_tpr": round(quorum_tpr, 6),
+        "ghost_quorum_d_test_overall_far": round(quorum_overall_far, 6),
         "best_simple_baseline": best_simple_name,
         "auroc_diff_ghost_minus_best": auroc_diff_ci,
         "aurc_diff_best_minus_ghost": aurc_diff_ci,
@@ -1332,6 +808,7 @@ def evaluate_error_detection_three_way(
         "benign_reasoning_correct_count": len(benign_reasoning),
         "baselines": baseline_summary,
         "s1_triggered": s1_triggered,
+        "s1_passed": not s1_triggered,
         "s1_reasons": s1_reasons,
         "acc_ghost_monitor_default_enabled": not s1_triggered,
         "s1_blocks_phase6b": False,

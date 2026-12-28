@@ -594,100 +594,186 @@ class McpHotToolRegistry:
         self._tools: Dict[str, ToolSpec] = {}
         self._register_core_offload_tools()
 
-    def _register_core_offload_tools(self) -> None:
-        def _sympy_calc(expression: str, solve_for: str | None = None) -> str:
-            local_ns = {
-                "pi": sp.pi, "e": sp.E, "sqrt": sp.sqrt, "sin": sp.sin, "cos": sp.cos,
-                "tan": sp.tan, "log": sp.log, "factorial": sp.factorial, "gcd": sp.gcd,
-                "binomial": sp.binomial,
-            }
-            expr = sp.sympify(expression, locals=local_ns)
-            if solve_for:
-                sym = sp.Symbol(solve_for)
-                sol = sp.solve(expr, sym)
-                return str(sol)
-            simplified = sp.simplify(expr)
-            if simplified.is_number:
-                if simplified.is_Integer:
-                    return str(int(simplified))
-                return f"{simplified} (approx {float(simplified.evalf()):.10g})"
-            return str(simplified)
+    @staticmethod
+    def _eval_sympy_calc_safe(expression: str, solve_for: str | None = None) -> str:
+        if not isinstance(expression, str) or not expression.strip():
+            raise ValueError("expression must be a non-empty string.")
+        if len(expression) > 512:
+            raise ValueError("expression exceeds max length (512).")
+        norm_expr = expression.strip().replace("^", "**")
+        tree = ast.parse(norm_expr, mode="eval")
+        if sum(1 for _ in ast.walk(tree)) > 120:
+            raise ValueError("expression AST exceeds complexity limit.")
+        allowed_funcs = {
+            "sqrt": sp.sqrt,
+            "sin": sp.sin,
+            "cos": sp.cos,
+            "tan": sp.tan,
+            "log": sp.log,
+            "exp": sp.exp,
+            "abs": sp.Abs,
+            "Abs": sp.Abs,
+            "factorial": sp.factorial,
+            "gcd": sp.gcd,
+            "lcm": sp.lcm,
+            "binomial": sp.binomial,
+            "Rational": sp.Rational,
+        }
+        allowed_consts = {"pi": sp.pi, "e": sp.E, "E": sp.E, "I": sp.I}
 
+        def _eval_math(node: ast.AST) -> Any:
+            if isinstance(node, ast.Expression):
+                return _eval_math(node.body)
+            if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+                return sp.Integer(node.value) if isinstance(node.value, int) else sp.Rational(str(node.value))
+            if isinstance(node, ast.Name):
+                if node.id in allowed_consts:
+                    return allowed_consts[node.id]
+                if len(node.id) <= 8 and node.id.isidentifier() and not node.id.startswith("_"):
+                    return sp.Symbol(node.id)
+                raise ValueError(f"Disallowed identifier: {node.id!r}")
+            if isinstance(node, ast.UnaryOp):
+                op_v = _eval_math(node.operand)
+                if isinstance(node.op, ast.UAdd):
+                    return +op_v
+                if isinstance(node.op, ast.USub):
+                    return -op_v
+                raise ValueError(f"Disallowed unary op: {type(node.op).__name__}")
+            if isinstance(node, ast.BinOp):
+                lv, rv = _eval_math(node.left), _eval_math(node.right)
+                if isinstance(node.op, ast.Add):
+                    return lv + rv
+                if isinstance(node.op, ast.Sub):
+                    return lv - rv
+                if isinstance(node.op, ast.Mult):
+                    return lv * rv
+                if isinstance(node.op, ast.Div):
+                    return lv / rv
+                if isinstance(node.op, ast.Pow):
+                    if rv.is_number and abs(float(rv.evalf())) > 1000:
+                        raise ValueError("Exponent exceeds safe limit (1000).")
+                    return lv ** rv
+                if isinstance(node.op, ast.Mod):
+                    return lv % rv
+                raise ValueError(f"Disallowed binary op: {type(node.op).__name__}")
+            if isinstance(node, ast.Call):
+                if not isinstance(node.func, ast.Name) or node.func.id not in allowed_funcs or node.keywords:
+                    raise ValueError("Disallowed function call in sympy_calc.")
+                return allowed_funcs[node.func.id](*[_eval_math(a) for a in node.args])
+            raise ValueError(f"Disallowed AST node in sympy_calc: {type(node).__name__}")
+
+        expr = _eval_math(tree)
+        if solve_for:
+            sym = sp.Symbol(solve_for)
+            return str(sp.solve(expr, sym))
+        simplified = sp.simplify(expr)
+        if simplified.is_number:
+            if simplified.is_Integer:
+                return str(int(simplified))
+            return f"{simplified} (approx {float(simplified.evalf()):.10g})"
+        return str(simplified)
+
+    def _run_python_sandbox_bwrap(self, code: str) -> str:
+        import os as _os
+        import shutil as _shutil
+
+        if not isinstance(code, str):
+            return "SANDBOX_ERROR: code must be a string."
+        if "\x00" in code:
+            return "SANDBOX_ERROR: null bytes are not allowed in code."
+        bwrap_bin = _shutil.which("bwrap")
+        if not bwrap_bin:
+            return "SANDBOX_ERROR: bubblewrap (bwrap) is required for isolated execution."
+        cpu_soft = max(1, int(math.ceil(self.sandbox_timeout_sec)) + 1)
+        cpu_hard = cpu_soft + 1
+        py_bin = Path(sys.executable)
+        py_env = py_bin.parent.parent
+        uv_py_dir = Path.home() / ".local/share/uv/python"
+        with tempfile.TemporaryDirectory(prefix="armstrong_sbx_") as tmpdir:
+            runner_path = Path(tmpdir) / "_runner.py"
+            script_path = Path(tmpdir) / "verify.py"
+            stdout_path = Path(tmpdir) / "_stdout.log"
+            stderr_path = Path(tmpdir) / "_stderr.log"
+            runner_path.write_text(
+                SANDBOX_RUNNER_TEMPLATE.format(cpu_soft=cpu_soft, cpu_hard=cpu_hard),
+                encoding="utf-8",
+            )
+            script_path.write_text(code, encoding="utf-8")
+            cmd = [
+                bwrap_bin,
+                "--ro-bind", "/", "/",
+                "--tmpfs", "/home",
+                "--tmpfs", "/mnt",
+                "--tmpfs", "/tmp",
+                "--tmpfs", "/run",
+                "--proc", "/proc",
+                "--dev", "/dev",
+                "--ro-bind", str(py_env), str(py_env),
+            ]
+            if uv_py_dir.exists():
+                cmd.extend(["--ro-bind", str(uv_py_dir), str(uv_py_dir)])
+            cmd.extend([
+                "--bind", tmpdir, "/tmp/work",
+                "--chdir", "/tmp/work",
+                "--unshare-all",
+                "--die-with-parent",
+                "--clearenv",
+                "--setenv", "PATH", f"{py_env}/bin:/usr/bin:/bin",
+                "--setenv", "HOME", "/tmp/work",
+                "--setenv", "OPENBLAS_NUM_THREADS", "1",
+                "--setenv", "OMP_NUM_THREADS", "1",
+                "--setenv", "MPLBACKEND", "Agg",
+                "--setenv", "PYTHONIOENCODING", "utf-8",
+                str(py_bin), "-B", "/tmp/work/_runner.py", "/tmp/work/verify.py",
+            ])
+            with stdout_path.open("wb") as out_fh, stderr_path.open("wb") as err_fh:
+                proc = subprocess.Popen(cmd, stdout=out_fh, stderr=err_fh, start_new_session=True)
+                try:
+                    proc.wait(timeout=self.sandbox_timeout_sec)
+                except subprocess.TimeoutExpired:
+                    try:
+                        _os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    return f"SANDBOX_TIMEOUT: exceeded {self.sandbox_timeout_sec:.1f}s limit."
+
+            if proc.returncode == -signal.SIGXCPU:
+                return f"SANDBOX_TIMEOUT: exceeded CPU limit ({cpu_soft}s)."
+
+            def _read_bounded(p: Path) -> str:
+                size = p.stat().st_size if p.exists() else 0
+                with p.open("rb") as fh:
+                    raw = fh.read(SANDBOX_MAX_CAPTURE_BYTES)
+                txt = raw.decode("utf-8", errors="replace").strip()
+                if size > SANDBOX_MAX_CAPTURE_BYTES or len(txt) > SANDBOX_MAX_OUTPUT_CHARS:
+                    return txt[:SANDBOX_MAX_OUTPUT_CHARS] + "... [TRUNCATED]"
+                return txt
+
+            out = _read_bounded(stdout_path)
+            err = _read_bounded(stderr_path)
+            if proc.returncode != 0:
+                return f"SANDBOX_ERROR (exit={proc.returncode}): {err or out}"
+            return out if out else "SANDBOX_OK (no stdout)"
+
+    def _register_core_offload_tools(self) -> None:
         self.register(
             ToolSpec(
                 name="sympy_calc",
                 description="Evaluates exact arithmetic, symbolic algebra, calculus, or equation roots.",
-                fn=_sympy_calc,
+                fn=self._eval_sympy_calc_safe,
                 origin="builtin",
                 tags=["math", "GHOST_CALC"],
             )
         )
-
-        def _python_sandbox(code: str) -> str:
-            import os as _os
-
-            if not isinstance(code, str):
-                return "SANDBOX_ERROR: code must be a string."
-            if "\x00" in code:
-                return "SANDBOX_ERROR: null bytes are not allowed in code."
-            cpu_soft = max(1, int(math.ceil(self.sandbox_timeout_sec)) + 1)
-            cpu_hard = cpu_soft + 1
-            with tempfile.TemporaryDirectory(prefix="armstrong_sbx_") as tmpdir:
-                runner_path = Path(tmpdir) / "_runner.py"
-                script_path = Path(tmpdir) / "verify.py"
-                stdout_path = Path(tmpdir) / "_stdout.log"
-                stderr_path = Path(tmpdir) / "_stderr.log"
-                runner_path.write_text(
-                    SANDBOX_RUNNER_TEMPLATE.format(cpu_soft=cpu_soft, cpu_hard=cpu_hard),
-                    encoding="utf-8",
-                )
-                script_path.write_text(code, encoding="utf-8")
-                clean_env = {"PATH": "/usr/bin:/bin", "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
-                with stdout_path.open("wb") as out_fh, stderr_path.open("wb") as err_fh:
-                    proc = subprocess.Popen(
-                        [sys.executable, "-I", "-B", str(runner_path), str(script_path)],
-                        cwd=tmpdir,
-                        env=clean_env,
-                        stdout=out_fh,
-                        stderr=err_fh,
-                        start_new_session=True,
-                    )
-                    try:
-                        proc.wait(timeout=self.sandbox_timeout_sec)
-                    except subprocess.TimeoutExpired:
-                        try:
-                            _os.killpg(proc.pid, signal.SIGKILL)
-                        except OSError:
-                            proc.kill()
-                        try:
-                            proc.wait(timeout=1.0)
-                        except subprocess.TimeoutExpired:
-                            pass
-                        return f"SANDBOX_TIMEOUT: exceeded {self.sandbox_timeout_sec:.1f}s limit."
-
-                if proc.returncode == -signal.SIGXCPU:
-                    return f"SANDBOX_TIMEOUT: exceeded CPU limit ({cpu_soft}s)."
-
-                def _read_bounded(p: Path) -> str:
-                    size = p.stat().st_size if p.exists() else 0
-                    with p.open("rb") as fh:
-                        raw = fh.read(SANDBOX_MAX_CAPTURE_BYTES)
-                    txt = raw.decode("utf-8", errors="replace").strip()
-                    if size > SANDBOX_MAX_CAPTURE_BYTES or len(txt) > SANDBOX_MAX_OUTPUT_CHARS:
-                        return txt[:SANDBOX_MAX_OUTPUT_CHARS] + "... [TRUNCATED]"
-                    return txt
-
-                out = _read_bounded(stdout_path)
-                err = _read_bounded(stderr_path)
-                if proc.returncode != 0:
-                    return f"SANDBOX_ERROR (exit={proc.returncode}): {err or out}"
-                return out if out else "SANDBOX_OK (no stdout)"
-
         self.register(
             ToolSpec(
                 name="python_sandbox",
                 description="Runs isolated Python code with strict CPU/RAM/time limits to verify algorithms or math.",
-                fn=_python_sandbox,
+                fn=self._run_python_sandbox_bwrap,
                 origin="builtin",
                 tags=["code", "verification", "GHOST_CALC"],
             )

@@ -322,7 +322,7 @@ def build_brain_v1_obs_mask(
       - ``0`` on every token overlapping any ``<obs ...>...</obs>`` span (and any right padding),
       - ``1`` on every cortex/policy token.
     """
-    from armstrong.experimental.cognitive_grammar import build_obs_token_mask
+    from armstrong.subcortical.thalamus_gate import build_obs_token_mask
 
     is_tensor = isinstance(token_id_batches, torch.Tensor)
     if is_tensor:
@@ -490,24 +490,35 @@ class TreeGrpoLoss(nn.Module):
         denom = effective_mask.to(dtype=dtype).sum().clamp_min(1.0)
         policy_loss = masked_policy_loss.sum() / denom
 
-        # Unclamped smooth KL penalty against reference policy (Audit Issue 4.9):
+        # Unclamped smooth C^2 convex KL penalty against reference policy (Audit Issue 4.9):
         # Never flat-clamps log_ref_minus_cur at +-20 (which killed restoring gradients on diverged tokens!).
-        # For d <= 12.0: exact Schulman k3 = exp(d) - d - 1 (already finite and strictly convex for all d < 0).
-        # For d > 12.0: finite C^1 linear-quadratic continuation preserving strong non-zero restoring gradient.
+        # For d <= d_cap: exact Schulman k3(d) = exp(d) - d - 1 (convex, finite for all d <= d_cap).
+        # For d > d_cap: exact second-order Taylor continuation at d_cap so value, first derivative
+        # (exp(d_cap) - 1 + exp(d_cap)*(d - d_cap)), and second derivative (exp(d_cap)) are continuous
+        # and strictly non-decreasing everywhere — never dropping slope at d_cap.
         raw_d = safe_ref_log_probs - safe_log_probs
         d_cap = 12.0
+        exp_cap = math.exp(d_cap)
         excess = (raw_d - d_cap).clamp_min(0.0)
         d_exp = torch.minimum(raw_d, torch.full_like(raw_d, d_cap))
-        per_token_kl = (torch.exp(d_exp) - d_exp - 1.0) + (100.0 * excess + 0.5 * excess.pow(2))
+        per_token_kl = (
+            (torch.exp(d_exp) - d_exp - 1.0)
+            + (exp_cap - 1.0) * excess
+            + 0.5 * exp_cap * excess.pow(2)
+        )
         masked_kl = torch.where(effective_mask, per_token_kl, zero)
         kl_loss = masked_kl.sum() / denom
 
-        # Approx KL against old rollout policy (k3 estimator with smooth overflow tail)
+        # Approx KL against old rollout policy (k3 estimator with matching C^2 convex tail)
         with torch.no_grad():
             raw_old_d = safe_old_log_probs - safe_log_probs
             old_excess = (raw_old_d - d_cap).clamp_min(0.0)
             old_d_exp = torch.minimum(raw_old_d, torch.full_like(raw_old_d, d_cap))
-            per_token_approx_kl = (torch.exp(old_d_exp) - old_d_exp - 1.0) + (100.0 * old_excess + 0.5 * old_excess.pow(2))
+            per_token_approx_kl = (
+                (torch.exp(old_d_exp) - old_d_exp - 1.0)
+                + (exp_cap - 1.0) * old_excess
+                + 0.5 * exp_cap * old_excess.pow(2)
+            )
             approx_kl = torch.where(effective_mask, per_token_approx_kl, zero).sum() / denom
             clipped = ((ratio - 1.0).abs() > self.clip_eps).to(dtype=dtype)
             clip_fraction = torch.where(effective_mask, clipped, zero).sum() / denom

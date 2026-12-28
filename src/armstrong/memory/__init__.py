@@ -4,7 +4,6 @@ import importlib
 from typing import Any, Dict, Tuple
 
 _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
-    "TitansSurpriseMemory": (".titans_adapter", "TitansSurpriseMemory"),
     "HippoRagMemory": (".hipporag_graph", "HippoRagMemory"),
     "KnowledgeTriple": (".hipporag_graph", "KnowledgeTriple"),
 }

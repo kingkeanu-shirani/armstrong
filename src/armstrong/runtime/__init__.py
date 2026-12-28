@@ -10,7 +10,6 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "passive_moe_prefill_skip": (".live_decoder", "passive_moe_prefill_skip"),
     "ArmstrongBrainOrchestrator": (".orchestrator", "ArmstrongBrainOrchestrator"),
     "CognitiveTurnTrace": (".orchestrator", "CognitiveTurnTrace"),
-    "build_omega_solver_hooks": (".orchestrator", "build_omega_solver_hooks"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())

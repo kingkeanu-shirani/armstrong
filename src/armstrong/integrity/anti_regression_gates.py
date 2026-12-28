@@ -779,7 +779,7 @@ def _const_num(node: ast.AST) -> Optional[float]:
 def scan_anti_fabrication_ast(
     roots: Sequence[Path | str],
     *,
-    exclude_substrings: Sequence[str] = ("src/armstrong/integrity/", "src/armstrong/experimental/", "__pycache__"),
+    exclude_substrings: Sequence[str] = ("src/armstrong/integrity/", "__pycache__"),
 ) -> List[AstFirewallFinding]:
     """Scan active production Python trees for banned synthetic/fabrication/clamp patterns."""
     findings: List[AstFirewallFinding] = []

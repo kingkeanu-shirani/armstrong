@@ -1,12 +1,9 @@
 {
   "files": {
     "src/armstrong/eval_harness.py": "3cbf14fc0ab673227155dfb5d6ef7c6129c8a30df32830ff6e0e7172f5a6f2f0",
-    "src/armstrong/rsi/agi_gauntlet.py": "5ea406706ff8c9495dee62c72cef96946593f644fed2a3cc61e84333df0cd3ed",
-    "src/armstrong/rsi/external_benchmark_vault.py": "ca4da143109a9ddfd281e1d06aaa71dd54c64848aa7ee440970190c2ede5da49",
-    "src/armstrong/rsi/public_agi_benchmarks.py": "acadfd8f7a2d7401e516506b0258f230ba20d231b4432175708e1a71d8b0ecd5",
-    "src/armstrong/rsi/ring0_evaluator.py": "5a68c4fd1c1a6a55943288c3182ef1ea5cc4bb8f0f32652a360cc8e9734a4ea3",
-    "tests/test_ring0_integrity.py": "da52976144cacb4ee6426a080cd5803eeb9a85e6ee2e725ec5c15f23218f654f"
+    "src/armstrong/rsi/ring0_evaluator.py": "e6f705666d2303b1efb447ac68dc3a51b63a0950a9b456dc81a660fcdb5e8289",
+    "tests/test_ring0_integrity.py": "a03e946ff641c0d286d399c23b937df3d8cef7147616e6607d0d560f9984e19b"
   },
-  "manifest_sha256": "e32b548a45137da74599bde75cb262db07678c1744a8da18a73d9af3f8162e8f",
+  "manifest_sha256": "75229e85d1528324ef28607b8fdc5cc771a9e9e0c07aae646404772112b82006",
   "schema": "armstrong_ring0_manifest_v1"
 }

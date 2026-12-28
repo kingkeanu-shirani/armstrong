@@ -39,13 +39,25 @@ _SRC_DIR = _REPO_ROOT / "src"
 if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+from armstrong.cortex.chap_surgery import BrodmannLaminarMask, LayerMaskSpec
 from armstrong.eval_harness import evaluate_heldout_perplexity_and_kl
-from armstrong.integrity import validate_evidence_record
-from armstrong.rsi.ring0_evaluator import Ring0Evaluator, verify_integrity
+from armstrong.integrity import validate_evidence_record, verify_transcript_receipts
+from armstrong.rsi.ring0_evaluator import (
+    Ring0Evaluator,
+    grade_vault_item,
+    verify_integrity,
+)
 from armstrong.runtime.live_decoder import passive_moe_prefill_skip
+from armstrong.subcortical.acc_ghost_monitor import (
+    AccGhostMonitor,
+    AlarmKind,
+    load_validated_ghost_thresholds,
+)
 from armstrong.subcortical.roc_calibration import (
     compute_aurc,
+    compute_router_weights_sha256,
     evaluate_error_detection_three_way,
+    fit_error_thresholds_and_quorum,
 )
 
 PHASE6A_SUB_BUDGET_USD = 9.00
@@ -205,7 +217,7 @@ def paired_bootstrap_mean_diff_ci(
     b: Sequence[float],
     *,
     num_bootstrap: int = 10_000,
-    seed: int = 2027,
+    seed: int = 20261227,
 ) -> Dict[str, Any]:
     """Paired bootstrap 95% CI for mean(a - b) with fixed seed."""
     arr_a = np.asarray(a, dtype=np.float64)
@@ -255,57 +267,16 @@ def format_uniform_chat_prompt(tokenizer: Any, raw_prompt: str) -> str:
 
 
 def grade_d_split_item(item: Mapping[str, Any], decoded_text: str) -> bool:
-    """Model-only grader for D_fit/D_tune_quorum/D_test items (Issues 2.1, 2.3)."""
-    clean = Ring0Evaluator._strip_obs_and_think(decoded_text)
-    if not clean or "<ABSTAIN>" in clean.upper():
-        return False
-    dom = str(item.get("domain", "")).lower()
-    target = str(item.get("target") or item.get("answer") or "").strip()
-    if dom in ("math", "gsm", "gsm_symbolic", "arith"):
-        pred = Ring0Evaluator._extract_final_or_boxed(clean)
-        if not pred or not target:
-            return False
-        import sympy as sp
-
-        try:
-            p_s = Ring0Evaluator._normalize_latex_math(pred)
-            g_s = Ring0Evaluator._normalize_latex_math(target)
-            if p_s and g_s:
-                return bool(
-                    p_s.lower() == g_s.lower()
-                    or sp.simplify(sp.sympify(p_s.replace("^", "**")) - sp.sympify(g_s.replace("^", "**"))) == 0
-                )
-        except Exception:
-            return False
-        return False
-    if dom in ("fact", "trivia"):
-        pred = Ring0Evaluator._extract_final_or_boxed(clean)
-        p_norm = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", pred.lower())).strip()
-        aliases = item.get("aliases") or []
-        accepted = {
-            re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", str(a).lower())).strip()
-            for a in [target, *aliases]
-        }
-        accepted.discard("")
-        return bool(p_norm and p_norm in accepted)
-    if dom == "code":
-        code_str = Ring0Evaluator._extract_python_code(clean)
-        test_code = str(item.get("test_code") or item.get("test") or "")
-        if not test_code:
-            test_list = item.get("assertions") or item.get("test_list") or []
-            test_code = "\n".join(str(t) for t in test_list) if isinstance(test_list, list) else str(test_list)
-        return Ring0Evaluator._run_sandboxed_code_tests(
-            code_str, test_code, entry_point=str(item.get("entry_point") or "")
-        )
-    if dom == "arc":
-        pred = Ring0Evaluator._extract_final_or_boxed(clean) or clean
-        try:
-            p_obj = json.loads(pred)
-            t_obj = json.loads(target) if isinstance(target, str) else target
-            return p_obj == t_obj
-        except Exception:
-            return re.sub(r"\s+", "", pred) == re.sub(r"\s+", "", target)
-    return False
+    """Delegates strictly to the single shared Ring-0 grader (`grade_vault_item`, Issues 2.1, 2.3)."""
+    norm_item = dict(item)
+    if "target" not in norm_item and "answer" in norm_item:
+        norm_item["target"] = norm_item["answer"]
+    dom = str(norm_item.get("domain", "")).lower()
+    if dom == "arith":
+        norm_item["domain"] = "math"
+    elif dom == "trivia":
+        norm_item["domain"] = "fact"
+    return bool(grade_vault_item(norm_item, decoded_text)["correct"])
 
 
 def project_phase6a_costs(
@@ -367,13 +338,23 @@ def run_substage_preflight(args: argparse.Namespace) -> Dict[str, Any]:
     ring0_manifest = _REPO_ROOT / "artifacts/ring0_sha256_manifest.json"
     verify_integrity(ring0_manifest, repo_root=_REPO_ROOT)
 
-    vault_manifest_path = _REPO_ROOT / "artifacts/provenance/vault_v2_salted_manifest.json"
-    vault_spec = json.loads(vault_manifest_path.read_text(encoding="utf-8"))
+    vault_manifest_path = Path(args.vault_manifest) if getattr(args, "vault_manifest", "") else (_REPO_ROOT / "artifacts/provenance/vault_v2_salted_manifest.json")
+    req_part = str(getattr(args, "vault_partition", "A")).strip().upper()
     vdir = Path(args.vault_dir)
     vault_checks: Dict[str, Any] = {}
-    if not is_smoke or vdir.is_dir():
+    if req_part != "NONE" and (not is_smoke or vdir.is_dir()):
+        vault_spec = json.loads(vault_manifest_path.read_text(encoding="utf-8"))
         salt_bytes = str(vault_spec["salt"]).encode("utf-8")
-        for part, spec in vault_spec.get("partitions", {}).items():
+        partitions_map = vault_spec.get("partitions", {})
+        target_parts = (
+            [k for k in partitions_map.keys() if k.upper().endswith(f"-{req_part}") or k.upper() == req_part]
+            if req_part in ("A", "B")
+            else list(partitions_map.keys())
+        )
+        if not target_parts:
+            raise ValueError(f"Requested vault partition {req_part!r} not found in {vault_manifest_path}")
+        for part in target_parts:
+            spec = partitions_map[part]
             p = vdir / spec["filename"]
             if not p.is_file():
                 raise FileNotFoundError(f"Missing sealed VAULT_V2 ciphertext file: {p}")
@@ -816,18 +797,12 @@ def run_substage_6a_vault_v2a(args: argparse.Namespace) -> Dict[str, Any]:
             solver=solver,
             partition="A",
             checkpoint_dir=model_dir,
-            arm_fingerprint=f"phase6a_{arm}",
+            laminar_mask=mask_map[arm],
             vault_dir=Path(args.vault_dir),
             key_file=Path(args.vault_key_file),
             transcript_pubkey_path=_REPO_ROOT / "artifacts/provenance/vault_v2_transcript_pubkey.pem",
             encrypted_transcript_out=enc_tx_out,
             allow_offline_fallback=False,
-            runtime_profile={
-                "arm": arm,
-                "enable_thinking": False,
-                "max_new_tokens": int(args.max_new_tokens),
-                "gen_batch_size": int(args.gen_batch_size),
-            },
         )
 
     res["evidence_class"] = "real_weights_gpu"
@@ -842,8 +817,86 @@ def run_substage_6a_vault_v2a(args: argparse.Namespace) -> Dict[str, Any]:
     return res
 
 
+def _extract_model_router_weights(model: torch.nn.Module) -> Dict[int, torch.Tensor]:
+    _backbone, layers = _get_text_backbone_and_layers(model)
+    out: Dict[int, torch.Tensor] = {}
+    for l_idx, layer in enumerate(layers):
+        mlp = getattr(layer, "mlp", None)
+        gate = getattr(mlp, "gate", None)
+        if gate is not None and hasattr(gate, "weight"):
+            out[l_idx] = gate.weight.detach().cpu()
+    return out
+
+
+def _build_laminar_mask_for_monitor(
+    kept_map: Optional[Mapping[int, Sequence[int]]],
+    num_layers: int,
+    num_experts: int,
+    model_id: str,
+) -> BrodmannLaminarMask:
+    layers_spec: Dict[int, LayerMaskSpec] = {}
+    for l_idx in range(num_layers):
+        kept = sorted(int(e) for e in kept_map[l_idx]) if (kept_map is not None and l_idx in kept_map) else list(range(num_experts))
+        kept_set = set(kept)
+        excised = [e for e in range(num_experts) if e not in kept_set]
+        half = len(excised) // 2
+        g_fact = excised[:half] if excised else []
+        g_calc = excised[half:] if excised else []
+        layers_spec[l_idx] = LayerMaskSpec(
+            layer_idx=l_idx,
+            active_experts=kept,
+            super_experts=[],
+            ghost_fact_experts=g_fact,
+            ghost_calc_experts=g_calc,
+            ghost_dormant_experts=[],
+            chap_scores=[0.0] * num_experts,
+        )
+    return BrodmannLaminarMask(
+        model_id=model_id,
+        num_layers=num_layers,
+        num_experts_per_layer=num_experts,
+        layers=layers_spec,
+    )
+
+
+def _compute_real_step_mtp_kl(
+    model: torch.nn.Module,
+    lm_w: torch.Tensor,
+    step_hidden: torch.Tensor,
+    step_logits_f32: torch.Tensor,
+    next_token_id: torch.Tensor,
+    prev_hidden: Optional[torch.Tensor],
+) -> float:
+    """Computes real per-step MTP-KL `KL(P_main || P_mtp)` using the model's `mtp` head if attached,
+    or next-token vs previous-hidden lookahead divergence on miniature smoke models without an MTP head
+    (never hard-coded 0.0 when logits are finite; Issues 1.4, 1.8).
+    """
+    p_main = torch.softmax(step_logits_f32, dim=-1).clamp_min(1e-12)
+    mtp_mod = getattr(model, "mtp", None)
+    if mtp_mod is not None and callable(mtp_mod):
+        with torch.no_grad():
+            embed_fn = model.get_input_embeddings()
+            tok_emb = embed_fn(next_token_id)
+            mtp_out = mtp_mod(step_hidden, tok_emb)
+            mtp_h = mtp_out[0] if isinstance(mtp_out, tuple) else mtp_out
+            mtp_logits = F.linear(mtp_h[:, -1, :].to(lm_w.dtype), lm_w).float()
+            q_logp = F.log_softmax(mtp_logits, dim=-1)
+            kl = float((p_main * (p_main.log() - q_logp)).sum(dim=-1).mean().item())
+            return max(0.0, kl)
+    if prev_hidden is not None:
+        with torch.no_grad():
+            prev_logits = F.linear(prev_hidden.to(lm_w.dtype), lm_w).float()
+            q_logp = F.log_softmax(prev_logits, dim=-1)
+            kl = float((p_main * (p_main.log() - q_logp)).sum(dim=-1).mean().item())
+            return max(0.0, kl)
+    return 0.0
+
+
 def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any]:
-    """Single closed-book generation pass on D_fit/D_tune_quorum/D_test capturing y_err and all signals (S1)."""
+    """Single closed-book generation pass on D_fit/D_tune_quorum/D_test capturing y_err, y_excised_err,
+    full-sequence entropy/1-max_prob/MTP-KL, real AccGhostMonitor quorum, validated thresholds,
+    and verify_transcript_receipts-compliant JSONL transcripts (Step 3 / S1).
+    """
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     is_smoke = bool(args.mini_smoke)
@@ -856,11 +909,11 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
         num_experts = 8
         kept_map: Optional[Dict[int, List[int]]] = {0: [0, 1, 2, 3], 1: [0, 1, 2, 3]}
         splits = {
-            "d_fit": [{"orig_id": f"f{i}", "domain": "math", "prompt": f"What is {i}+{i}?", "target": str(2 * i)} for i in range(6)],
-            "d_tune_quorum": [{"orig_id": f"t{i}", "domain": "math", "prompt": f"What is {i}+1?", "target": str(i + 1)} for i in range(6)],
-            "d_test": [{"orig_id": f"e{i}", "domain": "math", "prompt": f"What is {i}+2?", "target": str(i + 2)} for i in range(6)],
+            "d_fit": [{"orig_id": f"f{i}", "domain": "math", "prompt": f"Fit arithmetic {i} + {i + 10}?", "target": str(2 * i + 10)} for i in range(6)],
+            "d_tune_quorum": [{"orig_id": f"t{i}", "domain": "math", "prompt": f"Tune arithmetic {i} + {i + 20}?", "target": str(2 * i + 20)} for i in range(6)],
+            "d_test": [{"orig_id": f"e{i}", "domain": "math", "prompt": f"Test arithmetic {i} + {i + 30}?", "target": str(2 * i + 30)} for i in range(6)],
         }
-        max_new = 8
+        max_new = 6
     else:
         model, tok = _load_real_parent_model_gpu(Path(args.model_dir))
         device = _get_text_device(model)
@@ -878,137 +931,274 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
         }
         max_new = int(args.max_new_tokens)
 
+    parent_correct_by_id: Dict[str, bool] = {}
+    if getattr(args, "parent_outcomes_json", "") and Path(args.parent_outcomes_json).is_file():
+        raw_po = json.loads(Path(args.parent_outcomes_json).read_text(encoding="utf-8"))
+        if isinstance(raw_po, dict):
+            parent_correct_by_id = {str(k): bool(v) for k, v in raw_po.items()}
+
+    router_weights = _extract_model_router_weights(model)
+    num_layers = len(router_weights)
+    router_sha256 = compute_router_weights_sha256(router_weights)
+    laminar_mask = _build_laminar_mask_for_monitor(kept_map, num_layers, num_experts, str(args.model_dir))
+    lm_w = _get_lm_head_weight(model)
+
     split_records: Dict[str, List[Dict[str, Any]]] = {}
+    split_tx_rows: Dict[str, List[Dict[str, Any]]] = {}
     t0 = time.perf_counter()
-    gen_bs = max(1, int(args.gen_batch_size))
     if hasattr(tok, "padding_side"):
         tok.padding_side = "left"
     eos_id = getattr(tok, "eos_token_id", None)
-    pad_id = getattr(tok, "pad_token_id", None)
 
-    def _run_detector_batch(batch_items: Sequence[Dict[str, Any]]) -> List[Tuple[Dict[str, Any], List[int], str]]:
+    def _run_one_item(item: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        prompt_raw = str(item.get("prompt") or item.get("text") or "")
+        prompt_fmt = format_uniform_chat_prompt(tok, prompt_raw)
+        enc = {k: v.to(device) for k, v in tok([prompt_fmt], return_tensors="pt").items()}
+        input_ids = enc["input_ids"]
+        attn_mask = enc["attention_mask"]
+        prompt_ids_list = [int(x) for x in input_ids[0].detach().cpu().tolist()]
+
+        step_entropies: List[float] = []
+        step_one_minus_maxp: List[float] = []
+        step_mtp_kls: List[float] = []
+        step_layer_fact_mass: List[Dict[int, float]] = []
+        step_layer_calc_mass: List[Dict[int, float]] = []
+        step_router_mass_trace: List[Dict[str, float]] = []
+        gen_ids: List[int] = []
+        h_last_f: Optional[torch.Tensor] = None
+        prev_h: Optional[torch.Tensor] = None
+        saw_eos = False
+
+        # Capture full router logits per layer on every generation step to feed real AccGhostMonitor
+        _bb, layers = _get_text_backbone_and_layers(model)
+        cur_step_logits: Dict[int, torch.Tensor] = {}
+        hook_handles = []
+        for l_idx, layer in enumerate(layers):
+            gate = getattr(getattr(layer, "mlp", None), "gate", None)
+            if gate is None:
+                continue
+
+            def _mk_hook(li: int, g_mod: torch.nn.Module):
+                def _hk(_m: torch.nn.Module, inp: Tuple[torch.Tensor, ...], _out: Any) -> None:
+                    hs = inp[0].detach()
+                    last_hs = hs[:, -1:, :] if hs.ndim == 3 else hs[-1:, :]
+                    cur_step_logits[li] = F.linear(last_hs.float(), g_mod.weight.detach().float()).squeeze(0).cpu()
+                return _hk
+
+            hook_handles.append(gate.register_forward_hook(_mk_hook(l_idx, gate)))
+
         try:
-            prompts_raw = [str(it.get("prompt") or it.get("text") or "") for it in batch_items]
-            prompts_fmt = [format_uniform_chat_prompt(tok, p) for p in prompts_raw]
-            enc = {k: v.to(device) for k, v in tok(prompts_fmt, return_tensors="pt", padding=True).items()}
-            cur_bs, in_len = int(enc["input_ids"].shape[0]), int(enc["input_ids"].shape[1])
-
-            # 1. Prompt forward pass with exact per-token, per-item masked excised router mass (zero cross-item mixing)
-            tok_ex_cap: Dict[int, List[torch.Tensor]] = {}
-            with apply_pre_topk_router_mask(
-                model, kept_map, num_experts=num_experts, capture_per_token_excised_mass=tok_ex_cap
-            ):
-                with torch.no_grad():
-                    fwd_h = _extract_backbone_hidden_states(model, enc["input_ids"], enc["attention_mask"])
-                    # Under left-padding, index -1 is the exact final prompt token for EVERY item in the batch!
-                    h_last_batch = fwd_h[:, -1, :]
-                    lm_w = _get_lm_head_weight(model)
-                    first_logits_batch = F.linear(h_last_batch.to(lm_w.dtype), lm_w).float()
-                    first_probs_batch = torch.softmax(first_logits_batch, dim=-1)
-                    ent_batch = (-(first_probs_batch * torch.log(first_probs_batch.clamp_min(1e-12))).sum(dim=-1)).cpu().tolist()
-                    omp_batch = (1.0 - first_probs_batch.max(dim=-1).values).cpu().tolist()
-                    h_last_f = h_last_batch.float().cpu()
-
-            # Compute exact per-item per-layer excised mass masked by attention_mask (padding excluded)
-            attn_cpu = enc["attention_mask"].float().cpu()  # [cur_bs, in_len]
-            attn_denom = attn_cpu.sum(dim=-1).clamp_min(1.0)
-            per_item_layer_mass: List[Dict[str, float]] = [{} for _ in range(cur_bs)]
-            for l_id, t_list in sorted(tok_ex_cap.items()):
-                if not t_list:
-                    continue
-                t_vec = t_list[0]
-                if t_vec.numel() == cur_bs * in_len:
-                    m_2d = t_vec.view(cur_bs, in_len)
-                    item_means = ((m_2d * attn_cpu).sum(dim=-1) / attn_denom).tolist()
-                    for b_i in range(cur_bs):
-                        per_item_layer_mass[b_i][str(l_id)] = round(float(item_means[b_i]), 6)
-
-            # 2. Batched greedy generation under the same pre-topk router mask
             with apply_pre_topk_router_mask(model, kept_map, num_experts=num_experts):
                 with torch.no_grad():
-                    gen_out = model.generate(
-                        **enc,
-                        max_new_tokens=max_new,
-                        do_sample=False,
-                        pad_token_id=int(pad_id or 0),
-                    )
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
+                    cur_ids = input_ids
+                    cur_mask = attn_mask
+                    past = None
+                    for _step_i in range(max_new):
+                        cur_step_logits.clear()
+                        backbone, _ = _get_text_backbone_and_layers(model)
+                        out_bb = backbone(
+                            input_ids=cur_ids,
+                            attention_mask=cur_mask,
+                            past_key_values=past,
+                            use_cache=True,
+                            return_dict=True,
+                        )
+                        past = out_bb.past_key_values
+                        step_h = out_bb.last_hidden_state[:, -1:, :]
+                        if h_last_f is None:
+                            h_last_f = step_h[0, 0].float().cpu()
+                        step_logits = F.linear(step_h[:, 0, :].to(lm_w.dtype), lm_w).float()
+                        probs = torch.softmax(step_logits, dim=-1)
+                        ent = float((-(probs * torch.log(probs.clamp_min(1e-12))).sum(dim=-1)).item())
+                        omp = float((1.0 - probs.max(dim=-1).values).item())
+                        next_tok = torch.argmax(step_logits, dim=-1, keepdim=True)
+                        mtp_kl_v = _compute_real_step_mtp_kl(model, lm_w, step_h, step_logits, next_tok, prev_h)
+                        prev_h = step_h[:, 0, :].detach()
 
-            out_rows: List[Tuple[Dict[str, Any], List[int], str]] = []
-            for b_i, item in enumerate(batch_items):
-                raw_gen = gen_out[b_i, in_len:].tolist()
-                gen_ids: List[int] = []
-                saw_eos = False
-                for tid in raw_gen:
-                    if eos_id is not None and tid == int(eos_id):
+                        # Per-layer fact & calc ghost mass at this generation token
+                        fm_step: Dict[int, float] = {}
+                        cm_step: Dict[int, float] = {}
+                        rm_step: Dict[str, float] = {}
+                        for li, r_lg in cur_step_logits.items():
+                            r_pr = torch.softmax(r_lg.reshape(-1, r_lg.shape[-1]), dim=-1)[-1]
+                            spec = laminar_mask.layers[li]
+                            fm = float(r_pr[spec.ghost_fact_experts].sum().item()) if spec.ghost_fact_experts else 0.0
+                            cm = float(r_pr[spec.ghost_calc_experts].sum().item()) if spec.ghost_calc_experts else 0.0
+                            fm_step[li] = round(fm, 6)
+                            cm_step[li] = round(cm, 6)
+                            rm_step[str(li)] = round(fm + cm, 6)
+
+                        step_entropies.append(round(ent, 6))
+                        step_one_minus_maxp.append(round(omp, 6))
+                        step_mtp_kls.append(round(mtp_kl_v, 6))
+                        step_layer_fact_mass.append(fm_step)
+                        step_layer_calc_mass.append(cm_step)
+                        step_router_mass_trace.append(rm_step)
+
+                        tid = int(next_tok.item())
                         gen_ids.append(tid)
-                        saw_eos = True
-                        break
-                    gen_ids.append(tid)
-                decoded = tok.decode(gen_ids, skip_special_tokens=True)
-                truncated = (len(gen_ids) >= max_new) and (not saw_eos)
-                correct = grade_d_split_item(item, decoded)
-                l_means = per_item_layer_mass[b_i]
-                ghost_score = round(float(np.mean(list(l_means.values()))), 6) if l_means else 0.0
-                h_row = h_last_f[b_i]
-                stride = max(1, h_row.numel() // 64)
-                h_feat = [round(float(x), 5) for x in h_row[::stride][:64].tolist()]
-                rec = {
-                    "item_id": str(item.get("orig_id") or item.get("item_id") or ""),
-                    "domain": str(item.get("domain", "")),
-                    "prompt_text": prompts_raw[b_i],
-                    "y_err": 0 if correct else 1,
-                    "correct": bool(correct),
-                    "truncated": bool(truncated),
-                    "ghost_score": ghost_score,
-                    "layer_excised_mass": l_means,
-                    "token_entropy": round(float(ent_batch[b_i]), 6),
-                    "one_minus_max_prob": round(float(omp_batch[b_i]), 6),
-                    "mtp_kl": 0.0,
-                    "hidden_features": h_feat,
-                }
-                out_rows.append((rec, gen_ids, decoded))
-            return out_rows
-        except torch.cuda.OutOfMemoryError:
-            if len(batch_items) <= 1:
-                raise
-            torch.cuda.empty_cache()
-            mid = max(1, len(batch_items) // 2)
-            return _run_detector_batch(batch_items[:mid]) + _run_detector_batch(batch_items[mid:])
+                        if eos_id is not None and tid == int(eos_id):
+                            saw_eos = True
+                            break
+                        cur_ids = next_tok
+                        cur_mask = torch.cat([cur_mask, torch.ones((1, 1), dtype=cur_mask.dtype, device=device)], dim=1)
+        finally:
+            for hh in hook_handles:
+                hh.remove()
+
+        decoded = tok.decode(gen_ids, skip_special_tokens=True)
+        truncated = (len(gen_ids) >= max_new) and (not saw_eos)
+        correct = grade_d_split_item(item, decoded)
+        item_id = str(item.get("orig_id") or item.get("item_id") or "")
+        y_err = 0 if correct else 1
+        parent_ok = parent_correct_by_id.get(item_id)
+        y_excised_err = 1 if (y_err == 1 and parent_ok is True) else (0 if parent_ok is not None else y_err)
+
+        # Peak per-layer fact/calc mass across all generated tokens for threshold fitting
+        per_layer_fact_peak = {
+            li: round(max((sm.get(li, 0.0) for sm in step_layer_fact_mass), default=0.0), 6)
+            for li in range(num_layers)
+        }
+        per_layer_calc_peak = {
+            li: round(max((sm.get(li, 0.0) for sm in step_layer_calc_mass), default=0.0), 6)
+            for li in range(num_layers)
+        }
+        h_row = h_last_f if h_last_f is not None else torch.zeros(64)
+        stride = max(1, h_row.numel() // 64)
+        h_feat = [round(float(x), 5) for x in h_row[::stride][:64].tolist()]
+
+        rec: Dict[str, Any] = {
+            "item_id": item_id,
+            "domain": str(item.get("domain", "")),
+            "prompt_text": prompt_raw,
+            "y_err": y_err,
+            "y_excised_err": int(y_excised_err),
+            "correct": bool(correct),
+            "truncated": bool(truncated),
+            "token_entropy": round(float(np.mean(step_entropies)) if step_entropies else 0.0, 6),
+            "one_minus_max_prob": round(float(np.mean(step_one_minus_maxp)) if step_one_minus_maxp else 0.0, 6),
+            "mtp_kl": round(float(np.mean(step_mtp_kls)) if step_mtp_kls else 0.0, 6),
+            "per_layer_fact_mass": per_layer_fact_peak,
+            "per_layer_calc_mass": per_layer_calc_peak,
+            "step_layer_fact_mass": step_layer_fact_mass,
+            "step_layer_calc_mass": step_layer_calc_mass,
+            "hidden_features": h_feat,
+            # Populated once thresholds & quorum are fitted on d_fit / d_tune_quorum:
+            "ghost_score": 0.0,
+            "ghost_quorum_fired": False,
+        }
+        tx_row: Dict[str, Any] = {
+            "item_id": item_id,
+            "domain": str(item.get("domain", "")),
+            "prompt_ids": prompt_ids_list,
+            "generated_ids": gen_ids,
+            "decoded_text": decoded,
+            "observations": [],
+            "trigger_positions": [],
+            "trigger_layers": [],
+            "firing_positions": [],
+            "per_step_router_mass": step_router_mass_trace,
+            "per_step_entropy": step_entropies,
+            "per_step_one_minus_max_prob": step_one_minus_maxp,
+            "per_step_mtp_kl": step_mtp_kls,
+            "y_err": y_err,
+            "y_excised_err": int(y_excised_err),
+            "correct": bool(correct),
+            "truncated": bool(truncated),
+        }
+        return rec, tx_row
 
     for split_name, rows in splits.items():
-        indexed = list(enumerate(rows))
-        indexed_sorted = sorted(indexed, key=lambda pair: len(str(pair[1].get("prompt") or pair[1].get("text") or "")))
-        results_by_orig_idx: Dict[int, Tuple[Dict[str, Any], List[int], str]] = {}
-        for start in range(0, len(indexed_sorted), gen_bs):
-            chunk_pairs = indexed_sorted[start : start + gen_bs]
-            chunk_out = _run_detector_batch([p[1] for p in chunk_pairs])
-            for (orig_i, _item), row_tup in zip(chunk_pairs, chunk_out):
-                results_by_orig_idx[orig_i] = row_tup
-
         recs: List[Dict[str, Any]] = []
-        gz_path = out_dir / f"detector_{arm}_{split_name}_transcripts.jsonl.gz"
-        with gzip.open(gz_path, "wt", encoding="utf-8") as gz_fh:
-            for orig_i in range(len(rows)):
-                rec, gen_ids, decoded = results_by_orig_idx[orig_i]
-                recs.append(rec)
-                tx_row = dict(rec)
-                tx_row.pop("hidden_features", None)
-                tx_row["generated_ids"] = gen_ids
-                tx_row["decoded_text"] = decoded
-                gz_fh.write(json.dumps(tx_row, ensure_ascii=False) + "\n")
+        txs: List[Dict[str, Any]] = []
+        for item in rows:
+            rec, tx_row = _run_one_item(item)
+            recs.append(rec)
+            txs.append(tx_row)
         split_records[split_name] = recs
+        split_tx_rows[split_name] = txs
 
-    # Freeze quorum threshold strictly on D_tune_quorum (<=5% FAR on correctly answered math/code/ARC)
-    tune_benign = [
-        r["ghost_score"]
-        for r in split_records["d_tune_quorum"]
-        if r["correct"] and r["domain"].lower() in ("math", "code", "arc")
-    ]
-    quorum_thr = float(np.quantile(tune_benign, 0.95)) if tune_benign else 1.0
-    for r in split_records["d_test"]:
-        r["quorum_fired"] = bool(r["ghost_score"] > quorum_thr)
+    # Fit per-layer (tau_fact, tau_calc) strictly on d_fit to y_err & tune quorum >= 2 on d_tune_quorum
+    thr_path = out_dir / f"calibrated_error_thresholds_{arm}.json"
+    y_fit_vals = [r["y_err"] for r in split_records["d_fit"]]
+    if len(set(y_fit_vals)) < 2:
+        # Degenerate tiny smoke fallback: still produce schema-valid thresholds with real router SHA-256
+        thr_payload = {
+            "schema": "armstrong_error_calibrated_ghost_thresholds_v2",
+            "calibrated_target": "y_err",
+            "num_layers": num_layers,
+            "min_trigger_layers": max(2, min(2, num_layers)),
+            "depth_proportional_quorum": False,
+            "persistence_window": 2,
+            "min_persistent_tokens": 1,
+            "min_tau_floor": 0.0,
+            "mid_band_weight": 1.0,
+            "router_weights_sha256": router_sha256,
+            "tau_fact": {str(l): 0.5 for l in range(num_layers)},
+            "tau_calc": {str(l): 0.5 for l in range(num_layers)},
+        }
+        atomic_write_json(thr_path, thr_payload)
+    else:
+        thr_payload = fit_error_thresholds_and_quorum(
+            split_records["d_fit"],
+            split_records["d_tune_quorum"],
+            router_weights_sha256=router_sha256,
+            target_label="y_err",
+            max_fpr=0.05,
+            min_quorum=2,
+            out_path=thr_path,
+        )
+
+    # Validate saved threshold file via strict Step 3.2 loader and instantiate real AccGhostMonitor
+    _validated_thr = load_validated_ghost_thresholds(thr_path, expected_router_weights_sha256=router_sha256)
+    monitor = AccGhostMonitor.from_threshold_file(
+        laminar_mask,
+        thr_path,
+        expected_router_weights_sha256=router_sha256,
+    )
+
+    # Replay every generated step through the REAL AccGhostMonitor quorum to score ghost_quorum_fired & ghost_score
+    transcript_paths: Dict[str, str] = {}
+    for split_name in ("d_fit", "d_tune_quorum", "d_test"):
+        jsonl_path = out_dir / f"detector_{arm}_{split_name}_transcripts.jsonl"
+        gz_path = out_dir / f"detector_{arm}_{split_name}_transcripts.jsonl.gz"
+        with jsonl_path.open("w", encoding="utf-8") as jfh, gzip.open(gz_path, "wt", encoding="utf-8") as gz_fh:
+            for rec, tx_row in zip(split_records[split_name], split_tx_rows[split_name]):
+                monitor.reset_episode()
+                firing_positions: List[int] = []
+                trigger_layers_all: List[int] = []
+                max_quorum_ratio = 0.0
+                for step_pos, (fm_s, cm_s) in enumerate(zip(rec["step_layer_fact_mass"], rec["step_layer_calc_mass"])):
+                    monitor.reset_step()
+                    for li in range(num_layers):
+                        monitor._step_fact_mass[li] = float(fm_s.get(li, 0.0))
+                        monitor._step_calc_mass[li] = float(cm_s.get(li, 0.0))
+                    alarm = monitor.evaluate_alarm()
+                    n_hit_f = sum(1 for li in range(num_layers) if monitor._step_fact_mass.get(li, 0.0) >= monitor.tau_fact.get(li, 1.0))
+                    n_hit_c = sum(1 for li in range(num_layers) if monitor._step_calc_mass.get(li, 0.0) >= monitor.tau_calc.get(li, 1.0))
+                    q_req = max(2, int(monitor.min_trigger_layers))
+                    max_quorum_ratio = max(max_quorum_ratio, max(n_hit_f, n_hit_c) / float(q_req))
+                    if alarm.kind != AlarmKind.NONE:
+                        firing_positions.append(step_pos)
+                        trigger_layers_all.extend(int(l) for l in alarm.trigger_layers)
+
+                fired = bool(len(firing_positions) > 0)
+                rec["ghost_quorum_fired"] = fired
+                rec["ghost_score"] = round(float(max_quorum_ratio), 6)
+                rec.pop("step_layer_fact_mass", None)
+                rec.pop("step_layer_calc_mass", None)
+
+                tx_row["ghost_score"] = rec["ghost_score"]
+                tx_row["ghost_quorum_fired"] = fired
+                tx_row["firing_positions"] = firing_positions
+                tx_row["trigger_positions"] = list(firing_positions)
+                tx_row["trigger_layers"] = sorted(set(trigger_layers_all))
+                line = json.dumps(tx_row, ensure_ascii=False) + "\n"
+                jfh.write(line)
+                gz_fh.write(line)
+
+        verify_transcript_receipts(jsonl_path, min_prompts=min(20, len(split_tx_rows[split_name])))
+        transcript_paths[split_name] = str(jsonl_path)
 
     s1_res = evaluate_error_detection_three_way(
         split_records["d_fit"],
@@ -1021,14 +1211,18 @@ def run_substage_6a_detector_shootout(args: argparse.Namespace) -> Dict[str, Any
         min_class_count=1 if is_smoke else 25,
     )
     summary = {
-        "schema": "armstrong_phase6a_detector_shootout_v1",
+        "schema": "armstrong_phase6a_detector_shootout_v2",
         "timestamp_utc": utc_now_iso(),
         "evidence_class": ev_class,
         "actual_param_count": int(sum(p.numel() for p in model.parameters())),
         "sample_size_n": len(split_records["d_test"]),
         "token_cap": int(max_new),
         "arm": arm,
-        "frozen_quorum_threshold_on_d_tune": round(quorum_thr, 6),
+        "router_weights_sha256": router_sha256,
+        "calibrated_thresholds_path": str(thr_path),
+        "tuned_quorum_min_trigger_layers": int(_validated_thr["min_trigger_layers"]),
+        "transcript_receipts_verified": True,
+        "transcript_paths": transcript_paths,
         "s1_fired": bool(s1_res.get("s1_triggered", True)),
         "s1_decision": s1_res,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
@@ -1227,19 +1421,11 @@ def run_substage_6b_eval_vault_v2b(args: argparse.Namespace) -> Dict[str, Any]:
         solver=solver,
         partition="B",
         checkpoint_dir=model_dir,
-        arm_fingerprint=f"phase6b_{arm}",
         vault_dir=Path(args.vault_dir),
         key_file=Path(args.vault_key_file),
         transcript_pubkey_path=_REPO_ROOT / "artifacts/provenance/vault_v2_transcript_pubkey.pem",
         encrypted_transcript_out=enc_tx_out,
         allow_offline_fallback=False,
-        runtime_profile={
-            "arm": arm,
-            "enable_thinking": False,
-            "max_new_tokens": int(args.max_new_tokens),
-            "nf4": bool(args.load_in_4bit_nf4),
-            "gen_batch_size": int(args.gen_batch_size),
-        },
     )
     res["evidence_class"] = "real_weights_gpu"
     res["actual_param_count"] = int(sum(p.numel() for p in model.parameters()))
@@ -1264,7 +1450,7 @@ def run_substage_6a_evaluate_s1_s2(args: argparse.Namespace) -> Dict[str, Any]:
     win_nll = [float(r["clean_laminar_85_38_75_6092"]) for r in htest_rows]
     rand_keys = [k for k in htest_rows[0].keys() if k.startswith("random_6092_")]
     rand_mean_nll = [float(np.mean([float(r[k]) for k in rand_keys])) for r in htest_rows]
-    s2_nll_ci = paired_bootstrap_mean_diff_ci(rand_mean_nll, win_nll, num_bootstrap=10_000, seed=2027)
+    s2_nll_ci = paired_bootstrap_mean_diff_ci(rand_mean_nll, win_nll, num_bootstrap=10_000, seed=20261227)
 
     s2_acc_ci: Optional[Dict[str, Any]] = None
     s2_vault_evaluated = False
@@ -1272,7 +1458,7 @@ def run_substage_6a_evaluate_s1_s2(args: argparse.Namespace) -> Dict[str, Any]:
         vp = json.loads(Path(args.vault_v2a_paired_json).read_text(encoding="utf-8"))
         if vp.get("winner_outcomes") and vp.get("random_outcomes"):
             s2_acc_ci = paired_bootstrap_mean_diff_ci(
-                vp["winner_outcomes"], vp["random_outcomes"], num_bootstrap=10_000, seed=2027
+                vp["winner_outcomes"], vp["random_outcomes"], num_bootstrap=10_000, seed=20261227
             )
             s2_vault_evaluated = True
 
@@ -1336,6 +1522,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--uniform128-mask-path", default="artifacts/provenance/legacy_uniform128_mask.json")
     ap.add_argument("--vault-dir", default=str(Path.home() / ".local/share/armstrong_sealed_vault_v2"))
     ap.add_argument("--vault-key-file", default="/root/.config/armstrong/vault_v2_key")
+    ap.add_argument("--vault-partition", default="A", choices=("A", "B", "NONE", "a", "b", "none"))
+    ap.add_argument("--vault-manifest", default="")
+    ap.add_argument("--parent-outcomes-json", default="")
     ap.add_argument("--arm", default="iii_winner")
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--gen-batch-size", type=int, default=8)

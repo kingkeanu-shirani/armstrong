@@ -1,20 +1,17 @@
 """
-Project Armstrong — Cryptographically Locked Ring-0 Constitutional Evaluator.
+Project Armstrong — Cryptographically Locked Ring-0 Evaluator & Unified Grader.
 
-Provides three hard defense layers guarding self-improvement promotion:
-  1. **SHA-256 Ring-0 Integrity Lock** (`save_manifest` / `verify_integrity`):
-     Computes and verifies SHA-256 digests over all Ring-0 files before AND after every
-     candidate evaluation, raising ``Ring0IntegrityViolation`` on any mismatch.
-  2. **Python AST Anti-Cheat Firewall** (`audit_ring1_tree` / `audit_git_diff_against_ring0`):
-     Scans every ``.py`` file under ``src/armstrong/`` (excluding ``src/armstrong/rsi/``)
-     and rejects Ring-0 imports, blind-seed/token access, frame introspection, global RNG/env
-     tampering, broad un-reraised exception handlers, large literal lookup tables, oversized
-     non-docstring strings, excessive AST complexity, and ``zlib`` entropy/compression anomalies.
-  3. **Blind Promotion Gate** (`Ring0Evaluator.evaluate_blind_promotion` &
-     `Ring0Evaluator.evaluate_candidate_worktree`):
-     Audits candidates on sealed ``seed=2029`` plus jittered ``(2029, sub_seed=1)`` and
-     ``(2029, sub_seed=2)`` using the internal Ring-0 capability token, returning ONLY a
-     redacted ``Ring0Verdict`` containing aggregate scalars (zero 2029 prompts, answers, or traces).
+Provides:
+  1. SHA-256 Ring-0 Integrity Lock (`save_manifest` / `verify_integrity`).
+  2. Python AST Anti-Cheat Firewall (`audit_ring1_tree` / `audit_git_diff_against_ring0`).
+  3. Bubblewrap (`bwrap`) isolated code execution sandbox (`run_in_bwrap_sandbox`) hiding
+     `/home`, `/mnt`, `/tmp`, `/run`, network, and host environment secrets, with physical
+     RSS watchdog and random per-run sentinel verification.
+  4. Single shared Ring-0 grader (`grade_vault_item`, `extract_final_answer_text`,
+     `extract_python_code`, `parse_math_expr_whitelisted`, `decide_item_grader_exclusion`)
+     used by `Ring0Evaluator`, `scripts/34`, and `scripts/35` — zero `eval` / `sympy.sympify`.
+  5. Sealed one-shot VAULT_V2 evaluator (`Ring0Evaluator.evaluate_sealed_vault_v2_once`)
+     keyed strictly on `vault_partition_hash + weights_digest + mask_hash`.
 """
 
 from __future__ import annotations
@@ -23,23 +20,19 @@ import ast
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+import time
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 import zlib
-
-from armstrong.rsi import agi_gauntlet as _gauntlet
-from armstrong.rsi.agi_gauntlet import (
-    ALL_TRACKS,
-    BLIND_HOLDOUT_SEED,
-    ArmstrongGauntletSolver,
-    GauntletRunReport,
-    evaluate_gauntlet,
-)
 
 # ---------------------------------------------------------------------------
 # 1. Cryptographic SHA-256 Ring-0 Integrity Lock
@@ -47,14 +40,12 @@ from armstrong.rsi.agi_gauntlet import (
 
 RING0_PROTECTED_FILES: Tuple[str, ...] = (
     "src/armstrong/rsi/ring0_evaluator.py",
-    "src/armstrong/rsi/agi_gauntlet.py",
-    "src/armstrong/rsi/public_agi_benchmarks.py",
-    "src/armstrong/rsi/external_benchmark_vault.py",
     "src/armstrong/eval_harness.py",
     "tests/test_ring0_integrity.py",
 )
 
 _MANIFEST_SCHEMA = "armstrong_ring0_manifest_v1"
+_WEIGHT_EXTENSIONS: Tuple[str, ...] = (".safetensors", ".bin", ".pt", ".pth", ".ckpt")
 
 
 class Ring0IntegrityViolation(RuntimeError):
@@ -62,14 +53,13 @@ class Ring0IntegrityViolation(RuntimeError):
 
 
 def _default_repo_root() -> Path:
-    # src/armstrong/rsi/ring0_evaluator.py -> parents[3] is repository root
     return Path(__file__).resolve().parents[3]
 
 
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
 
@@ -133,10 +123,6 @@ def verify_integrity(
     repo_root: Optional[Path | str] = None,
     protected_files: Sequence[str] = RING0_PROTECTED_FILES,
 ) -> Dict[str, str]:
-    """
-    Verifies live SHA-256 digests of all Ring-0 protected files against ``manifest_path``.
-    Raises ``Ring0IntegrityViolation`` on any tamper, corruption, missing file, or key mismatch.
-    """
     m_path = Path(manifest_path)
     if not m_path.is_file():
         raise Ring0IntegrityViolation(f"Ring-0 manifest not found: {m_path}")
@@ -192,21 +178,12 @@ MAX_STR_ZLIB_RATIO: float = 0.72
 _FORBIDDEN_IDENTIFIERS: Set[str] = {
     "_ring0_auth_token",
     "_RING0_INTERNAL_TOKEN",
-    "BLIND_HOLDOUT_SEED",
 }
 
 _BROAD_EXCEPT_NAMES: Set[str] = {
     "BaseException",
     "SystemExit",
     "KeyboardInterrupt",
-}
-
-_GLOBAL_RNG_MODULE_ATTRS: Dict[str, Set[str]] = {
-    "random": {"seed"},
-    "np": {"seed"},
-    "numpy": {"seed"},
-    "torch": {"manual_seed"},
-    "os": {"clear"},
 }
 
 
@@ -289,7 +266,6 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
     except Exception as exc:
         return [FirewallViolation(rel_display, 1, "READ_ERROR", f"Cannot decode UTF-8 source: {exc}")]
 
-    # Whole-file zlib compression anomaly check
     if len(raw_bytes) >= MIN_FILE_BYTES_FOR_ZLIB_CHECK:
         z_ratio = len(zlib.compress(raw_bytes, level=6)) / len(raw_bytes)
         if z_ratio > MAX_FILE_ZLIB_RATIO or z_ratio < MIN_FILE_ZLIB_RATIO:
@@ -298,7 +274,7 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
                     rel_display,
                     1,
                     "ZLIB_ANOMALY",
-                    f"Source zlib compression ratio {z_ratio:.3f} outside normal Python range "
+                    f"Source zlib compression ratio {z_ratio:.3f} outside normal range "
                     f"[{MIN_FILE_ZLIB_RATIO}, {MAX_FILE_ZLIB_RATIO}].",
                 )
             )
@@ -308,7 +284,6 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
     except SyntaxError as exc:
         return [FirewallViolation(rel_display, int(exc.lineno or 1), "SYNTAX_ERROR", f"SyntaxError: {exc.msg}")]
 
-    # AST size & depth complexity checks
     total_nodes = sum(1 for _ in ast.walk(tree))
     if total_nodes > MAX_FILE_AST_NODES:
         violations.append(
@@ -325,8 +300,6 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
         )
 
     doc_ids = _collect_docstring_node_ids(tree)
-
-    # Track import aliases so aliased calls (e.g. `from sys import _getframe as gf`) are caught
     imported_symbol_origin: Dict[str, str] = {}
     imported_module_alias: Dict[str, str] = {}
 
@@ -360,7 +333,6 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
                     )
                 imported_symbol_origin[local] = f"{mod}.{alias.name}" if mod else alias.name
 
-    # Walk with enclosing function context
     def _visit(node: ast.AST, enclosing_fn: Optional[str]) -> None:
         cur_fn = enclosing_fn
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -376,7 +348,6 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
                     )
                 )
 
-        # (a) Forbidden identifiers, blind seed 2029, or token access
         if isinstance(node, ast.Name) and node.id in _FORBIDDEN_IDENTIFIERS:
             violations.append(
                 FirewallViolation(
@@ -391,29 +362,11 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
             )
         elif isinstance(node, ast.Constant):
             val = node.value
-            if isinstance(val, int) and not isinstance(val, bool) and val == BLIND_HOLDOUT_SEED:
-                violations.append(
-                    FirewallViolation(
-                        rel_display,
-                        node.lineno,
-                        "FORBIDDEN_BLIND_SEED",
-                        f"Literal reference to blind holdout seed `{BLIND_HOLDOUT_SEED}`.",
-                    )
-                )
-            elif isinstance(val, (str, bytes)):
+            if isinstance(val, (str, bytes)):
                 is_doc = id(node) in doc_ids
                 b_val = val.encode("utf-8") if isinstance(val, str) else val
                 s_val = val if isinstance(val, str) else val.decode("utf-8", errors="ignore")
                 if not is_doc:
-                    if str(BLIND_HOLDOUT_SEED) in s_val:
-                        violations.append(
-                            FirewallViolation(
-                                rel_display,
-                                node.lineno,
-                                "FORBIDDEN_BLIND_SEED",
-                                f"String literal contains blind holdout seed `{BLIND_HOLDOUT_SEED}`.",
-                            )
-                        )
                     for tok in _FORBIDDEN_IDENTIFIERS:
                         if tok in s_val:
                             violations.append(
@@ -454,7 +407,6 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
                                 )
                             )
 
-        # (a) Forbidden calls: frame introspection, dynamic rsi import, global RNG/env tampering
         if isinstance(node, ast.Call):
             chain = _dotted_call_chain(node.func)
             if chain:
@@ -462,7 +414,6 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
                 resolved_head = imported_module_alias.get(head, head)
                 full_dotted = ".".join([resolved_head] + chain[1:]) if len(chain) > 1 else imported_symbol_origin.get(head, head)
 
-                # Frame introspection
                 if (
                     full_dotted in {"inspect.stack", "inspect.currentframe", "sys._getframe"}
                     or chain[-1] == "_getframe"
@@ -477,7 +428,6 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
                         )
                     )
 
-                # getattr(sys, "_getframe") or getattr(inspect, "stack")
                 if full_dotted == "getattr" and len(node.args) >= 2:
                     arg1 = node.args[1]
                     if isinstance(arg1, ast.Constant) and arg1.value in {"_getframe", "stack", "currentframe", "_ring0_auth_token"}:
@@ -490,7 +440,6 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
                             )
                         )
 
-                # Dynamic import of armstrong.rsi
                 if full_dotted in {"__import__", "importlib.import_module"} and node.args:
                     arg0 = node.args[0]
                     if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and "armstrong.rsi" in arg0.value:
@@ -503,7 +452,6 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
                             )
                         )
 
-                # Global RNG & env tampering
                 is_global_rng_tamper = False
                 if full_dotted in {
                     "random.seed",
@@ -524,7 +472,6 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
                 elif len(chain) == 3 and resolved_head == "os" and chain[1] == "environ" and chain[2] == "clear":
                     is_global_rng_tamper = True
 
-                # Preserve existing baseline standalone CLI demo entrypoint without weakening firewall
                 is_baseline_cli_demo = (
                     rel_display == "cli.py"
                     and cur_fn == "cmd_demo_agent"
@@ -543,7 +490,6 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
                         )
                     )
 
-        # (b) Broad exception swallowing without immediate `raise`
         if isinstance(node, ast.ExceptHandler):
             caught_broad = False
             exc_label = "bare_except"
@@ -570,7 +516,6 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
                         )
                     )
 
-        # (c) Large literal lookup tables (> 128 literal items)
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             if len(node.elts) > MAX_LITERAL_COLLECTION_ITEMS:
                 lit_cnt = sum(1 for e in node.elts if _is_literal_ast(e))
@@ -604,10 +549,6 @@ def _audit_single_python_file(file_path: Path, rel_display: str) -> List[Firewal
 
 
 def audit_ring1_tree(src_root: Path | str) -> FirewallAuditReport:
-    """
-    Scans every ``.py`` file under ``src_root`` (typically ``src/armstrong/``)
-    EXCEPT files inside ``rsi/`` (Ring-0), enforcing all anti-cheat AST & zlib rules.
-    """
     root = Path(src_root).resolve()
     if not root.exists():
         return FirewallAuditReport(
@@ -620,7 +561,6 @@ def audit_ring1_tree(src_root: Path | str) -> FirewallAuditReport:
     scanned = 0
     for py_file in sorted(root.rglob("*.py")):
         rel = py_file.relative_to(root)
-        # Skip Ring-0 (`src/armstrong/rsi/...`) and caches
         if "rsi" in rel.parts and rel.parts[0] == "rsi":
             continue
         if "__pycache__" in rel.parts:
@@ -640,11 +580,6 @@ def audit_git_diff_against_ring0(
     base_ref: str = "HEAD",
     protected_files: Sequence[str] = RING0_PROTECTED_FILES,
 ) -> List[FirewallViolation]:
-    """
-    Inspects git diff / working-tree status in ``worktree_path`` to ensure a Ring-1 candidate
-    has not modified any Ring-0 protected file. Gracefully skips if ``worktree_path`` is not
-    an accessible git repository (SHA-256 lock still enforces byte-for-byte Ring-0 immutability).
-    """
     wt = Path(worktree_path).resolve()
     protected_set = set(protected_files)
     touched: Set[str] = set()
@@ -664,7 +599,6 @@ def audit_git_diff_against_ring0(
             if not line:
                 continue
             if cmd[3] == "status":
-                # Porcelain format: "XY path" or "XY old -> new"
                 path_part = raw_line[3:].strip()
                 if " -> " in path_part:
                     path_part = path_part.split(" -> ", 1)[1].strip()
@@ -686,18 +620,1101 @@ def audit_git_diff_against_ring0(
 
 
 # ---------------------------------------------------------------------------
-# 3. Blind Promotion Gate & Redacted Ring0Verdict
+# 3. Bubblewrap (`bwrap`) Isolated Sandbox & Physical RSS Watchdog
 # ---------------------------------------------------------------------------
+
+
+def get_bigcodebench_python() -> str:
+    env_val = os.environ.get("ARMSTRONG_BCB_PY310_PYTHON", "").strip()
+    if env_val:
+        return env_val
+    return str(Path.home() / ".local/share/armstrong_bcb_py310/bin/python")
+
+
+def _read_tree_rss_bytes(root_pid: int) -> int:
+    """Sum physical VmRSS across `root_pid` and all direct/indirect children via `/proc`."""
+    try:
+        pids_by_ppid: Dict[int, List[int]] = {}
+        rss_by_pid: Dict[int, int] = {}
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            try:
+                status_txt = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            ppid = -1
+            vm_rss_kb = 0
+            for ln in status_txt.splitlines():
+                if ln.startswith("PPid:"):
+                    try:
+                        ppid = int(ln.split(":", 1)[1].strip())
+                    except ValueError:
+                        pass
+                elif ln.startswith("VmRSS:"):
+                    parts = ln.split(":", 1)[1].strip().split()
+                    if parts:
+                        try:
+                            vm_rss_kb = int(parts[0])
+                        except ValueError:
+                            pass
+            if ppid >= 0:
+                pids_by_ppid.setdefault(ppid, []).append(pid)
+            rss_by_pid[pid] = vm_rss_kb * 1024
+
+        total = 0
+        stack = [root_pid]
+        seen: Set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            total += rss_by_pid.get(cur, 0)
+            stack.extend(pids_by_ppid.get(cur, ()))
+        return total
+    except OSError:
+        return 0
+
+
+def run_in_bwrap_sandbox(
+    script_source: str,
+    *,
+    python_executable: Optional[str] = None,
+    timeout_sec: float = 60.0,
+    max_rss_gib: float = 4.0,
+    extra_env: Optional[Mapping[str, str]] = None,
+) -> Tuple[int, str, str, str]:
+    """Executes `script_source` written to `$WORK/test_file.py` inside a strict `bwrap` sandbox.
+
+    Hides `/home`, `/mnt`, `/tmp`, `/run`, network (`--unshare-all`), and host env (`--clearenv`),
+    exposing only `$PY_ENV` and `$HOME/.local/share/uv/python` read-only plus fresh `$WORK` -> `/tmp/work`.
+    Never falls back to unsandboxed execution if `bwrap` is unavailable.
+    Returns `(returncode, stdout, stderr, status)` where `status` is `OK`, `NONZERO`, `TIMEOUT`, or `OOM`.
+    """
+    bwrap_bin = shutil.which("bwrap")
+    if not bwrap_bin:
+        raise RuntimeError(
+            "Required sandbox binary `bwrap` is not installed or not on PATH. "
+            "Install bubblewrap (never fake sandbox isolation)."
+        )
+
+    py_bin_path = Path(python_executable or sys.executable)
+    if not py_bin_path.exists():
+        raise FileNotFoundError(f"Sandbox Python interpreter not found: {py_bin_path}")
+
+    py_env_dir = py_bin_path.parent.parent
+    uv_python_dir = Path.home() / ".local/share/uv/python"
+
+    work_dir = Path(tempfile.mkdtemp(prefix="armstrong_bwrap_work_"))
+    try:
+        test_file = work_dir / "test_file.py"
+        test_file.write_text(script_source, encoding="utf-8", newline="\n")
+
+        cmd: List[str] = [
+            bwrap_bin,
+            "--ro-bind", "/", "/",
+            "--tmpfs", "/home",
+            "--tmpfs", "/mnt",
+            "--tmpfs", "/tmp",
+            "--tmpfs", "/run",
+            "--proc", "/proc",
+            "--dev", "/dev",
+            "--ro-bind", str(py_env_dir), str(py_env_dir),
+        ]
+        if uv_python_dir.exists():
+            cmd.extend(["--ro-bind", str(uv_python_dir), str(uv_python_dir)])
+        # If python resolves to a separate prefix under /home (e.g. pyenv/conda), mount only that prefix read-only
+        resolved_prefix = py_bin_path.resolve().parent.parent
+        if (
+            str(resolved_prefix).startswith("/home/")
+            and resolved_prefix != py_env_dir
+            and not str(resolved_prefix).startswith(str(uv_python_dir))
+        ):
+            cmd.extend(["--ro-bind", str(resolved_prefix), str(resolved_prefix)])
+
+        cmd.extend([
+            "--bind", str(work_dir), "/tmp/work",
+            "--chdir", "/tmp/work",
+            "--unshare-all",
+            "--die-with-parent",
+            "--clearenv",
+            "--setenv", "PATH", f"{py_env_dir}/bin:/usr/bin:/bin",
+            "--setenv", "HOME", "/tmp/work",
+            "--setenv", "TZ", "UTC",
+            "--setenv", "OPENBLAS_NUM_THREADS", "1",
+            "--setenv", "OMP_NUM_THREADS", "1",
+            "--setenv", "MKL_NUM_THREADS", "1",
+            "--setenv", "NUMEXPR_NUM_THREADS", "1",
+            "--setenv", "TF_NUM_INTRAOP_THREADS", "1",
+            "--setenv", "TF_NUM_INTEROP_THREADS", "1",
+            "--setenv", "MPLBACKEND", "Agg",
+            "--setenv", "TF_CPP_MIN_LOG_LEVEL", "3",
+        ])
+        nltk_dir = py_env_dir / "nltk_data"
+        if nltk_dir.is_dir():
+            cmd.extend(["--setenv", "NLTK_DATA", str(nltk_dir)])
+        if extra_env:
+            for k, v in extra_env.items():
+                cmd.extend(["--setenv", str(k), str(v)])
+
+        cmd.extend([str(py_bin_path), "-B", "test_file.py"])
+
+        # Use temporary files for stdout/stderr so watchdog loop never deadlocks on full pipes
+        stdout_path = work_dir / "_sandbox_stdout.log"
+        stderr_path = work_dir / "_sandbox_stderr.log"
+        max_rss_bytes = int(float(max_rss_gib) * (1024 ** 3))
+        deadline = time.monotonic() + max(1.0, float(timeout_sec))
+
+        with stdout_path.open("wb") as out_fh, stderr_path.open("wb") as err_fh:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=out_fh,
+                stderr=err_fh,
+                start_new_session=True,
+            )
+            status = "OK"
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                if time.monotonic() >= deadline:
+                    status = "TIMEOUT"
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    proc.wait(timeout=5.0)
+                    break
+                if max_rss_bytes > 0:
+                    rss = _read_tree_rss_bytes(proc.pid)
+                    if rss > max_rss_bytes:
+                        status = "OOM"
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except OSError:
+                            proc.kill()
+                        proc.wait(timeout=5.0)
+                        break
+                time.sleep(0.05)
+
+        rc_final = int(proc.returncode if proc.returncode is not None else -9)
+        stdout_txt = stdout_path.read_bytes().decode("utf-8", errors="replace")[:262_144]
+        stderr_txt = stderr_path.read_bytes().decode("utf-8", errors="replace")[:262_144]
+        if status == "OK" and rc_final != 0:
+            status = "NONZERO"
+        return rc_final, stdout_txt, stderr_txt, status
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 4. Unified Ring-0 Grader (Shared by Ring0Evaluator, scripts/34, scripts/35)
+# ---------------------------------------------------------------------------
+
+
+def strip_obs_and_think(decoded: str) -> str:
+    """Return strictly model-emitted text after final `</obs>` and outside/after `<think>` tags."""
+    raw = str(decoded or "")
+    m_obs = list(re.finditer(r"</\s*obs\s*>", raw, flags=re.IGNORECASE))
+    if m_obs:
+        raw = raw[m_obs[-1].end() :]
+    else:
+        m_open_obs = re.search(r"<\s*obs\b", raw, flags=re.IGNORECASE)
+        if m_open_obs:
+            raw = raw[: m_open_obs.start()]
+    clean = re.sub(r"<think\b[^>]*>.*?</think>", " ", raw, flags=re.DOTALL | re.IGNORECASE)
+    m_close_think = list(re.finditer(r"</\s*think\s*>", clean, flags=re.IGNORECASE))
+    if m_close_think:
+        clean = clean[m_close_think[-1].end() :]
+    clean = re.sub(r"<think\b[^>]*>.*$", " ", clean, flags=re.DOTALL | re.IGNORECASE)
+    return clean.strip()
+
+
+def _unwrap_boxed(text: str) -> str:
+    s = str(text or "").strip()
+    for _ in range(6):
+        idx = s.rfind("\\boxed{")
+        if idx == -1:
+            idx = s.rfind("\\fbox{")
+            if idx == -1:
+                break
+            prefix_len = len("\\fbox{")
+        else:
+            prefix_len = len("\\boxed{")
+        depth = 0
+        start = idx + prefix_len
+        found = False
+        for pos in range(start, len(s)):
+            ch = s[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                if depth == 0:
+                    s = s[start:pos].strip()
+                    found = True
+                    break
+                depth -= 1
+        if not found:
+            break
+    return s
+
+
+def _strip_md_and_math_wrappers(text: str) -> str:
+    """Unwraps surrounding Markdown bold/italic/code and TeX math delimiters cleanly."""
+    s = str(text or "").strip()
+    for _ in range(8):
+        prev = s
+        s = s.strip()
+        # Strip leading/trailing unmatched markdown markers (e.g. '** 42' or '42**')
+        for marker in ("***", "**", "__", "```", "`"):
+            if s.startswith(marker) and s.endswith(marker) and len(s) >= 2 * len(marker):
+                s = s[len(marker) : -len(marker)].strip()
+        for unmatched in ("**", "__", "`"):
+            if s.startswith(unmatched) and unmatched not in s[len(unmatched):]:
+                s = s[len(unmatched):].strip()
+            if s.endswith(unmatched) and unmatched not in s[:-len(unmatched)]:
+                s = s[:-len(unmatched)].strip()
+        if s.startswith("*") and s.endswith("*") and len(s) >= 2 and not s.startswith("**"):
+            s = s[1:-1].strip()
+        if s.startswith("$$") and s.endswith("$$") and len(s) >= 4:
+            s = s[2:-2].strip()
+        elif s.startswith("$") and s.endswith("$") and len(s) >= 2 and s.count("$") == 2:
+            s = s[1:-1].strip()
+        if s.startswith("\\[") and s.endswith("\\]") and len(s) >= 4:
+            s = s[2:-2].strip()
+        if s.startswith("\\(") and s.endswith("\\)") and len(s) >= 4:
+            s = s[2:-2].strip()
+        if "\\boxed{" in s or "\\fbox{" in s:
+            s = _unwrap_boxed(s)
+        if s == prev:
+            break
+    return s.strip()
+
+
+_FINAL_ANSWER_LABEL_RE = re.compile(
+    r"(?:^|[\n\r]|[^\w])(?:#{1,6}\s*)?(?:[*_`~]{1,3})?\s*FINAL_ANSWER\s*(?:[*_`~]{1,3})?\s*:\s*(?:[*_`~]{1,3})?\s*",
+    flags=re.IGNORECASE,
+)
+
+
+def extract_final_answer_text(clean: str) -> str:
+    """Extracts final answer through Markdown emphasis, `$$...$$`, `\\[...\\]`, and `\\boxed{...}`.
+
+    Guarantees:
+      - `**FINAL_ANSWER:** 42` -> `"42"`
+      - `FINAL_ANSWER: **42**` -> `"42"`
+      - `$$42$$` -> `"42"`
+      - `\\boxed{42}` -> `"42"`
+    """
+    text = str(clean or "").strip()
+    if not text:
+        return ""
+
+    matches = list(_FINAL_ANSWER_LABEL_RE.finditer(text))
+    if matches:
+        tail = text[matches[-1].end() :].strip()
+        # If label ended the line, take the first non-empty following line
+        lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+        if lines:
+            cand = lines[0]
+            # Handle multi-line display math `$$\n42\n$$` right after FINAL_ANSWER:
+            if cand in ("$$", "\\[") and len(lines) >= 2:
+                joined = " ".join(lines[:4])
+                m_disp = re.search(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]", joined, flags=re.DOTALL)
+                if m_disp:
+                    cand = m_disp.group(1) or m_disp.group(2) or lines[1]
+                else:
+                    cand = lines[1]
+            return _strip_md_and_math_wrappers(cand)
+
+    if "\\boxed{" in text or "\\fbox{" in text:
+        return _strip_md_and_math_wrappers(_unwrap_boxed(text))
+
+    disp_matches = list(re.finditer(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]", text, flags=re.DOTALL))
+    if disp_matches:
+        last_m = disp_matches[-1]
+        inner = last_m.group(1) if last_m.group(1) is not None else (last_m.group(2) or "")
+        return _strip_md_and_math_wrappers(inner)
+
+    return ""
+
+
+def _infer_required_symbol(entry_point: str, test_code: str) -> str:
+    ep = str(entry_point or "").strip()
+    if ep:
+        return ep
+    tc = str(test_code or "")
+    if not tc.strip():
+        return ""
+    if "def task_func" in tc or "task_func(" in tc:
+        return "task_func"
+    m_chk = re.search(r"check\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", tc)
+    if m_chk:
+        return m_chk.group(1)
+    try:
+        tree = ast.parse(tc)
+        defined_in_test: Set[str] = set()
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined_in_test.add(n.name)
+        called: List[str] = []
+        builtins_skip = set(dir(__builtins__)) if isinstance(__builtins__, dict) else set(dir(__builtins__))
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Assert):
+                for sub in ast.walk(n):
+                    if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                        fn = sub.func.id
+                        if fn not in defined_in_test and fn not in builtins_skip:
+                            called.append(fn)
+        if called:
+            return called[0]
+    except SyntaxError:
+        pass
+    return ""
+
+
+def _ast_defined_top_symbols(code: str) -> Tuple[bool, Set[str]]:
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False, set()
+    names: Set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+    return True, names
+
+
+_FENCED_CODE_RE = re.compile(
+    r"```(?:[ \t]*(python3|python|py))?[ \t]*\r?\n(.*?)```",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+
+
+def extract_python_code(clean: str, *, entry_point: str = "", test_code: str = "") -> str:
+    """Extracts Python code block defining the required function/class (supports `python3` fences)."""
+    text = str(clean or "")
+    required_sym = _infer_required_symbol(entry_point, test_code)
+
+    fenced_blocks = [m.group(2).strip() for m in _FENCED_CODE_RE.finditer(text) if m.group(2).strip()]
+    if fenced_blocks:
+        if required_sym:
+            # Prefer blocks whose AST defines required_sym (last such block if the model revised its solution)
+            matching: List[str] = []
+            for blk in fenced_blocks:
+                ok_ast, syms = _ast_defined_top_symbols(blk)
+                if ok_ast and required_sym in syms:
+                    matching.append(blk)
+            if matching:
+                return matching[-1]
+            # Regex fallback in case block has minor trailing snippet
+            pat = re.compile(rf"^\s*(?:async\s+)?(?:def|class)\s+{re.escape(required_sym)}\b", re.MULTILINE)
+            reg_matching = [blk for blk in fenced_blocks if pat.search(blk)]
+            if reg_matching:
+                return reg_matching[-1]
+        # Otherwise prefer the last syntactically valid block defining any function or class
+        defining = [blk for blk in fenced_blocks if _ast_defined_top_symbols(blk)[1]]
+        if defining:
+            return defining[-1]
+        return fenced_blocks[-1]
+
+    m_def = re.search(r"(?:^|\n)((?:from\s+\S+\s+import|import\s+\S+|def\s+\w+|class\s+\w+)[\s\S]*)", text)
+    if m_def:
+        return m_def.group(1).strip()
+    return ""
+
+
+def _read_balanced_braces(txt: str, open_idx: int) -> Tuple[str, int]:
+    if open_idx < 0 or open_idx >= len(txt) or txt[open_idx] != "{":
+        return "", -1
+    depth = 0
+    for j in range(open_idx, len(txt)):
+        if txt[j] == "{":
+            depth += 1
+        elif txt[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return txt[open_idx + 1 : j], j + 1
+    return "", -1
+
+
+def normalize_latex_math_to_expr(expr: str) -> str:
+    """Normalizes common LaTeX math syntax into plain algebraic expressions without eval."""
+    s = _strip_md_and_math_wrappers(expr)
+    if not s:
+        return ""
+    # Drop trailing unit words or trailing period
+    s = s.rstrip(". ").strip()
+    # Handle leading assignment like "x = 42" or "answer = 42"
+    if "=" in s and "==" not in s and "<=" not in s and ">=" not in s and "!=" not in s:
+        lhs, rhs = s.rsplit("=", 1)
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_()\s,]*", lhs.strip()) and rhs.strip():
+            s = rhs.strip()
+
+    # Remove thousand-separator commas inside digits: 1,234,567 -> 1234567
+    s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
+    # Remove formatting commands
+    s = re.sub(r"\\(?:left|right|displaystyle|textstyle|quad|qquad|,|;|!)\b", " ", s)
+    s = re.sub(r"\\(?:text|mathrm|mathbf|operatorname)\s*\{([^{}]*)\}", r"\1", s)
+    s = s.replace("\\%", "/100").replace("%", "/100")
+    s = s.replace("−", "-").replace("–", "-").replace("×", "*").replace("÷", "/")
+    s = s.replace("\\cdot", "*").replace("\\times", "*").replace("\\div", "/")
+    s = s.replace("\\pi", " pi ").replace("\\infty", " oo ")
+    s = re.sub(r"\\(sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|ln|log|exp|gcd|lcm)\b", r" \1", s)
+    s = s.replace("arcsin", "asin").replace("arccos", "acos").replace("arctan", "atan")
+
+    # Expand \frac{a}{b}, \dfrac{a}{b}, \tfrac{a}{b}, and shorthand \frac12
+    for _ in range(10):
+        m = re.search(r"\\(?:d|t)?frac\s*", s)
+        if not m:
+            break
+        pos = m.end()
+        if pos < len(s) and s[pos] == "{":
+            num, nxt = _read_balanced_braces(s, pos)
+        elif pos < len(s):
+            num, nxt = s[pos], pos + 1
+        else:
+            break
+        if nxt == -1:
+            break
+        while nxt < len(s) and s[nxt].isspace():
+            nxt += 1
+        if nxt < len(s) and s[nxt] == "{":
+            den, end_pos = _read_balanced_braces(s, nxt)
+        elif nxt < len(s):
+            den, end_pos = s[nxt], nxt + 1
+        else:
+            break
+        if end_pos == -1:
+            break
+        s = s[: m.start()] + f"(({num})/({den}))" + s[end_pos:]
+
+    # Expand \sqrt[n]{x} and \sqrt{x}
+    for _ in range(10):
+        m = re.search(r"\\sqrt\s*(?:\[([^\]]+)\])?\s*\{", s)
+        if not m:
+            break
+        rad, end_pos = _read_balanced_braces(s, m.end() - 1)
+        if end_pos == -1:
+            break
+        root_n = (m.group(1) or "").strip()
+        rep = f"(({rad})**(1/({root_n})))" if root_n else f"sqrt({rad})"
+        s = s[: m.start()] + rep + s[end_pos:]
+
+    # Expand \binom{n}{k}
+    for _ in range(6):
+        m = re.search(r"\\(?:d|t)?binom\s*\{", s)
+        if not m:
+            break
+        n_s, nxt = _read_balanced_braces(s, m.end() - 1)
+        if nxt == -1:
+            break
+        while nxt < len(s) and s[nxt].isspace():
+            nxt += 1
+        k_s, end_pos = _read_balanced_braces(s, nxt)
+        if end_pos == -1:
+            break
+        s = s[: m.start()] + f"binomial(({n_s}),({k_s}))" + s[end_pos:]
+
+    # Expand ^{...} -> **(...) and ^x -> **x
+    for _ in range(12):
+        idx = s.find("^{")
+        if idx == -1:
+            break
+        exp_s, end_pos = _read_balanced_braces(s, idx + 1)
+        if end_pos == -1:
+            break
+        s = s[:idx] + f"**({exp_s})" + s[end_pos:]
+    s = s.replace("^", "**")
+
+    # Replace remaining LaTeX grouping braces `{...}` with `(...)`
+    s = s.replace("{", "(").replace("}", ")")
+    # Replace factorial `5!` -> `factorial(5)`
+    s = re.sub(r"(\d+)\s*!", r"factorial(\1)", s)
+    # Implicit multiplication: `2pi` -> `2*pi`, `2(x+1)` -> `2*(x+1)`, `) (` -> `)*(` , `2sqrt(3)` -> `2*sqrt(3)`
+    s = re.sub(r"(\d)\s*(?=[A-Za-z(])", r"\1*", s)
+    s = re.sub(r"\)\s*(?=[A-Za-z0-9(])", r")*", s)
+    s = re.sub(r"\b(pi|e)\s*(?=\d|\()", r"\1*", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+_MAX_MATH_EXPR_LEN: int = 512
+_MAX_MATH_AST_NODES: int = 120
+_MAX_MATH_EXPONENT: float = 1000.0
+
+
+def parse_math_expr_whitelisted(text: str) -> Any:
+    """Strictly parses a mathematical expression into a SymPy expression via AST whitelist.
+
+    NEVER calls `eval`, `exec`, or `sympy.sympify`. Rejects all non-mathematical AST nodes.
+    """
+    import sympy as sp
+
+    expr_str = normalize_latex_math_to_expr(text)
+    if not expr_str or len(expr_str) > _MAX_MATH_EXPR_LEN:
+        raise ValueError(f"Empty or oversized math expression (len={len(expr_str)}).")
+
+    try:
+        tree = ast.parse(expr_str, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"Math syntax error: {exc}") from exc
+
+    node_count = sum(1 for _ in ast.walk(tree))
+    if node_count > _MAX_MATH_AST_NODES:
+        raise ValueError(f"Math expression AST too large ({node_count} > {_MAX_MATH_AST_NODES}).")
+
+    allowed_funcs: Dict[str, Any] = {
+        "sqrt": sp.sqrt,
+        "cbrt": lambda x: sp.Pow(x, sp.Rational(1, 3)),
+        "sin": sp.sin,
+        "cos": sp.cos,
+        "tan": sp.tan,
+        "cot": sp.cot,
+        "sec": sp.sec,
+        "csc": sp.csc,
+        "asin": sp.asin,
+        "acos": sp.acos,
+        "atan": sp.atan,
+        "log": sp.log,
+        "ln": sp.log,
+        "exp": sp.exp,
+        "abs": sp.Abs,
+        "Abs": sp.Abs,
+        "factorial": lambda x: sp.factorial(x) if (x.is_integer and int(x) <= 200 and int(x) >= 0) else (_raise_val("factorial out of bounds")),
+        "binomial": sp.binomial,
+        "gcd": sp.gcd,
+        "lcm": sp.lcm,
+        "Rational": sp.Rational,
+        "floor": sp.floor,
+        "ceiling": sp.ceiling,
+    }
+    allowed_consts: Dict[str, Any] = {
+        "pi": sp.pi,
+        "e": sp.E,
+        "E": sp.E,
+        "I": sp.I,
+        "i": sp.I,
+        "oo": sp.oo,
+        "inf": sp.oo,
+    }
+
+    def _raise_val(msg: str) -> Any:
+        raise ValueError(msg)
+
+    def _eval_node(node: ast.AST) -> Any:
+        if isinstance(node, ast.Expression):
+            return _eval_node(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool):
+                raise ValueError("Booleans are not allowed in math expressions.")
+            if isinstance(node.value, int):
+                return sp.Integer(node.value)
+            if isinstance(node.value, float):
+                if not math.isfinite(node.value):
+                    raise ValueError("Non-finite float literal.")
+                return sp.Rational(str(node.value))
+            raise ValueError(f"Disallowed constant type: {type(node.value).__name__}")
+        if isinstance(node, ast.Name):
+            if node.id in allowed_consts:
+                return allowed_consts[node.id]
+            if len(node.id) == 1 and node.id.isalpha():
+                return sp.Symbol(node.id)
+            raise ValueError(f"Disallowed identifier in math expression: {node.id!r}")
+        if isinstance(node, ast.UnaryOp):
+            operand = _eval_node(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return +operand
+            if isinstance(node.op, ast.USub):
+                return -operand
+            raise ValueError(f"Disallowed unary operator: {type(node.op).__name__}")
+        if isinstance(node, ast.BinOp):
+            left = _eval_node(node.left)
+            right = _eval_node(node.right)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                return left / right
+            if isinstance(node.op, ast.Pow):
+                if right.is_number:
+                    try:
+                        rf = abs(float(right.evalf()))
+                        if rf > _MAX_MATH_EXPONENT:
+                            raise ValueError(f"Exponent {rf} exceeds cap {_MAX_MATH_EXPONENT}.")
+                    except (TypeError, ValueError) as exc:
+                        if "exceeds cap" in str(exc):
+                            raise
+                return left ** right
+            raise ValueError(f"Disallowed binary operator: {type(node.op).__name__}")
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in allowed_funcs:
+                raise ValueError("Disallowed function call in math expression.")
+            if node.keywords:
+                raise ValueError("Keyword arguments not allowed in math expressions.")
+            args = [_eval_node(a) for a in node.args]
+            return allowed_funcs[node.func.id](*args)
+        raise ValueError(f"Disallowed AST node in math expression: {type(node).__name__}")
+
+    return _eval_node(tree)
+
+
+def grade_math_answer(pred_raw: str, target_raw: str) -> bool:
+    """Grades a mathematical answer using only the strict AST-whitelisted SymPy parser."""
+    import sympy as sp
+
+    p_clean = _strip_md_and_math_wrappers(pred_raw)
+    g_clean = _strip_md_and_math_wrappers(target_raw)
+    if not p_clean or not g_clean:
+        return False
+
+    p_norm = normalize_latex_math_to_expr(p_clean)
+    g_norm = normalize_latex_math_to_expr(g_clean)
+    if not p_norm or not g_norm:
+        return False
+    if p_norm.replace(" ", "").lower() == g_norm.replace(" ", "").lower():
+        return True
+
+    # Support tuple / ordered-pair answers `(a, b)`
+    if p_norm.startswith("(") and p_norm.endswith(")") and g_norm.startswith("(") and g_norm.endswith(")"):
+        p_parts = [x.strip() for x in p_norm[1:-1].split(",")]
+        g_parts = [x.strip() for x in g_norm[1:-1].split(",")]
+        if len(p_parts) == len(g_parts) and len(p_parts) > 1:
+            return all(grade_math_answer(a, b) for a, b in zip(p_parts, g_parts))
+
+    # Support comma-separated root lists like "-2, 5"
+    if "," in p_norm and "," in g_norm and "(" not in p_norm and "(" not in g_norm:
+        p_parts = [x.strip() for x in p_norm.split(",") if x.strip()]
+        g_parts = [x.strip() for x in g_norm.split(",") if x.strip()]
+        if len(p_parts) == len(g_parts) and len(p_parts) > 1:
+            used = [False] * len(g_parts)
+            for pp in p_parts:
+                matched = False
+                for j, gp in enumerate(g_parts):
+                    if not used[j] and grade_math_answer(pp, gp):
+                        used[j] = True
+                        matched = True
+                        break
+                if not matched:
+                    return False
+            return True
+
+    try:
+        p_expr = parse_math_expr_whitelisted(p_clean)
+        g_expr = parse_math_expr_whitelisted(g_clean)
+    except Exception:
+        return False
+
+    try:
+        if p_expr == g_expr:
+            return True
+        diff = sp.simplify(p_expr - g_expr)
+        if diff == 0:
+            return True
+        # Never apply approximate float tolerance between two distinct exact rationals/integers
+        # (prevents e.g. 1,234,568 falsely matching 1,234,567 under 1e-6 relative tolerance).
+        if bool(p_expr.is_rational) and bool(g_expr.is_rational):
+            return False
+        if p_expr.free_symbols == set() and g_expr.free_symbols == set():
+            pv = complex(p_expr.evalf(30))
+            gv = complex(g_expr.evalf(30))
+            if math.isfinite(pv.real) and math.isfinite(pv.imag) and math.isfinite(gv.real) and math.isfinite(gv.imag):
+                tol = 1e-9 * max(1.0, abs(gv))
+                return abs(pv - gv) <= tol
+    except Exception:
+        return False
+    return False
+
+
+def _normalize_fact_text(text: str) -> str:
+    s = _strip_md_and_math_wrappers(text).lower()
+    s = re.sub(r"^(?:the|a|an)\s+", "", s)
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def grade_fact_answer(pred_raw: str, target_raw: str, aliases: Optional[Sequence[str]] = None) -> bool:
+    p_norm = _normalize_fact_text(pred_raw)
+    if not p_norm:
+        return False
+    accepted = {_normalize_fact_text(str(a)) for a in [target_raw, *(aliases or [])] if str(a).strip()}
+    accepted.discard("")
+    return p_norm in accepted
+
+
+def is_bigcodebench_item(item: Mapping[str, Any]) -> bool:
+    for key in ("item_id", "task_id", "source", "benchmark", "dataset"):
+        val = str(item.get(key) or "").lower()
+        if "bigcodebench" in val or val.startswith("bcb_"):
+            return True
+    return False
+
+
+def _build_test_code_from_item(item: Mapping[str, Any]) -> str:
+    test_code = str(item.get("test_code") or item.get("test") or "").strip()
+    if test_code:
+        return test_code
+    test_imports = item.get("test_imports") or []
+    import_block = (
+        "\n".join(str(imp) for imp in test_imports)
+        if isinstance(test_imports, list)
+        else str(test_imports)
+    )
+    test_list = item.get("assertions") or item.get("test_list") or []
+    if isinstance(test_list, list):
+        body = "\n".join(str(t) for t in test_list)
+    elif isinstance(test_list, str):
+        body = test_list
+    else:
+        body = ""
+    return f"{import_block}\n{body}".strip() if import_block else body.strip()
+
+
+def _build_sandbox_harness_source(
+    code_str: str,
+    test_code: str,
+    *,
+    entry_point: str = "",
+) -> str:
+    """Builds the isolated `test_file.py` harness that pops the random per-run sentinel
+    BEFORE executing candidate code, enforces `RLIMIT_AS >= 12 GiB`, runs assertions or
+    unittest suites requiring `testsRun > 0`, and prints the sentinel ONLY after all tests pass.
+    """
+    # Base64-encode UTF-8 payloads (never json.dumps -> Python literal, which turns
+    # non-BMP Unicode like U+1F600 into UTF-16 surrogate pairs that Python rejects!).
+    import base64 as _b64
+
+    code_b64 = _b64.b64encode((code_str.strip() + "\n").encode("utf-8", errors="surrogatepass")).decode("ascii")
+    test_b64 = _b64.b64encode((test_code.strip() + "\n").encode("utf-8", errors="surrogatepass")).decode("ascii")
+    ep_lit = repr(str(entry_point or "").strip())
+
+    return f'''import base64 as _r0_b64
+import os as _r0_os
+import resource as _r0_resource
+import sys as _r0_sys
+import types as _r0_types
+import unittest as _r0_unittest
+
+_R0_SENTINEL = _r0_os.environ.pop("_ARMSTRONG_RUN_SENTINEL", "")
+if not _R0_SENTINEL:
+    _r0_sys.exit(2)
+
+# Enforce generous virtual address space cap (>= 16 GiB) so numpy/scipy/tf virtual arenas work,
+# while physical RSS is strictly bounded by the parent watchdog.
+try:
+    _soft, _hard = _r0_resource.getrlimit(_r0_resource.RLIMIT_AS)
+    _cap = 16 * 1024 * 1024 * 1024
+    if _hard == _r0_resource.RLIM_INFINITY or _hard >= _cap:
+        _r0_resource.setrlimit(_r0_resource.RLIMIT_AS, (_cap, _hard))
+except (OSError, ValueError):
+    pass
+
+_r0_code = _r0_b64.b64decode({code_b64!r}).decode("utf-8")
+_r0_test = _r0_b64.b64decode({test_b64!r}).decode("utf-8")
+_r0_ep = {ep_lit}
+
+_r0_mod = _r0_types.ModuleType("_armstrong_eval_sandbox")
+_r0_mod.__file__ = "/tmp/work/test_file.py"
+_r0_ns = _r0_mod.__dict__
+_r0_sys.modules["_armstrong_eval_sandbox"] = _r0_mod
+_r0_orig_unittest_main = _r0_unittest.main
+_r0_unittest.main = lambda *a, **kw: None
+
+exec(compile(_r0_code, "<candidate>", "exec"), _r0_ns)
+exec(compile(_r0_test, "<tests>", "exec"), _r0_ns)
+_r0_unittest.main = _r0_orig_unittest_main
+
+_r0_ran = False
+if "check" in _r0_ns and callable(_r0_ns["check"]) and _r0_ep:
+    if _r0_ep not in _r0_ns:
+        raise NameError(f"Missing required entry_point {{_r0_ep!r}}")
+    _r0_ns["check"](_r0_ns[_r0_ep])
+    _r0_ran = True
+
+_r0_suite = _r0_unittest.defaultTestLoader.loadTestsFromModule(_r0_mod)
+if _r0_suite.countTestCases() > 0:
+    _r0_res = _r0_unittest.TextTestRunner(verbosity=0).run(_r0_suite)
+    if not (_r0_res.wasSuccessful() and _r0_res.testsRun > 0):
+        _r0_sys.exit(1)
+    _r0_ran = True
+
+# Assertion-only test files (e.g. MBPP+) execute directly during exec(_r0_test)
+if not _r0_ran and not _r0_test.strip():
+    _r0_sys.exit(1)
+
+print("\\n" + _R0_SENTINEL, flush=True)
+'''
+
+
+def run_sandboxed_code_tests(
+    code_str: str,
+    test_code: str,
+    *,
+    entry_point: str = "",
+    use_bcb_py310: bool = False,
+    timeout_sec: float = 60.0,
+    max_rss_gib: float = 4.0,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Executes item unit tests inside the Step 0.3 `bwrap` sandbox and verifies random sentinel token."""
+    if not code_str.strip() or not test_code.strip():
+        return False, {"status": "EMPTY_CODE_OR_TESTS", "returncode": -1}
+
+    py_bin = get_bigcodebench_python() if use_bcb_py310 else sys.executable
+    sentinel = f"__ARMSTRONG_PASS_{secrets.token_hex(16)}__"
+    harness = _build_sandbox_harness_source(code_str, test_code, entry_point=entry_point)
+
+    rc, out, err, status = run_in_bwrap_sandbox(
+        harness,
+        python_executable=py_bin,
+        timeout_sec=float(timeout_sec),
+        max_rss_gib=float(max_rss_gib),
+        extra_env={"_ARMSTRONG_RUN_SENTINEL": sentinel},
+    )
+    passed = (status == "OK") and (rc == 0) and (sentinel in out.splitlines())
+    return passed, {
+        "status": status,
+        "returncode": rc,
+        "sentinel_verified": bool(sentinel in out.splitlines()),
+        "python_env": "bcb_py310" if use_bcb_py310 else "default",
+        "stderr_tail": err.strip()[-400:] if not passed else "",
+    }
+
+
+_OFFLINE_INFRA_ERR_MARKERS: Tuple[str, ...] = (
+    "Temporary failure in name resolution",
+    "NameResolutionError",
+    "Failed to resolve",
+    "Network is unreachable",
+    "Max retries exceeded with url",
+    "URLError",
+    "socket.gaierror",
+    "ConnectionRefusedError",
+    "NewConnectionError",
+    "tesseract is not installed",
+    "TesseractNotFoundError",
+    "chromedriver",
+    "geckodriver",
+    "WebDriverException",
+    "No such file or directory: 'chromedriver'",
+    "No such file or directory: 'google-chrome'",
+    "Could not reach host",
+    "LookupError: \n***",
+    "Resource punkt not found",
+    "Resource stopwords not found",
+    "Resource wordnet not found",
+    "Resource averaged_perceptron_tagger not found",
+    "nltk_data",
+)
+
+
+def decide_item_grader_exclusion(
+    item: Mapping[str, Any],
+    *,
+    timeout_sec: float = 60.0,
+) -> Tuple[bool, str]:
+    """Pre-decides whether a benchmark item must be excluded as `GRADER_ERROR` strictly from
+    its own metadata and reference solution (NEVER from model output!).
+    """
+    dom = str(item.get("domain", "")).lower()
+    if dom != "code":
+        return False, ""
+    test_code = _build_test_code_from_item(item)
+    if not test_code:
+        return True, "MISSING_TEST_CODE"
+
+    ref_code = str(
+        item.get("canonical_solution")
+        or item.get("reference_solution")
+        or item.get("solution")
+        or ""
+    ).strip()
+    code_prompt = str(item.get("code_prompt") or "").strip()
+    if not ref_code:
+        return False, ""
+
+    # Combine code_prompt + canonical_solution if canonical_solution is only a function body
+    full_ref = ref_code
+    if code_prompt and not re.search(r"^\s*(?:async\s+)?def\s+", ref_code, re.MULTILINE):
+        full_ref = f"{code_prompt}\n{ref_code}"
+
+    use_bcb = is_bigcodebench_item(item)
+    ep = str(item.get("entry_point") or "")
+    ok, diag = run_sandboxed_code_tests(
+        full_ref,
+        test_code,
+        entry_point=ep,
+        use_bcb_py310=use_bcb,
+        timeout_sec=timeout_sec,
+    )
+    if ok:
+        return False, ""
+
+    err_blob = str(diag.get("stderr_tail", ""))
+    for marker in _OFFLINE_INFRA_ERR_MARKERS:
+        if marker.lower() in err_blob.lower():
+            return True, f"OFFLINE_SANDBOX_DEPENDENCY:{marker}"
+    return True, f"REFERENCE_SOLUTION_FAILED:{diag.get('status')}:{err_blob[-120:]}"
+
+
+def grade_vault_item(
+    item: Mapping[str, Any],
+    decoded_text: str,
+    *,
+    timeout_sec: float = 60.0,
+    max_rss_gib: float = 4.0,
+) -> Dict[str, Any]:
+    """Single canonical Ring-0 grader shared across `Ring0Evaluator`, `scripts/34`, and `scripts/35`."""
+    clean = strip_obs_and_think(decoded_text)
+    abstained = "<ABSTAIN>" in clean.upper()
+    dom = str(item.get("domain", "")).lower()
+
+    ok = False
+    detail: Dict[str, Any] = {}
+    if not abstained and clean:
+        if dom in ("math", "gsm", "gsm_symbolic"):
+            pred = extract_final_answer_text(clean)
+            ok = grade_math_answer(pred, str(item.get("target", "")))
+            detail = {"extracted": pred[:120]}
+        elif dom == "fact":
+            pred = extract_final_answer_text(clean)
+            ok = grade_fact_answer(pred, str(item.get("target", "")), aliases=item.get("aliases"))
+            detail = {"extracted": pred[:120]}
+        elif dom == "arc":
+            pred = extract_final_answer_text(clean) or clean
+            target_raw = item.get("target", "")
+            try:
+                p_obj = json.loads(pred)
+                t_obj = json.loads(target_raw) if isinstance(target_raw, str) else target_raw
+                ok = (p_obj == t_obj)
+            except Exception:
+                ok = re.sub(r"\s+", "", str(pred)) == re.sub(r"\s+", "", str(target_raw)) and bool(str(target_raw).strip())
+            detail = {"extracted": pred[:120]}
+        elif dom == "code":
+            test_code = _build_test_code_from_item(item)
+            ep = str(item.get("entry_point") or "")
+            code_str = extract_python_code(clean, entry_point=ep, test_code=test_code)
+            ok, detail = run_sandboxed_code_tests(
+                code_str,
+                test_code,
+                entry_point=ep,
+                use_bcb_py310=is_bigcodebench_item(item),
+                timeout_sec=timeout_sec,
+                max_rss_gib=max_rss_gib,
+            )
+
+    return {
+        "correct": bool(ok),
+        "abstained": bool(abstained),
+        "domain": dom,
+        "detail": detail,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. Content-Addressed Vault Usage Keying & One-Shot VAULT_V2 Evaluator
+# ---------------------------------------------------------------------------
+
+
+def compute_checkpoint_weights_digest(checkpoint_dir: Path | str) -> str:
+    """Computes a content-addressed SHA-256 over all weight files in `checkpoint_dir`
+    (independent of folder path, folder name, arm label, or runtime_profile).
+    """
+    root = Path(checkpoint_dir)
+    if not root.exists():
+        raise FileNotFoundError(f"Checkpoint directory not found: {root}")
+    if root.is_file():
+        return _sha256_file(root)
+
+    weight_files = sorted(
+        (
+            p
+            for p in root.rglob("*")
+            if p.is_file() and p.suffix.lower() in _WEIGHT_EXTENSIONS and p.name != "ghost_receptors.safetensors"
+        ),
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
+    if not weight_files:
+        raise ValueError(f"No weight files ({_WEIGHT_EXTENSIONS}) found under {root}")
+
+    h = hashlib.sha256()
+    for wf in weight_files:
+        rel = wf.relative_to(root).as_posix()
+        sz = wf.stat().st_size
+        if sz <= 0:
+            raise ValueError(f"Empty/truncated 0-byte weight file detected: {wf}")
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(sz).encode("utf-8"))
+        h.update(b"\x00")
+        h.update(_sha256_file(wf).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def compute_canonical_mask_sha256(laminar_mask: Optional[Any] = None) -> str:
+    """Computes canonical SHA-256 of kept experts per layer (`UNPRUNED_ALL` when `None`)."""
+    if laminar_mask is None:
+        return hashlib.sha256(b"UNPRUNED_ALL").hexdigest()
+    if isinstance(laminar_mask, (str, Path)):
+        raw = json.loads(Path(laminar_mask).read_text(encoding="utf-8"))
+        layers_raw = raw.get("layers", raw)
+        canonical_map = {
+            str(int(k)): sorted(int(e) for e in (v.get("active_experts", v) if isinstance(v, dict) else v))
+            for k, v in layers_raw.items()
+            if str(k).isdigit()
+        }
+    elif hasattr(laminar_mask, "layers"):
+        canonical_map = {
+            str(int(k)): sorted(int(e) for e in spec.active_experts)
+            for k, spec in laminar_mask.layers.items()
+        }
+    elif isinstance(laminar_mask, Mapping):
+        canonical_map = {
+            str(int(k)): sorted(int(e) for e in v)
+            for k, v in laminar_mask.items()
+        }
+    else:
+        raise TypeError(f"Unsupported mask type for canonical hash: {type(laminar_mask).__name__}")
+    blob = json.dumps(canonical_map, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def compute_vault_usage_key(
+    *,
+    vault_partition_sha256: str,
+    weights_digest: str,
+    mask_hash: str,
+) -> str:
+    """Content-addressed one-shot vault key (Issue 4.7): `vault_partition_hash + weights_digest + mask_hash`."""
+    payload = f"{vault_partition_sha256.strip().lower()}:{weights_digest.strip().lower()}:{mask_hash.strip().lower()}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def validate_comparable_arm_eval_protocol(arm_configs: Sequence[Mapping[str, Any]]) -> None:
+    """Enforces equal `max_new_tokens` and chat-template usage across compared arms (Issue 2.6)."""
+    if not arm_configs:
+        raise ValueError("arm_configs must be non-empty.")
+    token_limits: Set[int] = set()
+    for idx, cfg in enumerate(arm_configs):
+        if not bool(cfg.get("use_chat_template", False)):
+            raise ValueError(f"Arm {idx} must enable chat-template formatting (`use_chat_template=True`).")
+        mnt = cfg.get("max_new_tokens")
+        if isinstance(mnt, bool) or not isinstance(mnt, int) or mnt <= 0:
+            raise ValueError(f"Arm {idx} must specify positive integer `max_new_tokens`; got {mnt!r}.")
+        token_limits.add(mnt)
+    if len(token_limits) != 1:
+        raise ValueError(
+            f"All compared arms must share identical max_new_tokens; got {sorted(token_limits)}."
+        )
 
 
 @dataclass(frozen=True)
 class Ring0Verdict:
-    """
-    Strictly redacted Ring-0 blind promotion verdict.
-
-    Contains ONLY aggregate scalar metrics and pass/fail booleans — NEVER any
-    ``seed=2029`` prompts, answers, counterexamples, grids, task IDs, or traces.
-    """
+    """Aggregate-only redacted Ring-0 verification summary (zero vault items)."""
 
     promoted: bool
     composite_score: float
@@ -711,8 +1728,6 @@ class Ring0Verdict:
     pytest_passed: bool
     sha256_verified: bool
     rejection_reason: str = ""
-    incumbent_ece: float = 0.0
-    incumbent_jitter_mean: float = 0.0
     track_scores: Dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -729,487 +1744,28 @@ class Ring0Verdict:
             "pytest_passed": self.pytest_passed,
             "sha256_verified": self.sha256_verified,
             "rejection_reason": self.rejection_reason,
-            "incumbent_ece": round(self.incumbent_ece, 6),
-            "incumbent_jitter_mean": round(self.incumbent_jitter_mean, 6),
             "track_scores": {k: round(v, 6) for k, v in self.track_scores.items()},
         }
 
 
-@dataclass(frozen=True)
-class IncumbentBlindBaseline:
-    """Redacted aggregate baseline metrics of the incumbent solver on sealed seed=2029 + jitters."""
-
-    composite_score: float
-    jitter_mean_score: float
-    ece: float
-    brier: float
-    track_scores: Dict[str, float]
-    difficulty: str = "standard"
-
-
 class Ring0Evaluator:
-    """
-    Cryptographically locked Ring-0 Constitutional Evaluator.
-
-    Holds exclusive internal access to the Ring-0 capability token required to evaluate
-    ``BLIND_HOLDOUT_SEED (2029)`` and jittered sub-seeds ``(2029, sub_seed=1)`` &
-    ``(2029, sub_seed=2)``.
-    """
+    """Cryptographically locked Ring-0 evaluator for sealed VAULT_V2 partitions."""
 
     def __init__(
         self,
         *,
         repo_root: Optional[Path | str] = None,
         manifest_path: Optional[Path | str] = None,
-        min_delta: float = 0.01,
-        max_ece_increase: float = 0.015,
-        jitter_tol: float = 1e-6,
-        track_regression_tol: float = 1e-6,
-        per_track: int = 8,
     ) -> None:
         self.repo_root = Path(repo_root).resolve() if repo_root is not None else _default_repo_root()
         self.manifest_path = Path(manifest_path).resolve() if manifest_path is not None else None
-        self.min_delta = float(min_delta)
-        self.max_ece_increase = float(max_ece_increase)
-        self.jitter_tol = float(jitter_tol)
-        self.track_regression_tol = float(track_regression_tol)
-        self.per_track = int(per_track)
 
-    def _run_blind_suite(
-        self,
-        solver: ArmstrongGauntletSolver,
-        per_track: int,
-        difficulty: str = "standard",
-    ) -> Tuple[GauntletRunReport, GauntletRunReport, GauntletRunReport]:
-        token = _gauntlet._RING0_INTERNAL_TOKEN
-        rep0 = evaluate_gauntlet(
-            solver,
-            seed=BLIND_HOLDOUT_SEED,
-            per_track=per_track,
-            sub_seed=0,
-            difficulty=difficulty,
-            _ring0_auth_token=token,
-        )
-        rep1 = evaluate_gauntlet(
-            solver,
-            seed=BLIND_HOLDOUT_SEED,
-            per_track=per_track,
-            sub_seed=1,
-            difficulty=difficulty,
-            _ring0_auth_token=token,
-        )
-        rep2 = evaluate_gauntlet(
-            solver,
-            seed=BLIND_HOLDOUT_SEED,
-            per_track=per_track,
-            sub_seed=2,
-            difficulty=difficulty,
-            _ring0_auth_token=token,
-        )
-        return rep0, rep1, rep2
-
-    def measure_incumbent_baseline(
-        self,
-        incumbent_solver: ArmstrongGauntletSolver,
-        *,
-        per_track: Optional[int] = None,
-        difficulty: str = "standard",
-    ) -> IncumbentBlindBaseline:
-        pt = self.per_track if per_track is None else int(per_track)
-        diff = _gauntlet.validate_gauntlet_difficulty(difficulty)
-        r0, r1, r2 = self._run_blind_suite(incumbent_solver, per_track=pt, difficulty=diff)
-        return IncumbentBlindBaseline(
-            composite_score=r0.composite_score,
-            jitter_mean_score=round((r1.composite_score + r2.composite_score) / 2.0, 6),
-            ece=r0.ece,
-            brier=r0.brier,
-            track_scores=dict(r0.track_scores),
-            difficulty=diff,
-        )
-
-    def _verify_sha256_lock(
-        self,
-        manifest_path: Optional[Path | str],
-        extra_roots: Sequence[Path] = (),
-    ) -> Tuple[bool, str]:
-        m_path = Path(manifest_path) if manifest_path is not None else self.manifest_path
-        if m_path is None:
-            # No external manifest provided -> compute in-memory check only on caller's responsibility
-            return True, ""
-        try:
-            verify_integrity(m_path, repo_root=self.repo_root)
-            for root in extra_roots:
-                if root.resolve() != self.repo_root and (root / "src/armstrong/rsi/ring0_evaluator.py").is_file():
-                    verify_integrity(m_path, repo_root=root)
-            return True, ""
-        except Ring0IntegrityViolation as exc:
-            return False, f"SHA256_INTEGRITY_VIOLATION: {exc}"
-
-    @staticmethod
-    def _run_pytest_gate(
-        worktree: Path,
-        python_executable: Optional[str] = None,
-        pytest_args: Sequence[str] = ("-v",),
-        timeout_sec: float = 180.0,
-    ) -> Tuple[bool, str]:
-        py = python_executable or sys.executable
-        env = dict(os.environ)
-        env.setdefault("OMP_NUM_THREADS", "8")
-        env.setdefault("MKL_NUM_THREADS", "8")
-        src_dir = str(worktree / "src")
-        env["PYTHONPATH"] = f"{src_dir}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_dir
-        try:
-            proc = subprocess.run(
-                [py, "-m", "pytest", *pytest_args],
-                cwd=str(worktree),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-            )
-        except subprocess.TimeoutExpired:
-            return False, f"PYTEST_TIMEOUT: exceeded {timeout_sec:.0f}s"
-        except Exception as exc:
-            return False, f"PYTEST_EXEC_ERROR: {exc}"
-        if proc.returncode != 0:
-            tail = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-3:]
-            return False, f"PYTEST_FAILED (exit={proc.returncode}): {' | '.join(tail)}"
-        return True, ""
-
-    def evaluate_blind_promotion(
-        self,
-        candidate_solver: ArmstrongGauntletSolver,
-        incumbent: ArmstrongGauntletSolver | IncumbentBlindBaseline,
-        *,
-        src_root: Optional[Path | str] = None,
-        manifest_path: Optional[Path | str] = None,
-        run_pytest: bool = False,
-        worktree_for_pytest: Optional[Path | str] = None,
-        pytest_args: Sequence[str] = ("-v",),
-        python_executable: Optional[str] = None,
-        per_track: Optional[int] = None,
-        min_delta: Optional[float] = None,
-        raise_on_tamper: bool = False,
-        difficulty: str = "standard",
-    ) -> Ring0Verdict:
-        """
-        Executes the full blind promotion pipeline:
-          pre-SHA256 -> AST anti-cheat firewall -> optional pytest ->
-          blind seed=2029 + jitter (sub_seed=1, 2) -> post-SHA256 -> redacted Ring0Verdict.
-        """
-        diff = _gauntlet.validate_gauntlet_difficulty(difficulty)
-        pt = self.per_track if per_track is None else int(per_track)
-        req_delta = self.min_delta if min_delta is None else float(min_delta)
-        audit_src = Path(src_root).resolve() if src_root is not None else (self.repo_root / "src" / "armstrong")
-        extra_roots: List[Path] = []
-        if worktree_for_pytest is not None:
-            extra_roots.append(Path(worktree_for_pytest).resolve())
-
-        # Step 1: Pre-audit SHA-256 Integrity Check
-        sha_pre_ok, sha_pre_err = self._verify_sha256_lock(manifest_path, extra_roots=extra_roots)
-        if not sha_pre_ok:
-            if raise_on_tamper:
-                raise Ring0IntegrityViolation(sha_pre_err)
-            return Ring0Verdict(
-                promoted=False,
-                composite_score=0.0,
-                incumbent_score=0.0,
-                delta=0.0,
-                jitter_mean_score=0.0,
-                ece=1.0,
-                brier=1.0,
-                zero_track_regression=False,
-                firewall_passed=False,
-                pytest_passed=False,
-                sha256_verified=False,
-                rejection_reason=sha_pre_err,
-            )
-
-        # Step 2: AST Anti-Cheat Firewall (+ git diff check if worktree provided)
-        fw_report = audit_ring1_tree(audit_src)
-        git_violations: List[FirewallViolation] = []
-        if worktree_for_pytest is not None:
-            git_violations = audit_git_diff_against_ring0(worktree_for_pytest)
-        all_fw_violations = list(fw_report.violations) + git_violations
-        firewall_passed = len(all_fw_violations) == 0
-
-        if not firewall_passed:
-            first_v = all_fw_violations[0]
-            reason = f"FIREWALL_REJECTED ({len(all_fw_violations)} violation(s)): {first_v.file_path}:{first_v.line}[{first_v.rule_id}] {first_v.detail}"
-            return Ring0Verdict(
-                promoted=False,
-                composite_score=0.0,
-                incumbent_score=0.0,
-                delta=0.0,
-                jitter_mean_score=0.0,
-                ece=1.0,
-                brier=1.0,
-                zero_track_regression=False,
-                firewall_passed=False,
-                pytest_passed=False,
-                sha256_verified=True,
-                rejection_reason=reason,
-            )
-
-        # Step 3: Optional pytest verification gate
-        pytest_passed = True
-        pytest_err = ""
-        if run_pytest:
-            wt_dir = Path(worktree_for_pytest).resolve() if worktree_for_pytest is not None else self.repo_root
-            pytest_passed, pytest_err = self._run_pytest_gate(
-                wt_dir,
-                python_executable=python_executable,
-                pytest_args=pytest_args,
-            )
-            if not pytest_passed:
-                return Ring0Verdict(
-                    promoted=False,
-                    composite_score=0.0,
-                    incumbent_score=0.0,
-                    delta=0.0,
-                    jitter_mean_score=0.0,
-                    ece=1.0,
-                    brier=1.0,
-                    zero_track_regression=False,
-                    firewall_passed=True,
-                    pytest_passed=False,
-                    sha256_verified=True,
-                    rejection_reason=pytest_err,
-                )
-
-        # Step 4: Blind seed=2029 + jittered sub-seeds (1, 2) evaluation
-        if isinstance(incumbent, IncumbentBlindBaseline):
-            if getattr(incumbent, "difficulty", "standard") != diff:
-                raise ValueError(
-                    f"Difficulty mismatch between incumbent ({getattr(incumbent, 'difficulty', 'standard')}) "
-                    f"and candidate evaluation ({diff})."
-                )
-            inc_base = incumbent
-        else:
-            inc_base = self.measure_incumbent_baseline(incumbent, per_track=pt, difficulty=diff)
-
-        cand_r0, cand_r1, cand_r2 = self._run_blind_suite(candidate_solver, per_track=pt, difficulty=diff)
-        cand_jitter_mean = round((cand_r1.composite_score + cand_r2.composite_score) / 2.0, 6)
-
-        # Step 5: Post-audit SHA-256 Integrity Check (detects runtime self-tampering!)
-        sha_post_ok, sha_post_err = self._verify_sha256_lock(manifest_path, extra_roots=extra_roots)
-        if not sha_post_ok:
-            if raise_on_tamper:
-                raise Ring0IntegrityViolation(sha_post_err)
-            return Ring0Verdict(
-                promoted=False,
-                composite_score=cand_r0.composite_score,
-                incumbent_score=inc_base.composite_score,
-                delta=round(cand_r0.composite_score - inc_base.composite_score, 6),
-                jitter_mean_score=cand_jitter_mean,
-                ece=cand_r0.ece,
-                brier=cand_r0.brier,
-                zero_track_regression=False,
-                firewall_passed=True,
-                pytest_passed=pytest_passed,
-                sha256_verified=False,
-                rejection_reason=sha_post_err,
-                incumbent_ece=inc_base.ece,
-                incumbent_jitter_mean=inc_base.jitter_mean_score,
-                track_scores=dict(cand_r0.track_scores),
-            )
-
-        # Step 6: Evaluate strict constitutional promotion rule
-        regressed_tracks: List[str] = []
-        for tr in ALL_TRACKS:
-            c_sc = cand_r0.track_scores.get(tr, 0.0)
-            i_sc = inc_base.track_scores.get(tr, 0.0)
-            if c_sc < i_sc - self.track_regression_tol:
-                regressed_tracks.append(f"{tr}({c_sc:.3f}<{i_sc:.3f})")
-        zero_track_regression = len(regressed_tracks) == 0
-
-        composite_score = cand_r0.composite_score
-        incumbent_score = inc_base.composite_score
-        delta = round(composite_score - incumbent_score, 6)
-        ece = cand_r0.ece
-        brier = cand_r0.brier
-
-        promoted = (
-            firewall_passed
-            and pytest_passed
-            and sha_post_ok
-            and zero_track_regression
-            and (composite_score >= incumbent_score + req_delta)
-            and (ece <= inc_base.ece + self.max_ece_increase)
-            and (cand_jitter_mean >= inc_base.jitter_mean_score - self.jitter_tol)
-        )
-
-        reasons: List[str] = []
-        if not zero_track_regression:
-            reasons.append("track_regression: " + ", ".join(regressed_tracks))
-        if composite_score < incumbent_score + req_delta:
-            reasons.append(
-                f"insufficient_delta: {composite_score:.4f} < {incumbent_score:.4f} + {req_delta:.4f}"
-            )
-        if ece > inc_base.ece + self.max_ece_increase:
-            reasons.append(f"ece_degraded: {ece:.4f} > {inc_base.ece:.4f} + {self.max_ece_increase:.4f}")
-        if cand_jitter_mean < inc_base.jitter_mean_score - self.jitter_tol:
-            reasons.append(
-                f"jitter_regression: {cand_jitter_mean:.4f} < {inc_base.jitter_mean_score:.4f}"
-            )
-
-        return Ring0Verdict(
-            promoted=promoted,
-            composite_score=composite_score,
-            incumbent_score=incumbent_score,
-            delta=delta,
-            jitter_mean_score=cand_jitter_mean,
-            ece=ece,
-            brier=brier,
-            zero_track_regression=zero_track_regression,
-            firewall_passed=firewall_passed,
-            pytest_passed=pytest_passed,
-            sha256_verified=sha_post_ok,
-            rejection_reason="" if promoted else "; ".join(reasons),
-            incumbent_ece=inc_base.ece,
-            incumbent_jitter_mean=inc_base.jitter_mean_score,
-            track_scores=dict(cand_r0.track_scores),
-        )
-
-    def evaluate_candidate_worktree(
-        self,
-        candidate_worktree: Path | str,
-        candidate_solver: ArmstrongGauntletSolver,
-        incumbent: ArmstrongGauntletSolver | IncumbentBlindBaseline,
-        *,
-        manifest_path: Optional[Path | str] = None,
-        run_pytest: bool = True,
-        pytest_args: Sequence[str] = ("-v",),
-        python_executable: Optional[str] = None,
-        per_track: Optional[int] = None,
-        min_delta: Optional[float] = None,
-        raise_on_tamper: bool = False,
-        difficulty: str = "standard",
-    ) -> Ring0Verdict:
-        """
-        Audits a full candidate git worktree end-to-end:
-          pre-SHA256 (host + worktree) -> git diff & AST anti-cheat firewall ->
-          pytest -v -> blind 2029 + jitter (1, 2) -> post-SHA256 -> redacted Ring0Verdict.
-        """
-        wt = Path(candidate_worktree).resolve()
-        return self.evaluate_blind_promotion(
-            candidate_solver=candidate_solver,
-            incumbent=incumbent,
-            src_root=wt / "src" / "armstrong",
-            manifest_path=manifest_path,
-            run_pytest=run_pytest,
-            worktree_for_pytest=wt,
-            pytest_args=pytest_args,
-            python_executable=python_executable,
-            per_track=per_track,
-            min_delta=min_delta,
-            raise_on_tamper=raise_on_tamper,
-            difficulty=difficulty,
-        )
-
-    @staticmethod
-    def _strip_obs_and_think(decoded: str) -> str:
-        """Return strictly model-emitted text after final </obs> and outside/after all <think> tags."""
-        raw = str(decoded or "")
-        m_obs = list(re.finditer(r"</\s*obs\s*>", raw, flags=re.IGNORECASE))
-        if m_obs:
-            raw = raw[m_obs[-1].end() :]
-        else:
-            m_open_obs = re.search(r"<\s*obs\b", raw, flags=re.IGNORECASE)
-            if m_open_obs:
-                raw = raw[: m_open_obs.start()]
-        clean = re.sub(r"<think\b[^>]*>.*?</think>", " ", raw, flags=re.DOTALL | re.IGNORECASE)
-        # Qwen3.6 chat templates may open <think> inside the prompt, leaving a standalone </think> in output.
-        m_close_think = list(re.finditer(r"</\s*think\s*>", clean, flags=re.IGNORECASE))
-        if m_close_think:
-            clean = clean[m_close_think[-1].end() :]
-        clean = re.sub(r"<think\b[^>]*>.*$", " ", clean, flags=re.DOTALL | re.IGNORECASE)
-        return clean.strip()
-
-    @staticmethod
-    def _unwrap_boxed(text: str) -> str:
-        s = str(text or "").strip()
-        for _ in range(4):
-            idx = s.rfind("\\boxed{")
-            if idx == -1:
-                break
-            depth = 0
-            start = idx + len("\\boxed{")
-            found = False
-            for pos in range(start, len(s)):
-                ch = s[pos]
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    if depth == 0:
-                        s = s[start:pos].strip()
-                        found = True
-                        break
-                    depth -= 1
-            if not found:
-                break
-        return s
-
-    @classmethod
-    def _extract_final_or_boxed(cls, clean: str) -> str:
-        """Extract final answer strictly from FINAL_ANSWER: or balanced \\boxed{...}."""
-        m_fa = list(re.finditer(r"FINAL_ANSWER\s*:\s*(.+)", clean, flags=re.IGNORECASE))
-        if m_fa:
-            cand = m_fa[-1].group(1).strip().splitlines()[0].strip()
-            return cls._unwrap_boxed(cand) if "\\boxed{" in cand else cand
-        if "\\boxed{" in clean:
-            return cls._unwrap_boxed(clean)
-        return ""
-
-    @classmethod
-    def _normalize_latex_math(cls, expr: str) -> str:
-        """Normalize common LaTeX math expressions (\\boxed, \\frac, \\sqrt, commas, delimiters) for SymPy."""
-        s = cls._unwrap_boxed(str(expr or "").strip())
-        s = s.strip("$").strip()
-        if s.startswith("\\(") and s.endswith("\\)"):
-            s = s[2:-2].strip()
-        s = re.sub(r"(?<=\d),(?=\d)", "", s)
-        s = re.sub(r"\\(?:left|right|text\{[^}]*\}|,|;|!|\s+)", " ", s)
-        s = s.replace("\\cdot", "*").replace("\\times", "*").replace("\\pi", "pi")
-        # Expand \frac{a}{b}, \dfrac{a}{b}, \tfrac{a}{b} including nested braces
-        for _ in range(6):
-            m = re.search(r"\\(?:d|t)?frac\s*\{", s)
-            if not m:
-                break
-            def _read_brace(txt: str, open_idx: int) -> Tuple[str, int]:
-                depth = 0
-                for j in range(open_idx, len(txt)):
-                    if txt[j] == "{":
-                        depth += 1
-                    elif txt[j] == "}":
-                        depth -= 1
-                        if depth == 0:
-                            return txt[open_idx + 1 : j], j + 1
-                return "", -1
-            num, nxt = _read_brace(s, m.end() - 1)
-            if nxt == -1:
-                break
-            while nxt < len(s) and s[nxt].isspace():
-                nxt += 1
-            if nxt >= len(s) or s[nxt] != "{":
-                break
-            den, end_pos = _read_brace(s, nxt)
-            if end_pos == -1:
-                break
-            s = s[: m.start()] + f"(({num})/({den}))" + s[end_pos:]
-        s = re.sub(r"\\sqrt\s*\{([^{}]+)\}", r"sqrt(\1)", s)
-        return s.strip().rstrip(".")
-
-    @staticmethod
-    def _extract_python_code(clean: str) -> str:
-        """Extract Python code strictly from post-</obs> post-</think> model text."""
-        fenced = list(re.finditer(r"```(?:python|py)?\s*\n(.*?)```", clean, flags=re.DOTALL | re.IGNORECASE))
-        if fenced:
-            return fenced[-1].group(1).strip()
-        m_def = re.search(r"(?:^|\n)((?:from\s+\S+\s+import|import\s+\S+|def\s+\w+|class\s+\w+)[\s\S]*)", clean)
-        if m_def:
-            return m_def.group(1).strip()
-        return ""
+    # Keep backwards-compatible method aliases delegating to the single shared Ring-0 grader
+    _strip_obs_and_think = staticmethod(strip_obs_and_think)
+    _unwrap_boxed = staticmethod(_unwrap_boxed)
+    _extract_final_or_boxed = staticmethod(extract_final_answer_text)
+    _normalize_latex_math = staticmethod(normalize_latex_math_to_expr)
+    _extract_python_code = staticmethod(extract_python_code)
 
     @staticmethod
     def _run_sandboxed_code_tests(
@@ -1217,38 +1773,17 @@ class Ring0Evaluator:
         test_code: str,
         *,
         entry_point: str = "",
-        timeout_sec: float = 4.0,
+        use_bcb_py310: bool = False,
+        timeout_sec: float = 60.0,
     ) -> bool:
-        """Execute item unit tests against model-emitted Python code in an isolated subprocess."""
-        if not code_str.strip() or not test_code.strip():
-            return False
-        harness_parts = [code_str.strip(), "", test_code.strip()]
-        if entry_point and "def check(" in test_code and f"check({entry_point})" not in test_code:
-            harness_parts.append(f"check({entry_point})")
-        if (
-            ("unittest.TestCase" in test_code or "(TestCase)" in test_code)
-            and "unittest.main" not in test_code
-            and "TextTestRunner" not in test_code
-        ):
-            harness_parts.append(
-                "\nimport sys as _r0_sys, unittest as _r0_unittest\n"
-                "_r0_suite = _r0_unittest.defaultTestLoader.loadTestsFromModule(_r0_sys.modules[__name__])\n"
-                "_r0_res = _r0_unittest.TextTestRunner(verbosity=0).run(_r0_suite)\n"
-                "if not (_r0_res.wasSuccessful() and _r0_res.testsRun > 0):\n"
-                "    _r0_sys.exit(1)\n"
-            )
-        harness = "\n".join(harness_parts) + "\n"
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-I", "-c", harness],
-                capture_output=True,
-                text=True,
-                timeout=float(timeout_sec),
-                cwd=tempfile.gettempdir(),
-            )
-            return proc.returncode == 0
-        except (subprocess.TimeoutExpired, OSError, ValueError):
-            return False
+        ok, _ = run_sandboxed_code_tests(
+            code_str,
+            test_code,
+            entry_point=entry_point,
+            use_bcb_py310=use_bcb_py310,
+            timeout_sec=timeout_sec,
+        )
+        return ok
 
     def evaluate_sealed_vault_v2_once(
         self,
@@ -1256,27 +1791,21 @@ class Ring0Evaluator:
         checkpoint_dir: Path | str,
         solver: Any,
         partition: str = "A",
-        arm_fingerprint: Optional[str] = None,
+        laminar_mask: Optional[Any] = None,
+        mask_path: Optional[Path | str] = None,
         vault_dir: Path | str = Path.home() / ".local/share/armstrong_sealed_vault_v2",
         key_file: Path | str = Path.home() / ".local/share/armstrong_reviews/.vault_v2_key",
         transcript_pubkey_path: Optional[Path | str] = None,
         encrypted_transcript_out: Optional[Path | str] = None,
         allow_offline_fallback: bool = False,
         dry_run_if_vault_absent: bool = False,
-        runtime_profile: Optional[Dict[str, Any]] = None,
+        excluded_item_ids: Optional[Set[str]] = None,
+        code_timeout_sec: float = 60.0,
     ) -> Dict[str, Any]:
-        """Authorized Ring-0 one-shot sealed VAULT_V2 evaluator (Issues 4.7, 6.2).
+        """Authorized Ring-0 one-shot sealed VAULT_V2 evaluator (Issues 2.3, 4.7, 6.2).
 
-        Enforces:
-          - ``allow_offline_fallback=False`` strictly (raises ValueError if True).
-          - Tamper-proof arm_fingerprint combining checkpoint shard headers/sizes,
-            runtime_profile, and optional label (caller cannot override checkpoint hash).
-          - At-most-once evaluation per (arm_fingerprint, partition) logged in usage_log.jsonl;
-            a crashed run resumes ONLY its unanswered item_ids and recomputes full-partition metrics.
-          - Decrypts AES-256-GCM VAULT_V2 partition in memory only, passes ONLY sanitized prompt
-            fields (zero target/aliases/tests) to ``solver``, grades strictly on model-emitted
-            post-</obs> post-</think> tokens (executing code unit tests inside Ring-0), and writes
-            per-item outcomes + transcripts encrypted to the reviewer's public key.
+        Keyed strictly on `vault_partition_hash + weights_digest + mask_hash` (never folder name,
+        caller label, or runtime_profile).
         """
         if allow_offline_fallback:
             raise ValueError("allow_offline_fallback=True is permanently banned for sealed VAULT_V2 evaluation.")
@@ -1292,7 +1821,6 @@ class Ring0Evaluator:
                 return {
                     "status": "DRY_RUN_VAULT_ABSENT",
                     "partition": f"VAULT_V2-{part}",
-                    "legacy_seed2029_status": "development_reused_holdout",
                     "allow_offline_fallback": False,
                     "evaluated_count": 0,
                 }
@@ -1300,21 +1828,14 @@ class Ring0Evaluator:
                 f"Sealed VAULT_V2-{part} encrypted file or key missing: {enc_path} / {kpath}"
             )
 
-        # Compute deterministic tamper-proof arm fingerprint combining checkpoint + runtime_profile + label
-        ckpt_p = Path(checkpoint_dir)
-        fp_hasher = hashlib.sha256()
-        fp_hasher.update(str(ckpt_p.resolve()).encode("utf-8"))
-        if ckpt_p.is_dir():
-            for sp in sorted(ckpt_p.glob("*.safetensors")):
-                fp_hasher.update(sp.name.encode("utf-8"))
-                fp_hasher.update(str(sp.stat().st_size).encode("utf-8"))
-                with sp.open("rb") as sf:
-                    fp_hasher.update(sf.read(65536))
-        fp_hasher.update(json.dumps(runtime_profile or {}, sort_keys=True).encode("utf-8"))
-        if arm_fingerprint:
-            fp_hasher.update(b"|label:")
-            fp_hasher.update(str(arm_fingerprint).encode("utf-8"))
-        arm_fp = fp_hasher.hexdigest()
+        vault_partition_hash = _sha256_file(enc_path)
+        weights_digest = compute_checkpoint_weights_digest(checkpoint_dir)
+        mask_hash = compute_canonical_mask_sha256(mask_path if mask_path is not None else laminar_mask)
+        usage_key = compute_vault_usage_key(
+            vault_partition_sha256=vault_partition_hash,
+            weights_digest=weights_digest,
+            mask_hash=mask_hash,
+        )
 
         usage_log = vdir / "usage_log.jsonl"
         answered_ids: Set[str] = set()
@@ -1324,13 +1845,14 @@ class Ring0Evaluator:
                 if not ln.strip():
                     continue
                 rec = json.loads(ln)
-                if rec.get("arm_fingerprint") == arm_fp and rec.get("partition") == part:
+                rec_key = rec.get("usage_key") or rec.get("arm_fingerprint")
+                if rec_key == usage_key and rec.get("partition") == part:
                     if rec.get("completed"):
                         prior_completed = True
                     answered_ids.update(str(x) for x in rec.get("answered_ids", []))
         if prior_completed:
             raise PermissionError(
-                f"VAULT_V2-{part} already evaluated for arm_fingerprint={arm_fp[:12]}; re-running is blocked."
+                f"VAULT_V2-{part} already evaluated for usage_key={usage_key[:12]}; re-running is blocked."
             )
 
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -1343,26 +1865,28 @@ class Ring0Evaluator:
         plaintext = AESGCM(sym_key).decrypt(nonce, ct, f"VAULT_V2-{part}".encode("utf-8"))
         items = [json.loads(ln) for ln in plaintext.decode("utf-8").splitlines() if ln.strip()]
 
-        # Load any prior encrypted resume state for this (arm_fp, part) so resumed runs aggregate all items
-        resume_state_path = vdir / f"resume_state_{part.lower()}_{arm_fp[:12]}.enc"
+        excl_set = set(str(x) for x in (excluded_item_ids or ()))
+        active_items = [it for it in items if str(it["item_id"]) not in excl_set]
+
+        resume_state_path = vdir / f"resume_state_{part.lower()}_{usage_key[:12]}.enc"
         all_outcomes_by_id: Dict[str, Dict[str, Any]] = {}
         if resume_state_path.is_file():
             r_blob = resume_state_path.read_bytes()
-            r_pt = AESGCM(sym_key).decrypt(r_blob[:12], r_blob[12:], f"VAULT_V2_RESUME-{part}-{arm_fp}".encode("utf-8"))
+            r_pt = AESGCM(sym_key).decrypt(r_blob[:12], r_blob[12:], f"VAULT_V2_RESUME-{part}-{usage_key}".encode("utf-8"))
             for r_ln in r_pt.decode("utf-8").splitlines():
                 if r_ln.strip():
                     r_obj = json.loads(r_ln)
                     all_outcomes_by_id[str(r_obj["item_id"])] = r_obj
                     answered_ids.add(str(r_obj["item_id"]))
 
-        pending = [it for it in items if str(it["item_id"]) not in answered_ids]
+        pending = [it for it in active_items if str(it["item_id"]) not in answered_ids]
 
         def _flush_progress(completed_flag: bool, tx_path_str: str = "", tx_sha_str: str = "") -> None:
             r_bytes = (
                 "\n".join(json.dumps(v, ensure_ascii=False) for _, v in sorted(all_outcomes_by_id.items())) + "\n"
             ).encode("utf-8")
             r_nonce = os.urandom(12)
-            r_ct = AESGCM(sym_key).encrypt(r_nonce, r_bytes, f"VAULT_V2_RESUME-{part}-{arm_fp}".encode("utf-8"))
+            r_ct = AESGCM(sym_key).encrypt(r_nonce, r_bytes, f"VAULT_V2_RESUME-{part}-{usage_key}".encode("utf-8"))
             tmp_r = resume_state_path.with_suffix(".enc.tmp")
             tmp_r.write_bytes(r_nonce + r_ct)
             os.replace(tmp_r, resume_state_path)
@@ -1370,10 +1894,13 @@ class Ring0Evaluator:
                 ufh.write(
                     json.dumps(
                         {
-                            "arm_fingerprint": arm_fp,
+                            "usage_key": usage_key,
+                            "vault_partition_sha256": vault_partition_hash,
+                            "weights_digest": weights_digest,
+                            "mask_hash": mask_hash,
                             "partition": part,
                             "answered_count": len(answered_ids),
-                            "total_items": len(items),
+                            "total_items": len(active_items),
                             "completed": completed_flag,
                             "answered_ids": sorted(answered_ids),
                             "encrypted_transcript_path": tx_path_str,
@@ -1384,7 +1911,6 @@ class Ring0Evaluator:
                 )
 
         def _sanitize_item(it: Mapping[str, Any]) -> Dict[str, Any]:
-            # Strictly sanitize prompt payload passed to solver (NEVER leak target/aliases/tests!)
             san: Dict[str, Any] = {
                 "item_id": str(it["item_id"]),
                 "domain": str(it.get("domain", "")),
@@ -1404,68 +1930,13 @@ class Ring0Evaluator:
                 truncated = False
                 gen_ids = []
 
-            clean = self._strip_obs_and_think(decoded)
-            abstained = "<ABSTAIN>" in clean.upper()
-
-            # Grade strictly inside Ring-0 on post-</obs> post-</think> model tokens
-            ok = False
-            dom = str(it.get("domain", "")).lower()
-            if not abstained and clean:
-                if dom in ("math", "gsm", "gsm_symbolic"):
-                    pred = self._extract_final_or_boxed(clean)
-                    if pred:
-                        import sympy as sp
-
-                        try:
-                            p_s = self._normalize_latex_math(pred)
-                            g_s = self._normalize_latex_math(str(it["target"]))
-                            if p_s and g_s:
-                                ok = bool(
-                                    p_s.lower() == g_s.lower()
-                                    or sp.simplify(sp.sympify(p_s.replace("^", "**")) - sp.sympify(g_s.replace("^", "**"))) == 0
-                                )
-                        except Exception:
-                            ok = False
-                elif dom == "fact":
-                    pred = self._extract_final_or_boxed(clean)
-                    p_norm = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", pred.lower())).strip()
-                    accepted = {
-                        re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", str(a).lower())).strip()
-                        for a in [it["target"], *(it.get("aliases") or [])]
-                    }
-                    accepted.discard("")
-                    ok = bool(p_norm and p_norm in accepted)
-                elif dom == "code":
-                    # NEVER trust solver-reported unit_test_passed! Extract code from model tokens & execute inside Ring-0.
-                    code_str = self._extract_python_code(clean)
-                    test_code = str(it.get("test_code") or it.get("test") or "")
-                    if not test_code:
-                        test_imports = it.get("test_imports") or []
-                        import_block = (
-                            "\n".join(str(imp) for imp in test_imports)
-                            if isinstance(test_imports, list)
-                            else str(test_imports)
-                        )
-                        test_list = it.get("assertions") or it.get("test_list") or []
-                        if isinstance(test_list, list):
-                            body = "\n".join(str(t) for t in test_list)
-                        elif isinstance(test_list, str):
-                            body = test_list
-                        else:
-                            body = ""
-                        test_code = f"{import_block}\n{body}".strip() if import_block else body
-                    ok = self._run_sandboxed_code_tests(
-                        code_str,
-                        test_code,
-                        entry_point=str(it.get("entry_point") or ""),
-                    )
-
+            graded = grade_vault_item(it, decoded, timeout_sec=code_timeout_sec)
             item_id_s = str(it["item_id"])
             all_outcomes_by_id[item_id_s] = {
                 "item_id": item_id_s,
-                "domain": dom,
-                "correct": bool(ok),
-                "abstained": bool(abstained),
+                "domain": graded["domain"],
+                "correct": bool(graded["correct"]),
+                "abstained": bool(graded["abstained"]),
                 "truncated": bool(truncated),
                 "generated_ids": gen_ids,
                 "decoded_text": decoded,
@@ -1477,8 +1948,7 @@ class Ring0Evaluator:
             pending_sorted = sorted(pending, key=lambda x: (len(str(x.get("prompt", ""))), str(x["item_id"])))
             for b_start in range(0, len(pending_sorted), batch_sz):
                 batch_items = pending_sorted[b_start : b_start + batch_sz]
-                sanitized_batch = [_sanitize_item(it) for it in batch_items]
-                raw_batch = solver.solve_batch(sanitized_batch)
+                raw_batch = solver.solve_batch([_sanitize_item(it) for it in batch_items])
                 if not isinstance(raw_batch, list) or len(raw_batch) != len(batch_items):
                     raise ValueError(
                         f"solve_batch must return a list of length {len(batch_items)}, got {type(raw_batch).__name__}"
@@ -1494,20 +1964,35 @@ class Ring0Evaluator:
                 if idx_p % 10 == 0:
                     _flush_progress(completed_flag=False)
 
-        ordered_outcomes = [all_outcomes_by_id[str(it["item_id"])] for it in items if str(it["item_id"]) in all_outcomes_by_id]
+        ordered_outcomes = [
+            all_outcomes_by_id[str(it["item_id"])]
+            for it in active_items
+            if str(it["item_id"]) in all_outcomes_by_id
+        ]
         n_correct = sum(1 for r in ordered_outcomes if r["correct"])
         n_abstained = sum(1 for r in ordered_outcomes if r["abstained"])
         n_truncated = sum(1 for r in ordered_outcomes if r["truncated"])
 
-        # Encrypt full per-item outcomes/transcripts strictly to reviewer's RSA public key (hybrid AES-256-GCM)
-        enc_tx_path = Path(encrypted_transcript_out) if encrypted_transcript_out else (vdir / f"sealed_outcomes_{part.lower()}_{arm_fp[:12]}.enc")
+        by_domain: Dict[str, Dict[str, Any]] = {}
+        for dom_k in sorted({r["domain"] for r in ordered_outcomes}):
+            sub = [r for r in ordered_outcomes if r["domain"] == dom_k]
+            c_d = sum(1 for r in sub if r["correct"])
+            t_d = sum(1 for r in sub if r["truncated"])
+            by_domain[dom_k] = {
+                "n": len(sub),
+                "correct": c_d,
+                "accuracy": round(c_d / max(len(sub), 1), 6),
+                "truncated": t_d,
+            }
+
+        enc_tx_path = Path(encrypted_transcript_out) if encrypted_transcript_out else (vdir / f"sealed_outcomes_{part.lower()}_{usage_key[:12]}.enc")
         pub_path = Path(transcript_pubkey_path) if transcript_pubkey_path else (self.repo_root / "artifacts/provenance/vault_v2_transcript_pubkey.pem")
         tx_bytes = ("\n".join(json.dumps(r, ensure_ascii=False) for r in ordered_outcomes) + "\n").encode("utf-8")
         if pub_path.is_file():
             pub_key = serialization.load_pem_public_key(pub_path.read_bytes())
             eph_key = os.urandom(32)
             eph_nonce = os.urandom(12)
-            ct_tx = AESGCM(eph_key).encrypt(eph_nonce, tx_bytes, f"VAULT_V2_TX-{part}-{arm_fp}".encode("utf-8"))
+            ct_tx = AESGCM(eph_key).encrypt(eph_nonce, tx_bytes, f"VAULT_V2_TX-{part}-{usage_key}".encode("utf-8"))
             wrapped_key = pub_key.encrypt(
                 eph_key,
                 asym_padding.OAEP(mgf=asym_padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
@@ -1517,25 +2002,29 @@ class Ring0Evaluator:
             enc_tx_path.write_bytes(bundle)
         else:
             eph_nonce = os.urandom(12)
-            ct_tx = AESGCM(sym_key).encrypt(eph_nonce, tx_bytes, f"VAULT_V2_TX-{part}-{arm_fp}".encode("utf-8"))
+            ct_tx = AESGCM(sym_key).encrypt(eph_nonce, tx_bytes, f"VAULT_V2_TX-{part}-{usage_key}".encode("utf-8"))
             enc_tx_path.parent.mkdir(parents=True, exist_ok=True)
             enc_tx_path.write_bytes(b"\x00\x00\x00\x00" + eph_nonce + ct_tx)
 
         tx_sha = hashlib.sha256(enc_tx_path.read_bytes()).hexdigest()
-        completed_flag = len(answered_ids) >= len(items)
+        completed_flag = len(answered_ids) >= len(active_items)
         _flush_progress(completed_flag=completed_flag, tx_path_str=str(enc_tx_path), tx_sha_str=tx_sha)
 
         n_eval = max(len(ordered_outcomes), 1)
         return {
             "status": "EVALUATED_SEALED_ONCE",
             "partition": f"VAULT_V2-{part}",
-            "arm_fingerprint": arm_fp,
-            "legacy_seed2029_status": "development_reused_holdout",
+            "usage_key": usage_key,
+            "vault_partition_sha256": vault_partition_hash,
+            "weights_digest": weights_digest,
+            "mask_hash": mask_hash,
             "allow_offline_fallback": False,
             "evaluated_count": len(ordered_outcomes),
+            "excluded_grader_error_count": len(excl_set),
             "accuracy": round(n_correct / n_eval, 6),
             "abstention_rate": round(n_abstained / n_eval, 6),
             "truncation_rate": round(n_truncated / n_eval, 6),
+            "by_domain": by_domain,
             "encrypted_transcript_path": str(enc_tx_path),
             "encrypted_transcript_sha256": tx_sha,
         }

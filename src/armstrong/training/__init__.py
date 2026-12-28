@@ -4,10 +4,6 @@ import importlib
 from typing import Any, Dict, Tuple
 
 _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
-    "DistillationTrajectoryRewriter": (".distill_rewriter", "DistillationTrajectoryRewriter"),
-    "RewrittenToolCall": (".distill_rewriter", "RewrittenToolCall"),
-    "RewrittenTrajectory": (".distill_rewriter", "RewrittenTrajectory"),
-    "extract_obs_char_spans": (".distill_rewriter", "extract_obs_char_spans"),
     "GigpoAdvantageResult": (".tree_grpo_loss", "GigpoAdvantageResult"),
     "TreeBranchSample": (".tree_grpo_loss", "TreeBranchSample"),
     "TreeGrpoLoss": (".tree_grpo_loss", "TreeGrpoLoss"),
@@ -15,12 +11,6 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "build_brain_v1_obs_mask": (".tree_grpo_loss", "build_brain_v1_obs_mask"),
     "compute_gigpo_advantages": (".tree_grpo_loss", "compute_gigpo_advantages"),
     "configure_qwen35_moe_checkpointing": (".tree_grpo_loss", "configure_qwen35_moe_checkpointing"),
-    "MoeRlvrPolicyConfig": (".moe_rlvr_stabilizer", "MoeRlvrPolicyConfig"),
-    "MoeRlvrStabilizer": (".moe_rlvr_stabilizer", "MoeRlvrStabilizer"),
-    "R3RoutingReplayLock": (".moe_rlvr_stabilizer", "R3RoutingReplayLock"),
-    "is_1d_rmsnorm_param": (".moe_rlvr_stabilizer", "is_1d_rmsnorm_param"),
-    "is_router_gate_param": (".moe_rlvr_stabilizer", "is_router_gate_param"),
-    "resolve_moe_rlvr_policy": (".moe_rlvr_stabilizer", "resolve_moe_rlvr_policy"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS.keys())

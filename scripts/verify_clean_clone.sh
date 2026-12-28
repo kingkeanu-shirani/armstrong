@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Project Armstrong v1.1.0-audit — Clean-Clone CI & Reproducibility Gate
-# Clones committed HEAD into a fresh temporary directory with ZERO untracked files
+# Project Armstrong v1.1.1 — Clean-Clone CI & Reproducibility Gate
+# Clones committed HEAD into a unique temporary directory with ZERO untracked files
 # and verifies shell syntax, Ring-0 SHA-256 integrity, Ring-1 AST firewall, secret scan,
-# required tracked provenance files, and full unsharded pytest.
+# real runtime entry-point import isolation, and full unsharded pytest.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,7 +11,7 @@ if [[ ! -x "${PYTHON_BIN}" ]]; then
   PYTHON_BIN="$(command -v python3)"
 fi
 
-CLONE_DIR="${ARMSTRONG_CLEAN_CLONE_DIR:-/tmp/armstrong_clean_clone_test}"
+CLONE_DIR="${ARMSTRONG_CLEAN_CLONE_DIR:-$(mktemp -d /tmp/armstrong_clean_clone_XXXXXX)}"
 cleanup() {
   rm -rf "${CLONE_DIR}"
 }
@@ -58,13 +58,25 @@ if findings:
 print("[clean-clone] Ring-1 AST firewall: 0 violations")
 PY
 
-echo "[clean-clone] 3/5: Default package import isolation (Feature Freeze 7.8)..."
+echo "[clean-clone] 3/5: Real entry-point import isolation (Feature Freeze 7.8)..."
 PYTHONPATH="${CLONE_DIR}/src" "${PYTHON_BIN}" -c "
-import sys
-import armstrong, armstrong.cortex, armstrong.runtime, armstrong.subcortical, armstrong.rsi, armstrong.memory, armstrong.training, armstrong.cerebellum
-leaked = [m for m in sys.modules if '.experimental' in m]
-assert not leaked, f'Default import leaked experimental modules: {leaked}'
-print('[clean-clone] Default package import isolation: OK')
+import pathlib, sys
+import armstrong.runtime.live_decoder as live_decoder
+import armstrong.runtime.orchestrator as orchestrator
+import armstrong.cli as cli
+from armstrong.config import ArmstrongConfig
+
+cfg = ArmstrongConfig()
+assert cfg.subcortical.acc_ghost_enabled is False
+assert cfg.subcortical.enable_late_layer_prefill_skip is False
+assert cfg.brain4.enable_brain_layout_4 is False
+assert cfg.chap.use_contrastive_chap is False
+
+leaked = [m for m in sys.modules if '.experimental' in m or m.endswith('.experimental')]
+assert not leaked, f'Real entry-point import leaked experimental modules: {leaked}'
+assert not pathlib.Path('src/armstrong/experimental').exists(), 'src/armstrong/experimental must not exist'
+assert not pathlib.Path('src/armstrong/rsi/experimental').exists(), 'src/armstrong/rsi/experimental must not exist'
+print('[clean-clone] Real entry-point import isolation: OK')
 "
 
 echo "[clean-clone] 4/5: Running scripts/20 --dry-run preflight..."

@@ -11,21 +11,10 @@ from armstrong.cortex.chap_surgery import BrodmannLaminarMask, ChapSaliencyProfi
 from armstrong.cortex.packer import CheckpointSurgicalPacker
 from armstrong.cortex.substrate import CorticalSubstrate, SyntheticQwen36MoE
 from armstrong.memory.hipporag_graph import KnowledgeTriple
-from armstrong.probes import write_probes_jsonl
 from armstrong.runtime.orchestrator import ArmstrongBrainOrchestrator
 from armstrong.sleep.consolidation_loop import EpisodeRecord, SleepConsolidationDaemon
 
 console = Console()
-
-
-def cmd_build_probes() -> None:
-    parser = argparse.ArgumentParser(description="Generate Armstrong CHAP contrastive calibration probes.")
-    parser.add_argument("--out-dir", default="probes", help="Output directory for D_reason/D_trivia/D_arith JSONL.")
-    parser.add_argument("--count", type=int, default=200, help="Sequences per split.")
-    args = parser.parse_args()
-    paths = write_probes_jsonl(args.out_dir, count_per_split=args.count)
-    for split, p in paths.items():
-        console.print(f"[green]Wrote[/green] {split}: {p}")
 
 
 def cmd_profile_chap() -> None:
@@ -153,9 +142,9 @@ def cmd_demo_agent() -> None:
         f"GHOST_CALC={int(s['excised_ghost_calc'])}",
     )
     table.add_row(
-        "ACC Ghost Nociception",
-        f"Alarm={trace_calc.alarm.kind.value} | Peak Calc Mass={trace_calc.alarm.peak_calc_mass:.3f} "
-        f"on layers {trace_calc.alarm.trigger_layers}",
+        "ACC Ghost Monitor",
+        f"Enabled={cfg.subcortical.acc_ghost_enabled} | Alarm={trace_calc.alarm.kind.value} | "
+        f"Peak Calc Mass={trace_calc.alarm.peak_calc_mass:.3f} on layers {trace_calc.alarm.trigger_layers}",
     )
     table.add_row(
         "Basal Ganglia & MCP",
@@ -166,7 +155,7 @@ def cmd_demo_agent() -> None:
         f"Skill `{receipt.tool_name}` accepted={receipt.accepted} ({receipt.fuzz_trials_run} fuzz trials)",
     )
     table.add_row(
-        "Titans & Sleep Daemon",
-        f"Titans writes={brain.titans.write_events} | Consolidated triples={sleep_report.triples_consolidated}",
+        "Sleep Daemon",
+        f"Consolidated triples={sleep_report.triples_consolidated}",
     )
     console.print(table)

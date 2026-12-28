@@ -1,4 +1,4 @@
-# Project Armstrong — Local RTX 5090 (32 GB GDDR7, SM120 Blackwell) Configuration
+# Project Armstrong — Local Configuration
 project:
   name: "armstrong"
   codename: "One Small Step"
@@ -16,41 +16,38 @@ substrate:
   num_experts_per_tok: 8
   moe_intermediate_size: 512
   shared_expert_intermediate_size: 512
-  full_attention_interval: 4   # Layers 3, 7, 11, ..., 39 are Gated Full Attention; others are Gated DeltaNet
+  full_attention_interval: 4
   mtp_num_hidden_layers: 1
   max_position_embeddings: 262144
   vocab_size: 248320
 
 chap_surgery:
-  lambda_trivia: 1.15
-  lambda_arith: 1.25
-  super_expert_top_quantile: 0.05  # Lock top 5% universal reasoning backbone across all domains
-  min_active_experts_per_layer: 16 # Safety floor >= 2x top_k (8)
-  # Brodmann-inspired laminar retention schedule across the 10 hybrid macro-blocks (40 layers)
+  use_contrastive_chap: false
+  lambda_trivia: 0.0
+  lambda_arith: 0.0
+  super_expert_top_quantile: 0.05
+  min_active_experts_per_layer: 16
   laminar_retention:
-    sensory_syntactic_layers_0_11: 0.85   # Preserve lexical, code AST, and multimodal token grounding
-    associative_memory_layers_12_31: 0.38 # Deep excision of encyclopedic trivia & rote multiplication tables
-    prefrontal_exec_layers_32_39: 0.75    # Preserve tool formatting, verification, and executive planning
+    sensory_syntactic_layers_0_11: 0.85
+    associative_memory_layers_12_31: 0.38
+    prefrontal_exec_layers_32_39: 0.75
 
 subcortical:
   acc_ghost_monitor:
-    tau_fact_default: 0.22     # Pre-mask router probability mass into GHOST_FACT receptors triggering retrieval
-    tau_calc_default: 0.18     # Pre-mask router probability mass into GHOST_CALC receptors triggering SymPy/Python
+    acc_ghost_enabled: false
+    acc_ghost_thresholds_path: null
+    tau_fact_default: 0.22
+    tau_calc_default: 0.18
     consecutive_spike_tokens: 2
   mtp_free_energy:
-    kl_ignition_threshold: 0.85 # JSD / KL divergence threshold between NEXTN MTP head and main LM head
+    kl_ignition_threshold: 0.85
     entropy_spike_threshold: 3.4
   thalamus_gate:
     max_observation_tokens: 512
-    enable_late_layer_prefill_skip: true
-    prefill_skip_layer_range: [24, 36] # Skip routed MoE FFN on passive tool-payload tokens (keep shared expert)
+    enable_late_layer_prefill_skip: false
+    prefill_skip_layer_range: [24, 36]
 
 memory:
-  titans:
-    adapter_rank: 16
-    surprise_write_threshold: 0.70
-    base_forgetting_decay: 0.985
-    fast_lr: 0.015
   hipporag:
     ppr_damping: 0.85
     top_k_nodes: 8
@@ -60,44 +57,8 @@ cerebellum:
   fuzz_examples: 40
   tool_timeout_sec: 4.0
 
-omega:
-  enable_omega: false
-  enable_cognitive_grammar: false
-  enable_case_dynamic_k: false
-  case_k_min: 4
-  case_k_max: 8
-  case_eta: 0.90
-  enable_recurrent_depth: false
-  recurrent_layer_range: [24, 36]
-  recurrent_max_steps: 3
-  recurrent_halt_kl: 0.05
-  enable_ephemeral_ttt: false
-  enable_null_space_plasticity: false
-  enable_conformal_epistemic: false
-  enable_varentropy_deepconf: false
-
-connectome:
-  enable_connectome_3d: false
-  default_thalamic_mode: "BALANCED"
-  trn_beta_core: 0.90
-  trn_beta_matrix: 0.10
-  tau_core: 0.78
-  tau_matrix: 1.25
-  enable_matryoshka_slicing: false
-  default_slice_tier: "SLICE_FULL_22P9B"
-  enable_ridge_compensation: false
-  ridge_lambda: 0.01
-
-endogenous_rsi:
-  enable_endogenous_rsi: false
-  airgap_enforced: true
-  accept_alpha_mid_p: 0.05
-  max_nullspace_kl: 0.00001
-  max_mtp_kl_spike: 0.05
-  generations_per_epoch: 5
-
 brain4:
-  enable_brain_layout_4: true
+  enable_brain_layout_4: false
   dg_expansion_factor: 6
   dg_sparsity_k: 16
   amygdala_escalation_threshold: 0.55

@@ -283,6 +283,54 @@ def validate_checkpoint_dir(checkpoint_dir: str | Path) -> Dict[str, Any]:
     }
 
 
+def verify_health_report_for_publish(
+    checkpoint_dir: str | Path,
+    health_report_path: str | Path | None = None,
+) -> Dict[str, Any]:
+    """Fail-closed publish gate (Issues 4.2 & 6.3): refuses publishing unless a passing
+    health report exists for the EXACT content-addressed weights in `checkpoint_dir`.
+    """
+    from armstrong.cortex.checkpoint_health_audit import audit_checkpoint_reports
+    from armstrong.rsi.ring0_evaluator import compute_checkpoint_weights_digest
+
+    ckpt_path = Path(checkpoint_dir)
+    rep_path = Path(health_report_path) if health_report_path is not None else (ckpt_path / "checkpoint_health_report.json")
+    if not rep_path.is_file():
+        raise ValueError(
+            f"Refusing to publish {ckpt_path}: missing required passing health report at {rep_path}."
+        )
+    try:
+        raw = json.loads(rep_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Refusing to publish {ckpt_path}: corrupted health report JSON at {rep_path}: {exc}") from exc
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"Refusing to publish {ckpt_path}: empty health report at {rep_path}.")
+
+    actual_digest = compute_checkpoint_weights_digest(ckpt_path)
+    reported_digest = str(raw.get("weights_digest", "")).strip().lower()
+    if not reported_digest or reported_digest != actual_digest:
+        raise ValueError(
+            f"Refusing to publish {ckpt_path}: health report weights_digest mismatch "
+            f"(report={reported_digest!r} vs actual={actual_digest!r})."
+        )
+
+    audit = audit_checkpoint_reports(
+        stage1_proof2_report=raw.get("stage1_proof2_report"),
+        stage2_omega_report=raw.get("stage2_omega_report"),
+        live_metrics=raw.get("live_metrics"),
+    )
+    if not audit.healthy or raw.get("healthy") is False:
+        raise ValueError(
+            f"Refusing to publish {ckpt_path}: checkpoint failed health audit: {audit.reasons}"
+        )
+    return {
+        "health_report_path": str(rep_path.resolve()),
+        "weights_digest": actual_digest,
+        "healthy": True,
+        "audit": audit.to_dict(),
+    }
+
+
 def upload_checkpoint_dir(
     checkpoint_dir: str | Path,
     repo_id: str,
@@ -290,13 +338,19 @@ def upload_checkpoint_dir(
     token: str | None = None,
     commit_message: str = "Upload verified Project Armstrong pruned checkpoint",
     enable_hf_transfer: bool = False,
+    health_report_path: str | Path | None = None,
 ) -> Dict[str, Any]:
-    """Validates and uploads a packed checkpoint directory using `huggingface_hub` v2.x `HfApi`."""
+    """Validates checkpoint integrity AND passing health report for exact weights before publishing."""
+    from armstrong.integrity.anti_regression_gates import validate_anchor_repo_allowed
+
+    validate_anchor_repo_allowed(repo_id)
     transfer_config = configure_transfer_environment(enable_hf_transfer=enable_hf_transfer)
+
+    manifest = validate_checkpoint_dir(checkpoint_dir)
+    health_gate = verify_health_report_for_publish(checkpoint_dir, health_report_path=health_report_path)
 
     from huggingface_hub import HfApi
 
-    manifest = validate_checkpoint_dir(checkpoint_dir)
     pre_upload_summary = build_pre_upload_summary(manifest)
     _log_pre_upload_summary(manifest, transfer_config)
 
@@ -335,6 +389,7 @@ def upload_checkpoint_dir(
         "upload_mb_s": round(upload_mb_s, 3),
         "transfer_config": transfer_config,
         "pre_upload_summary": pre_upload_summary,
+        "health_gate": health_gate,
         "manifest": manifest,
     }
 
@@ -367,11 +422,17 @@ def main() -> None:
         action="store_true",
         help="Enable high-bandwidth transfer settings (HF_XET_HIGH_PERFORMANCE=1 and HF_HUB_ENABLE_HF_TRANSFER=1 if installed).",
     )
+    parser.add_argument(
+        "--health-report",
+        default=None,
+        help="Path to passing checkpoint health report JSON bound to this checkpoint's weights_digest.",
+    )
     args = parser.parse_args()
 
     if args.dry_run:
         transfer_config = configure_transfer_environment(enable_hf_transfer=bool(args.enable_hf_transfer))
         manifest = validate_checkpoint_dir(args.checkpoint_dir)
+        health_gate = verify_health_report_for_publish(args.checkpoint_dir, health_report_path=args.health_report)
         pre_upload_summary = build_pre_upload_summary(manifest)
         _log_pre_upload_summary(manifest, transfer_config)
         print(
@@ -383,6 +444,7 @@ def main() -> None:
                     "commit_message": args.commit_message,
                     "transfer_config": transfer_config,
                     "pre_upload_summary": pre_upload_summary,
+                    "health_gate": health_gate,
                     "manifest": manifest,
                 },
                 indent=2,
@@ -400,6 +462,7 @@ def main() -> None:
         token=args.token,
         commit_message=args.commit_message,
         enable_hf_transfer=bool(args.enable_hf_transfer),
+        health_report_path=args.health_report,
     )
     print(json.dumps(result, indent=2))
 

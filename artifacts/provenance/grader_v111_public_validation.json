@@ -1,0 +1,90 @@
+{
+  "math": {
+    "n": 60,
+    "ref_passed": 60,
+    "wrong_passed": 0
+  },
+  "fact": {
+    "n": 60,
+    "ref_passed": 60,
+    "wrong_passed": 0
+  },
+  "datasets": {
+    "humanevalplus": {
+      "n": 164,
+      "ref_passed": 163,
+      "ref_pass_rate": 0.993902,
+      "wrong_checked": 30,
+      "wrong_passed": 0,
+      "failed_items": [
+        [
+          "HumanEval/32",
+          "NONZERO",
+          "_ns[\"check\"](_r0_ns[_r0_ep])\n  File \"<tests>\", line 16, in check\nTypeError: Value after * must be an iterable, not float"
+        ]
+      ]
+    },
+    "mbppplus": {
+      "n": 378,
+      "ref_passed": 378,
+      "ref_pass_rate": 1.0,
+      "wrong_checked": 30,
+      "wrong_passed": 0,
+      "failed_items": []
+    },
+    "bigcodebench_v014": {
+      "n_total": 1140,
+      "n_offline_infra_excluded": 5,
+      "n_non_excluded": 1135,
+      "ref_passed": 1131,
+      "ref_pass_rate_non_excluded": 0.996476,
+      "wrong_checked": 30,
+      "wrong_passed": 0,
+      "offline_infra_excluded_items": [
+        {
+          "task_id": "BigCodeBench/101",
+          "reason": "Temporary failure in name resolution"
+        },
+        {
+          "task_id": "BigCodeBench/314",
+          "reason": "Temporary failure in name resolution"
+        },
+        {
+          "task_id": "BigCodeBench/590",
+          "reason": "Temporary failure in name resolution"
+        },
+        {
+          "task_id": "BigCodeBench/1005",
+          "reason": "Temporary failure in name resolution"
+        },
+        {
+          "task_id": "BigCodeBench/1012",
+          "reason": "Temporary failure in name resolution"
+        }
+      ],
+      "other_failed_items": [
+        {
+          "task_id": "BigCodeBench/176",
+          "status": "NONZERO",
+          "err": "{'8.8.4.4': None}\n+ {'8.8.4.4': 'dns.google'}\n\n----------------------------------------------------------------------\nRan 5 tests in 0.003s\n\nFAILED (failures=2)"
+        },
+        {
+          "task_id": "BigCodeBench/461",
+          "status": "TIMEOUT",
+          "err": ""
+        },
+        {
+          "task_id": "BigCodeBench/1040",
+          "status": "TIMEOUT",
+          "err": ""
+        },
+        {
+          "task_id": "BigCodeBench/1104",
+          "status": "TIMEOUT",
+          "err": ""
+        }
+      ]
+    }
+  },
+  "elapsed_sec": 181.51
+}

@@ -1,0 +1,17 @@
+{
+  "stage": "step1_and_step2_ring0_reseal_v111",
+  "reason": "Dropped retired agi_gauntlet.py, public_agi_benchmarks.py, external_benchmark_vault.py from RING0_PROTECTED_FILES and unified Ring-0 grader with Step 2 + Step 5.3 fixes.",
+  "old_files": {
+    "src/armstrong/eval_harness.py": "3cbf14fc0ab673227155dfb5d6ef7c6129c8a30df32830ff6e0e7172f5a6f2f0",
+    "src/armstrong/rsi/agi_gauntlet.py": "5ea406706ff8c9495dee62c72cef96946593f644fed2a3cc61e84333df0cd3ed",
+    "src/armstrong/rsi/external_benchmark_vault.py": "ca4da143109a9ddfd281e1d06aaa71dd54c64848aa7ee440970190c2ede5da49",
+    "src/armstrong/rsi/public_agi_benchmarks.py": "acadfd8f7a2d7401e516506b0258f230ba20d231b4432175708e1a71d8b0ecd5",
+    "src/armstrong/rsi/ring0_evaluator.py": "5a68c4fd1c1a6a55943288c3182ef1ea5cc4bb8f0f32652a360cc8e9734a4ea3",
+    "tests/test_ring0_integrity.py": "da52976144cacb4ee6426a080cd5803eeb9a85e6ee2e725ec5c15f23218f654f"
+  },
+  "new_files": {
+    "src/armstrong/rsi/ring0_evaluator.py": "85903b75f04b4a7c71f8ee13209b6349b577265fbc03ceb41024f5632e2c6d3c",
+    "src/armstrong/eval_harness.py": "3cbf14fc0ab673227155dfb5d6ef7c6129c8a30df32830ff6e0e7172f5a6f2f0",
+    "tests/test_ring0_integrity.py": "a03e946ff641c0d286d399c23b937df3d8cef7147616e6607d0d560f9984e19b"
+  }
+}
