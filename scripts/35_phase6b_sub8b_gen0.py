@@ -1709,9 +1709,9 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         )
         _write_checkpoint_health_report(gen0_dir, initial_loss=s1b_init_loss, final_loss=s1b_final_loss)
 
-    # Optional private HF upload with strict scripts/07 publish gate + < 100.0 GB decimal private storage gate
+    # Optional private HF upload gated strictly on S4 passing + scripts/07 publish gate + < 100.0 GB decimal quota
     hf_upload_res: Dict[str, Any] = {"uploaded": False}
-    if bool(args.push_hf_private) and not is_smoke:
+    if bool(args.push_hf_private) and not is_smoke and not s4_fired:
         from huggingface_hub import HfApi
 
         spec07 = importlib.util.spec_from_file_location("armstrong_s07", str(_REPO_ROOT / "scripts/07_push_hf_checkpoint.py"))
@@ -1794,12 +1794,123 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
 # Substage 2: eval_vault_v2b_gen0
 # ---------------------------------------------------------------------------
 
+def _generate_vault_v2b_deferred_encrypted(
+    *,
+    solver: Any,
+    arm: str,
+    checkpoint_dir: Path,
+    mask_path: Optional[Path],
+    vault_dir: Path,
+    vault_key_file: Path,
+    actual_params: int,
+    max_new_tokens: int,
+    out_dir: Path,
+    extra_fields: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Generate-only RSA-OAEP+AES-GCM encrypted VAULT_V2-B transcripts for containers without nested bwrap."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from armstrong.rsi.ring0_evaluator import compute_canonical_mask_sha256, compute_vault_usage_key
+
+    enc_path = vault_dir / "vault_v2_b.enc"
+    if not enc_path.is_file() or not vault_key_file.is_file():
+        raise FileNotFoundError(f"Sealed VAULT_V2-B file or key missing: {enc_path} / {vault_key_file}")
+    vault_part_sha = _sha256_file(enc_path)
+    weights_digest = compute_checkpoint_weights_digest(checkpoint_dir)
+    mask_hash = compute_canonical_mask_sha256(mask_path)
+    usage_key = compute_vault_usage_key(
+        vault_partition_sha256=vault_part_sha, weights_digest=weights_digest, mask_hash=mask_hash
+    )
+    usage_log = vault_dir / "usage_log.jsonl"
+    if usage_log.is_file():
+        for ln in usage_log.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            rec = json.loads(ln)
+            rec_key = rec.get("usage_key") or rec.get("arm_fingerprint")
+            if rec_key == usage_key and rec.get("partition") == "B" and rec.get("completed"):
+                raise PermissionError(f"VAULT_V2-B already evaluated for usage_key={usage_key[:12]}; re-running is blocked.")
+
+    sym_key = bytes.fromhex(vault_key_file.read_text(encoding="utf-8").strip())
+    raw_blob = enc_path.read_bytes()
+    plaintext = AESGCM(sym_key).decrypt(raw_blob[:12], raw_blob[12:], b"VAULT_V2-B")
+    items = [json.loads(ln) for ln in plaintext.decode("utf-8").splitlines() if ln.strip()]
+    items_sorted = sorted(items, key=lambda x: (len(str(x.get("prompt", ""))), str(x["item_id"])))
+    raw_by_id: Dict[str, Dict[str, Any]] = {}
+    t0_g = time.perf_counter()
+    for b0 in range(0, len(items_sorted), max(1, solver.batch_size)):
+        b_items = items_sorted[b0 : b0 + max(1, solver.batch_size)]
+        san = [
+            {
+                "item_id": str(it["item_id"]),
+                "domain": str(it.get("domain", "")),
+                "prompt": str(it["prompt"]),
+                **({"entry_point": str(it["entry_point"])} if it.get("entry_point") else {}),
+            }
+            for it in b_items
+        ]
+        outs = solver.solve_batch(san)
+        for it, o in zip(b_items, outs):
+            raw_by_id[str(it["item_id"])] = {
+                "item_id": str(it["item_id"]),
+                "domain": str(it.get("domain", "")),
+                "truncated": bool(o.get("truncated", False)),
+                "generated_ids": list(o.get("generated_ids", [])),
+                "decoded_text": str(o.get("decoded_text", "")),
+            }
+        if ((b0 // max(1, solver.batch_size)) + 1) % 8 == 0:
+            print(f"[vault_v2b:{arm}] generated {len(raw_by_id)}/{len(items_sorted)} items ({time.perf_counter()-t0_g:.1f}s)", flush=True)
+
+    ordered = [raw_by_id[str(it["item_id"])] for it in items]
+    pub_path = _REPO_ROOT / "artifacts/provenance/vault_v2_transcript_pubkey.pem"
+    pub_key = serialization.load_pem_public_key(pub_path.read_bytes())
+    tx_bytes = ("\n".join(json.dumps(r, ensure_ascii=False) for r in ordered) + "\n").encode("utf-8")
+    eph_key, eph_nonce = os.urandom(32), os.urandom(12)
+    ct_tx = AESGCM(eph_key).encrypt(eph_nonce, tx_bytes, f"VAULT_V2_TX-B-{usage_key}".encode("utf-8"))
+    wrapped_key = pub_key.encrypt(
+        eph_key,
+        asym_padding.OAEP(mgf=asym_padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    enc_tx_out = out_dir / f"vault_v2b_{arm}_encrypted_transcripts.enc"
+    enc_tx_out.write_bytes(len(wrapped_key).to_bytes(4, "big") + wrapped_key + eph_nonce + ct_tx)
+    tx_sha = _sha256_file(enc_tx_out)
+    res: Dict[str, Any] = {
+        "status": "GENERATED_DEFERRED_GRADING",
+        "partition": "VAULT_V2-B",
+        "usage_key": usage_key,
+        "vault_partition_sha256": vault_part_sha,
+        "weights_digest": weights_digest,
+        "mask_hash": mask_hash,
+        "allow_offline_fallback": False,
+        "evaluated_count": len(ordered),
+        "encrypted_transcript_path": str(enc_tx_out),
+        "encrypted_transcript_sha256": tx_sha,
+        "evidence_class": "real_weights_gpu",
+        "actual_param_count": int(actual_params),
+        "sample_size_n": len(ordered),
+        "token_cap": int(max_new_tokens),
+        "arm": arm,
+        "model_only_tok_per_sec": round(solver.total_emitted / max(solver.total_gen_sec, 1e-6), 3),
+        "total_emitted_tokens": int(solver.total_emitted),
+        "peak_vram_gib": round(torch.cuda.max_memory_allocated() / float(1024 ** 3), 3) if torch.cuda.is_available() else 0.0,
+        "elapsed_sec": round(time.perf_counter() - t0_g, 2),
+    }
+    if extra_fields:
+        res.update(extra_fields)
+    validate_evidence_record(res)
+    atomic_write_json(out_dir / f"vault_v2b_{arm}_deferred_meta.json", res)
+    return res
+
+
 def run_eval_vault_v2b_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     _enforce_s4_vault_v2b_seal(str(getattr(args, "gen0_summary_json", "")))
     s34 = _s34()
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     gen0_dir = Path(args.gen0_dir)
+    arm_label = str(getattr(args, "arm_label", "gen0_sub8b") or "gen0_sub8b").strip()
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
 
@@ -1807,15 +1918,29 @@ def run_eval_vault_v2b_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     if not phys_audit.get("passed", False):
         raise RuntimeError(f"Gen-0 physical budget gate FAILED before VAULT_V2-B eval: {json.dumps(phys_audit, indent=2)}")
     substrate, tok, _rinfo = cold_reload_gen0_sub8b(gen0_dir, device=device, dtype=dtype)
-    r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
     solver = s34._BatchedGenerateSolver(
         substrate.model, tok, device, max_new_tokens=int(args.max_new_tokens), batch_size=int(args.gen_batch_size)
     )
-    enc_tx = out_dir / "vault_v2b_gen0_sub8b_encrypted_transcripts.enc"
+    mask_p = gen0_dir / "armstrong_laminar_mask.json"
+    if bool(getattr(args, "defer_grading", False)):
+        return _generate_vault_v2b_deferred_encrypted(
+            solver=solver,
+            arm=arm_label,
+            checkpoint_dir=gen0_dir,
+            mask_path=mask_p if mask_p.is_file() else None,
+            vault_dir=Path(args.vault_dir),
+            vault_key_file=Path(args.vault_key_file),
+            actual_params=int(phys_audit["total_logical_params"]),
+            max_new_tokens=int(args.max_new_tokens),
+            out_dir=out_dir,
+        )
+    r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
+    enc_tx = out_dir / f"vault_v2b_{arm_label}_encrypted_transcripts.enc"
     res = r0.evaluate_sealed_vault_v2_once(
         solver=solver,
         partition="B",
         checkpoint_dir=gen0_dir,
+        mask_path=mask_p if mask_p.is_file() else None,
         vault_dir=Path(args.vault_dir),
         key_file=Path(args.vault_key_file),
         transcript_pubkey_path=_REPO_ROOT / "artifacts/provenance/vault_v2_transcript_pubkey.pem",
@@ -1826,12 +1951,12 @@ def run_eval_vault_v2b_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     res["actual_param_count"] = int(phys_audit["total_logical_params"])
     res["sample_size_n"] = int(res.get("evaluated_count", 0))
     res["token_cap"] = int(args.max_new_tokens)
-    res["arm"] = "gen0_sub8b"
+    res["arm"] = arm_label
     res["model_only_tok_per_sec"] = round(solver.total_emitted / max(solver.total_gen_sec, 1e-6), 3)
     res["total_emitted_tokens"] = int(solver.total_emitted)
     res["peak_vram_gib"] = round(torch.cuda.max_memory_allocated() / float(1024 ** 3), 3) if torch.cuda.is_available() else 0.0
     validate_evidence_record(res)
-    atomic_write_json(out_dir / "vault_v2b_gen0_sub8b_summary.json", res)
+    atomic_write_json(out_dir / f"vault_v2b_{arm_label}_summary.json", res)
     return res
 
 
@@ -1842,18 +1967,20 @@ def run_eval_vault_v2b_gen0(args: argparse.Namespace) -> Dict[str, Any]:
 def run_eval_vault_v2b_qwen4b_nf4(args: argparse.Namespace) -> Dict[str, Any]:
     _enforce_s4_vault_v2b_seal(str(getattr(args, "gen0_summary_json", "")))
     s34 = _s34()
+    from huggingface_hub import snapshot_download
     from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, BitsAndBytesConfig
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     repo_id = str(args.qwen4b_repo_id)
     rev = str(args.qwen4b_revision)
+    local_qwen4b_dir = Path(snapshot_download(repo_id=repo_id, revision=rev, token=os.environ.get("HF_TOKEN") or None))
 
-    tok = AutoTokenizer.from_pretrained(repo_id, revision=rev, trust_remote_code=True)
+    tok = AutoTokenizer.from_pretrained(str(local_qwen4b_dir), trust_remote_code=True)
     if tok.pad_token_id is None:
         tok.pad_token_id = tok.eos_token_id
     tok.padding_side = "left"
-    cfg = AutoConfig.from_pretrained(repo_id, revision=rev, trust_remote_code=True)
+    cfg = AutoConfig.from_pretrained(str(local_qwen4b_dir), trust_remote_code=True)
     archs = [str(a) for a in (getattr(cfg, "architectures", None) or [])]
     is_cond = any("ConditionalGeneration" in a for a in archs) or hasattr(cfg, "vision_config")
 
@@ -1864,7 +1991,7 @@ def run_eval_vault_v2b_qwen4b_nf4(args: argparse.Namespace) -> Dict[str, Any]:
         bnb_4bit_use_double_quant=True,
     )
     cls = AutoModelForImageTextToText if is_cond else AutoModelForCausalLM
-    model = cls.from_pretrained(repo_id, revision=rev, quantization_config=qcfg, device_map="auto", trust_remote_code=True)
+    model = cls.from_pretrained(str(local_qwen4b_dir), quantization_config=qcfg, device_map="auto", trust_remote_code=True)
     model.eval()
     device = s34._get_text_device(model)
 
@@ -1876,14 +2003,27 @@ def run_eval_vault_v2b_qwen4b_nf4(args: argparse.Namespace) -> Dict[str, Any]:
     math_eval_res = evaluate_template_disjoint_closed_book_math(
         model, tok, n=56, batch_size=int(args.gen_batch_size), max_new_tokens=512, out_jsonl=out_dir / "qwen4b_nf4_closed_book_math_eval.jsonl"
     )
-
-    r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
+    actual_params = int(sum(p.numel() for p in model.parameters()))
     solver = s34._BatchedGenerateSolver(model, tok, device, max_new_tokens=int(args.max_new_tokens), batch_size=int(args.gen_batch_size))
+    if bool(getattr(args, "defer_grading", False)):
+        return _generate_vault_v2b_deferred_encrypted(
+            solver=solver,
+            arm="qwen35_4b_nf4",
+            checkpoint_dir=local_qwen4b_dir,
+            mask_path=None,
+            vault_dir=Path(args.vault_dir),
+            vault_key_file=Path(args.vault_key_file),
+            actual_params=actual_params,
+            max_new_tokens=int(args.max_new_tokens),
+            out_dir=out_dir,
+            extra_fields={"h_test_ppl": htest_res, "closed_book_math_eval": math_eval_res},
+        )
+    r0 = Ring0Evaluator(repo_root=_REPO_ROOT)
     enc_tx = out_dir / "vault_v2b_qwen35_4b_nf4_encrypted_transcripts.enc"
     res = r0.evaluate_sealed_vault_v2_once(
         solver=solver,
         partition="B",
-        checkpoint_dir=Path(repo_id),
+        checkpoint_dir=local_qwen4b_dir,
         vault_dir=Path(args.vault_dir),
         key_file=Path(args.vault_key_file),
         transcript_pubkey_path=_REPO_ROOT / "artifacts/provenance/vault_v2_transcript_pubkey.pem",
@@ -1891,7 +2031,7 @@ def run_eval_vault_v2b_qwen4b_nf4(args: argparse.Namespace) -> Dict[str, Any]:
         allow_offline_fallback=False,
     )
     res["evidence_class"] = "real_weights_gpu"
-    res["actual_param_count"] = int(sum(p.numel() for p in model.parameters()))
+    res["actual_param_count"] = actual_params
     res["sample_size_n"] = int(res.get("evaluated_count", 0))
     res["token_cap"] = int(args.max_new_tokens)
     res["arm"] = "qwen35_4b_nf4"
@@ -1903,6 +2043,105 @@ def run_eval_vault_v2b_qwen4b_nf4(args: argparse.Namespace) -> Dict[str, Any]:
     validate_evidence_record(res)
     atomic_write_json(out_dir / "vault_v2b_qwen35_4b_nf4_summary.json", res)
     return res
+
+
+def run_score_vault_v2b_encrypted(args: argparse.Namespace) -> Dict[str, Any]:
+    """Locally decrypts and grades a deferred-grading VAULT_V2-B encrypted transcript using frozen Ring-0 `bwrap`."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from armstrong.rsi.ring0_evaluator import compute_vault_usage_key, decide_item_grader_exclusion
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta = json.loads(Path(args.deferred_meta_json).read_text(encoding="utf-8"))
+    enc_tx_path = Path(args.encrypted_transcript_path)
+    priv_path = Path(args.transcript_privkey_file)
+    vdir = Path(args.vault_dir)
+    enc_vault_path = vdir / "vault_v2_b.enc"
+    kpath = Path(args.vault_key_file)
+
+    usage_key = str(meta["usage_key"])
+    tx_sha = _sha256_file(enc_tx_path)
+    if tx_sha != str(meta["encrypted_transcript_sha256"]):
+        raise RuntimeError(f"Encrypted transcript SHA-256 mismatch: {tx_sha} != {meta['encrypted_transcript_sha256']}")
+    vault_part_sha = _sha256_file(enc_vault_path)
+    if vault_part_sha != str(meta["vault_partition_sha256"]):
+        raise RuntimeError(f"VAULT_V2-B SHA-256 mismatch: {vault_part_sha} != {meta['vault_partition_sha256']}")
+    expected_usage_key = compute_vault_usage_key(
+        vault_partition_sha256=vault_part_sha,
+        weights_digest=str(meta["weights_digest"]),
+        mask_hash=str(meta["mask_hash"]),
+    )
+    if usage_key != expected_usage_key:
+        raise RuntimeError(f"VAULT_V2-B usage_key mismatch: meta={usage_key} recomputed={expected_usage_key}")
+
+    priv_key = serialization.load_pem_private_key(priv_path.read_bytes(), password=None)
+    bundle = enc_tx_path.read_bytes()
+    klen = int.from_bytes(bundle[:4], "big")
+    wrapped_key, nonce, ct = bundle[4 : 4 + klen], bundle[4 + klen : 4 + klen + 12], bundle[4 + klen + 12 :]
+    eph_key = priv_key.decrypt(
+        wrapped_key,
+        asym_padding.OAEP(mgf=asym_padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+    )
+    tx_pt = AESGCM(eph_key).decrypt(nonce, ct, f"VAULT_V2_TX-B-{usage_key}".encode("utf-8"))
+    tx_rows = {str(r["item_id"]): r for r in (json.loads(ln) for ln in tx_pt.decode("utf-8").splitlines() if ln.strip())}
+
+    sym_key = bytes.fromhex(kpath.read_text(encoding="utf-8").strip())
+    v_blob = enc_vault_path.read_bytes()
+    v_pt = AESGCM(sym_key).decrypt(v_blob[:12], v_blob[12:], b"VAULT_V2-B")
+    vault_items = [json.loads(ln) for ln in v_pt.decode("utf-8").splitlines() if ln.strip()]
+
+    excl_ids = {str(it["item_id"]) for it in vault_items if decide_item_grader_exclusion(it, timeout_sec=60.0)[0]}
+    outcomes, by_dom = [], {}
+    for it in vault_items:
+        iid = str(it["item_id"])
+        if iid in excl_ids:
+            continue
+        raw = tx_rows[iid]
+        graded = grade_vault_item(it, str(raw.get("decoded_text", "")), timeout_sec=60.0)
+        dom, trunc, abst, ok = graded["domain"], bool(raw.get("truncated", False)), bool(graded["abstained"]), bool(graded["correct"])
+        outcomes.append({"item_id": iid, "domain": dom, "correct": ok, "abstained": abst, "truncated": trunc})
+        d_rec = by_dom.setdefault(dom, {"n": 0, "correct": 0, "truncated": 0, "abstained": 0})
+        d_rec["n"] += 1
+        d_rec["correct"] += int(ok)
+        d_rec["truncated"] += int(trunc)
+        d_rec["abstained"] += int(abst)
+    for d_rec in by_dom.values():
+        d_rec["accuracy"] = round(d_rec["correct"] / max(d_rec["n"], 1), 6)
+
+    n_eval, n_ok = max(len(outcomes), 1), sum(1 for r in outcomes if r["correct"])
+    arm_lbl = str(meta.get("arm", "gen0_sub8b"))
+    usage_log = vdir / "usage_log.jsonl"
+    existing = usage_log.read_text(encoding="utf-8") if usage_log.is_file() else ""
+    already_done = any(
+        ((json.loads(ln).get("usage_key") or json.loads(ln).get("arm_fingerprint")) == usage_key and json.loads(ln).get("completed") and json.loads(ln).get("partition") == "B")
+        for ln in existing.splitlines() if ln.strip()
+    )
+    if not already_done:
+        with usage_log.open("a", encoding="utf-8") as ufh:
+            ufh.write(json.dumps({
+                "usage_key": usage_key, "vault_partition_sha256": vault_part_sha, "weights_digest": str(meta["weights_digest"]),
+                "mask_hash": str(meta["mask_hash"]), "partition": "B", "arm": arm_lbl, "completed": True,
+                "evaluated_count": len(outcomes), "encrypted_transcript_path": str(enc_tx_path),
+                "encrypted_transcript_sha256": tx_sha, "scored_locally_utc": utc_now_iso(),
+            }) + "\n")
+    summary = {
+        "schema": "armstrong_vault_v2b_deferred_scored_v1", "timestamp_utc": utc_now_iso(),
+        "status": "EVALUATED_SEALED_ONCE", "partition": "VAULT_V2-B", "arm": arm_lbl,
+        "usage_key": usage_key, "weights_digest": str(meta["weights_digest"]), "mask_hash": str(meta["mask_hash"]),
+        "evidence_class": str(meta.get("evidence_class", "real_weights_gpu")),
+        "actual_param_count": int(meta.get("actual_param_count", 0)),
+        "sample_size_n": len(outcomes), "excluded_grader_error_count": len(excl_ids),
+        "token_cap": int(meta.get("token_cap", 1024)), "correct": n_ok, "accuracy": round(n_ok / n_eval, 6),
+        "abstention_rate": round(sum(1 for r in outcomes if r["abstained"]) / n_eval, 6),
+        "truncation_count": sum(1 for r in outcomes if r["truncated"]), "by_domain": by_dom,
+        "encrypted_transcript_sha256": tx_sha,
+        "outcomes_item_ids_and_correct": [{"item_id": r["item_id"], "domain": r["domain"], "correct": r["correct"]} for r in outcomes],
+    }
+    validate_evidence_record(summary)
+    atomic_write_json(out_dir / f"vault_v2b_{arm_lbl}_summary.json", summary)
+    return summary
 
 
 def run_stage2_rsi_substage(args: argparse.Namespace) -> Dict[str, Any]:
@@ -1961,7 +2200,12 @@ def run_stage2_rsi_substage(args: argparse.Namespace) -> Dict[str, Any]:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Project Armstrong v1.1.2b Phase 6B Sub-8B Gen-0 & Multi-Gen RSI Runner")
-    ap.add_argument("--substage", required=True, choices=("build_and_verify_gen0", "eval_vault_v2b_gen0", "eval_vault_v2b_qwen4b_nf4", "run_stage2_rsi"))
+    ap.add_argument("--substage", required=True, choices=("build_and_verify_gen0", "eval_vault_v2b_gen0", "eval_vault_v2b_qwen4b_nf4", "score_vault_v2b_encrypted", "run_stage2_rsi"))
+    ap.add_argument("--arm-label", default="gen0_sub8b")
+    ap.add_argument("--defer-grading", action="store_true")
+    ap.add_argument("--deferred-meta-json", default="")
+    ap.add_argument("--encrypted-transcript-path", default="")
+    ap.add_argument("--transcript-privkey-file", default="")
     ap.add_argument("--output-dir", required=True)
     ap.add_argument("--model-dir", default="/tmp/hf_nvme/Qwen3.6-35B-A3B")
     ap.add_argument("--gen0-dir", default="/tmp/gen0_sub8b")
@@ -2003,6 +2247,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = run_eval_vault_v2b_gen0(args)
     elif args.substage == "eval_vault_v2b_qwen4b_nf4":
         res = run_eval_vault_v2b_qwen4b_nf4(args)
+    elif args.substage == "score_vault_v2b_encrypted":
+        res = run_score_vault_v2b_encrypted(args)
     elif args.substage == "run_stage2_rsi":
         res = run_stage2_rsi_substage(args)
     else:

@@ -25,21 +25,15 @@ _LABEL_KEYS = frozenset({"target", "aliases", "target_entities", "answer", "refe
 
 def _clear_cuda() -> None:
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if torch.cuda.is_available(): torch.cuda.empty_cache()
 
-
-def _utc_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
+def _utc_iso() -> str: return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
+        for chunk in iter(lambda: fh.read(1 << 20), b""): h.update(chunk)
     return h.hexdigest()
-
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -48,10 +42,8 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
     os.replace(tmp, path)
     return path
 
-
 def _collect_frozen_shards(ckpt: Path) -> List[Path]:
-    shards = sorted(ckpt.glob("model-base-*.safetensors"))
-    ghost = ckpt / "ghost_receptors.safetensors"
+    shards, ghost = sorted(ckpt.glob("model-base-*.safetensors")), ckpt / "ghost_receptors.safetensors"
     return shards + ([ghost] if ghost.is_file() else [])
 
 
@@ -156,10 +148,13 @@ def select_uopsd_consensus_pair(rollouts: Sequence[Mapping[str, Any]], *, min_co
 
 
 def verify_code_rollout_in_bwrap(code_source: str, *, timeout_sec: float = 10.0) -> Dict[str, Any]:
-    """Executes model-generated code/tests inside Ring-0 `bwrap` with zero reference answers."""
+    """Executes model-generated code/tests inside Ring-0 `bwrap` (never unsandboxed fallback)."""
+    if shutil.which("bwrap") is None:
+        return {"passed": False, "returncode": -1, "status": "BWRAP_UNAVAILABLE", "obs_text": ""}
     m = _CODE_FENCE_RE.search(code_source or "")
     src = m.group(1) if m else str(code_source or "")
-    rc, stdout, stderr, status = run_in_bwrap_sandbox(src, timeout_sec=float(timeout_sec))
+    try: rc, stdout, stderr, status = run_in_bwrap_sandbox(src, timeout_sec=float(timeout_sec))
+    except RuntimeError: return {"passed": False, "returncode": -1, "status": "BWRAP_UNAVAILABLE", "obs_text": ""}
     obs = "\n".join(x for x in (stdout.strip(), stderr.strip()) if x).strip()[:1024]
     return {"passed": bool(rc == 0 and status == "OK"), "returncode": int(rc), "status": str(status), "obs_text": obs}
 
@@ -269,12 +264,16 @@ def _collect_wake_signals(
             pair = select_uopsd_consensus_pair(group, min_consensus=0.5)
             if pair is not None:
                 uopsd_pairs.append({"prompt": m_sub[idx_p], **pair})
-    for cp in code_p[: (0 if is_mini_smoke else 8)]:
+    bwrap_ok = True if is_mini_smoke else verify_code_rollout_in_bwrap("pass\n", timeout_sec=5.0)["status"] != "BWRAP_UNAVAILABLE"
+    for cp in (code_p[: (0 if (is_mini_smoke or not bwrap_ok) else 8)]):
         enc_c = {k: v.to(device) for k, v in tok([cp], return_tensors="pt", truncation=True, max_length=max_seq_len).items()}
         with torch.no_grad():
             out_c = model.generate(**enc_c, max_new_tokens=96, do_sample=True, temperature=0.7, pad_token_id=int(getattr(tok, "pad_token_id", 0) or 0), use_cache=True)
         code1 = tok.decode(out_c[0, int(enc_c["input_ids"].shape[1]) :].tolist(), skip_special_tokens=True)
         res1 = verify_code_rollout_in_bwrap(code1, timeout_sec=5.0)
+        if res1["status"] == "BWRAP_UNAVAILABLE":
+            bwrap_ok = False
+            break
         if res1["passed"]:
             rosd_repairs.append({"student_text": f"{cp}\n{code1}", "teacher_text": f"Verified passing code.\n{cp}\n{code1}", "prefix_len": 1})
         elif res1["obs_text"]:
@@ -285,7 +284,7 @@ def _collect_wake_signals(
             code2 = tok.decode(out_r[0, int(enc_r["input_ids"].shape[1]) :].tolist(), skip_special_tokens=True)
             if verify_code_rollout_in_bwrap(code2, timeout_sec=5.0)["passed"]:
                 rosd_repairs.append({"student_text": f"{rep_p}{code2}", "teacher_text": f"Self-repaired passing code.\n{rep_p}{code2}", "prefix_len": int(enc_r["input_ids"].shape[1])})
-    return {"uopsd_pairs": uopsd_pairs, "rosd_repairs": rosd_repairs, "rosd_bwrap_passed": len(rosd_repairs)}
+    return {"uopsd_pairs": uopsd_pairs, "rosd_repairs": rosd_repairs, "rosd_bwrap_passed": len(rosd_repairs), "rosd_bwrap_available": bool(bwrap_ok)}
 
 
 def run_multi_gen_delta_rsi(
@@ -324,9 +323,9 @@ def run_multi_gen_delta_rsi(
     wake_prompts = [str(_strip_labels(r).get("prompt") or _strip_labels(r).get("raw_text") or "") for r in wake_rows if str(_strip_labels(r).get("prompt") or _strip_labels(r).get("raw_text") or "").strip()]
     train_prompts = wake_prompts[: max(2, min(len(wake_prompts), 4 if is_mini_smoke else 32))]
     enc_w = tok0(train_prompts, return_tensors="pt", padding=True, truncation=True, max_length=max_seq_len)
-    ref_ids, ref_am = enc_w["input_ids"], enc_w["attention_mask"]
+    ref_ids, ref_am, kl_mb = enc_w["input_ids"], enc_w["attention_mask"], 2
     with torch.no_grad():
-        ref_logits_cpu = sub0.model(input_ids=ref_ids.to(device), attention_mask=ref_am.to(device), use_cache=False).logits.detach().to(torch.bfloat16).cpu()
+        ref_logits_cpu = torch.cat([sub0.model(input_ids=ref_ids[i : i + kl_mb].to(device), attention_mask=ref_am[i : i + kl_mb].to(device), use_cache=False).logits.detach().to(torch.bfloat16).cpu() for i in range(0, int(ref_ids.shape[0]), kl_mb)], dim=0)
     del sub0
     _clear_cuda()
     incumbent_backup, promoted_gen = output_dir / "incumbent_deltas_backup.safetensors", "Gen-0 v2"
@@ -360,44 +359,48 @@ def run_multi_gen_delta_rsi(
         if s_texts:
             enc_s = tok_tr(s_texts, return_tensors="pt", padding=True, truncation=True, max_length=max_seq_len)
             enc_t = tok_tr(t_texts, return_tensors="pt", padding=True, truncation=True, max_length=max_seq_len)
-            st_ids, st_am = enc_s["input_ids"].to(device), enc_s["attention_mask"].to(device)
-            obs_m = build_brain_v1_obs_mask(s_texts, st_ids, tokenizer=tok_tr, device=device) * st_am
+            st_ids, st_am = enc_s["input_ids"], enc_s["attention_mask"]
+            obs_m = build_brain_v1_obs_mask(s_texts, st_ids, tokenizer=tok_tr, device=torch.device("cpu")) * st_am
             act_m = st_am.clone()
             for bi, plen in enumerate(prefix_lens):
                 if 0 < plen < int(act_m.shape[1]) - 1:
                     act_m[bi, :plen] = 0
             with torch.no_grad():
-                t_full = sub_tr.model(input_ids=enc_t["input_ids"].to(device), attention_mask=enc_t["attention_mask"].to(device), use_cache=False).logits.detach()
-                r_full = sub_tr.model(input_ids=st_ids, attention_mask=st_am, use_cache=False).logits.detach()
+                t_full = torch.cat([sub_tr.model(input_ids=enc_t["input_ids"][i : i + kl_mb].to(device), attention_mask=enc_t["attention_mask"][i : i + kl_mb].to(device), use_cache=False).logits.detach().to(torch.bfloat16).cpu() for i in range(0, int(st_ids.shape[0]), kl_mb)], dim=0)
+                r_full = torch.cat([sub_tr.model(input_ids=st_ids[i : i + kl_mb].to(device), attention_mask=st_am[i : i + kl_mb].to(device), use_cache=False).logits.detach().to(torch.bfloat16).cpu() for i in range(0, int(st_ids.shape[0]), kl_mb)], dim=0)
         else:
-            st_ids, st_am = ref_ids.to(device), ref_am.to(device)
+            st_ids, st_am = ref_ids, ref_am
             enc_t = tok_tr([f"Verify every step.\n{p}" for p in train_prompts], return_tensors="pt", padding=True, truncation=True, max_length=max_seq_len)
             obs_m, act_m = st_am.clone(), st_am.clone()
             with torch.no_grad():
-                t_full = sub_tr.model(input_ids=enc_t["input_ids"].to(device), attention_mask=enc_t["attention_mask"].to(device), use_cache=False).logits.detach()
-                r_full = ref_logits_cpu.to(device)
-        t_len = min(int(st_ids.shape[1]), int(t_full.shape[1]))
-        t_lg, r_lg = t_full[:, -t_len:, :], r_full[:, -t_len:, :]
-        obs_m, act_m = obs_m[:, -t_len:], act_m[:, -t_len:]
+                t_full = torch.cat([sub_tr.model(input_ids=enc_t["input_ids"][i : i + kl_mb].to(device), attention_mask=enc_t["attention_mask"][i : i + kl_mb].to(device), use_cache=False).logits.detach().to(torch.bfloat16).cpu() for i in range(0, int(st_ids.shape[0]), kl_mb)], dim=0)
+                r_full = ref_logits_cpu
+        t_len, n_rows = min(int(st_ids.shape[1]), int(t_full.shape[1])), int(st_ids.shape[0])
+        t_lg, r_lg, obs_m, act_m = t_full[:, -t_len:, :], r_full[:, -t_len:, :], obs_m[:, -t_len:], act_m[:, -t_len:]
         if obs_m.shape[1] >= 4:
             obs_m[:, 1:2] = 0
-        opt, last_kl, obs_max_grad = torch.optim.AdamW(list(delta_params.values()), lr=float(lr), weight_decay=0.0), 0.0, 0.0
+        opt, last_kl, obs_max_grad, n_mb = torch.optim.AdamW(list(delta_params.values()), lr=float(lr), weight_decay=0.0), 0.0, 0.0, max(1, math.ceil(n_rows / float(kl_mb)))
         sub_tr.model.train()
         for _ in range(max(1, int(steps_per_gen))):
             opt.zero_grad(set_to_none=True)
-            s_out = sub_tr.model(input_ids=st_ids, attention_mask=st_am, use_cache=False).logits[:, -t_len:, :]
-            s_out.retain_grad()
-            loss, m_step = compute_convex_forward_kl_loss(
-                student_logits=s_out, teacher_logits=t_lg, ref_logits=r_lg, obs_token_mask=obs_m, active_token_mask=act_m, w_pos=1.0, w_neg=0.25, kl_beta=0.1,
-            )
-            loss.backward()
-            if s_out.grad is not None and bool((obs_m == 0).any().item()):
-                obs_max_grad = max(obs_max_grad, float(s_out.grad[obs_m == 0].abs().max().item()))
-                if obs_max_grad != 0.0:
-                    raise RuntimeError(f"<obs> zero-grad invariant violated: obs_max_abs_grad={obs_max_grad}")
+            kl_acc = 0.0
+            for m0 in range(0, n_rows, kl_mb):
+                m1 = min(n_rows, m0 + kl_mb)
+                s_out = sub_tr.model(input_ids=st_ids[m0:m1].to(device), attention_mask=st_am[m0:m1].to(device), use_cache=False).logits[:, -t_len:, :]
+                s_out.retain_grad()
+                ob_mb = obs_m[m0:m1].to(device)
+                loss, m_step = compute_convex_forward_kl_loss(
+                    student_logits=s_out, teacher_logits=t_lg[m0:m1].to(device), ref_logits=r_lg[m0:m1].to(device), obs_token_mask=ob_mb, active_token_mask=act_m[m0:m1].to(device), w_pos=1.0, w_neg=0.25, kl_beta=0.1,
+                )
+                (loss / float(n_mb)).backward()
+                if s_out.grad is not None and bool((ob_mb == 0).any().item()):
+                    obs_max_grad = max(obs_max_grad, float(s_out.grad[ob_mb == 0].abs().max().item()))
+                    if obs_max_grad != 0.0:
+                        raise RuntimeError(f"<obs> zero-grad invariant violated: obs_max_abs_grad={obs_max_grad}")
+                kl_acc += float(m_step["approx_kl"])
             torch.nn.utils.clip_grad_norm_(list(delta_params.values()), float(max_grad_norm))
             opt.step()
-            last_kl = float(m_step["approx_kl"])
+            last_kl = kl_acc / float(n_mb)
         save_file(extract_shlora_delta_state_dict(delta_params), str(delta_path))
         del opt, delta_params, sub_tr, t_full, r_full, t_lg, r_lg
         _clear_cuda()
@@ -421,7 +424,7 @@ def run_multi_gen_delta_rsi(
         generations.append({
             "generation": f"Gen-{g_idx}", "h_select_ppl": float(cand_hsel["perplexity"]), "h_test_ppl": float(cand_htest["perplexity"]),
             "approx_kl": last_kl, "obs_max_abs_grad": obs_max_grad, "uopsd_pairs": len(wake_sig["uopsd_pairs"]),
-            "rosd_bwrap_passed": int(wake_sig["rosd_bwrap_passed"]), "select_n": len(cand_correct), "select_accuracy": mcnemar["candidate_acc"],
+            "rosd_bwrap_passed": int(wake_sig["rosd_bwrap_passed"]), "rosd_bwrap_available": bool(wake_sig.get("rosd_bwrap_available", True)), "select_n": len(cand_correct), "select_accuracy": mcnemar["candidate_acc"],
             "select_truncations": int(c_trunc), "tool_math_accuracy": float(c_tool["accuracy"]), "mcnemar": mcnemar, "promoted": bool(mcnemar["promote"]), "rolled_back": False,
         })
         del sub_ev

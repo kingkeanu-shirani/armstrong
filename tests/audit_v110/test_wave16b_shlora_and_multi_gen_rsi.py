@@ -647,3 +647,66 @@ def test_scripts20_to_scripts35_stub_pod_e2e_v112b(tmp_path: Path, monkeypatch: 
     assert "gen0_build_and_verify_summary.json" in dl_files
     assert "rsi_airgap_proof.json" in dl_files
     assert "rsi_proof_scoreboard.json" in dl_files
+
+
+def test_bwrap_unavailable_graceful_and_vault_v2b_deferred_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure missing bwrap never crashes RSI (no unsandboxed fallback) and deferred VAULT_V2-B RSA+AES round-trips cleanly."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from armstrong.rsi.delta_self_distill import verify_code_rollout_in_bwrap
+
+    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    r_nb = verify_code_rollout_in_bwrap("print(1)\n")
+    assert r_nb["passed"] is False and r_nb["status"] == "BWRAP_UNAVAILABLE"
+
+    s35 = _load_mod("scripts/35_phase6b_sub8b_gen0.py", "s35_w16c_def")
+    vdir = tmp_path / "vault"
+    vdir.mkdir()
+    key = os.urandom(32)
+    kf = tmp_path / "vk"
+    kf.write_text(key.hex() + "\n", encoding="utf-8")
+    nonce = os.urandom(12)
+    item = {"item_id": "vb_t1", "domain": "math", "prompt": "What is 6*7?", "target": "42"}
+    (vdir / "vault_v2_b.enc").write_bytes(nonce + AESGCM(key).encrypt(nonce, (json.dumps(item) + "\n").encode("utf-8"), b"VAULT_V2-B"))
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_p = tmp_path / "priv.pem"
+    pub_p = tmp_path / "pub.pem"
+    priv_p.write_bytes(priv.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    pub_p.write_bytes(priv.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    save_file({"w": torch.zeros((2, 2), dtype=torch.bfloat16)}, str(ckpt / "model-base-00001-of-00001.safetensors"))
+
+    class _FakeSolver:
+        batch_size = 2
+        total_emitted = 5
+        total_gen_sec = 0.5
+        def solve_batch(self, items):
+            return [{"decoded_text": "FINAL_ANSWER: 42", "generated_ids": [1, 2], "truncated": False} for _ in items]
+
+    orig_root = s35._REPO_ROOT
+    fake_root = tmp_path / "repo"
+    (fake_root / "artifacts/provenance").mkdir(parents=True)
+    shutil.copy2(pub_p, fake_root / "artifacts/provenance/vault_v2_transcript_pubkey.pem")
+    monkeypatch.setattr(s35, "_REPO_ROOT", fake_root)
+    try:
+        meta = s35._generate_vault_v2b_deferred_encrypted(
+            solver=_FakeSolver(), arm="gen0_sub8b", checkpoint_dir=ckpt, mask_path=None,
+            vault_dir=vdir, vault_key_file=kf, actual_params=7_134_800_000, max_new_tokens=64, out_dir=tmp_path / "out",
+        )
+    finally:
+        monkeypatch.setattr(s35, "_REPO_ROOT", orig_root)
+    assert meta["status"] == "GENERATED_DEFERRED_GRADING"
+    scored = s35.run_score_vault_v2b_encrypted(
+        s35.parse_args([
+            "--substage", "score_vault_v2b_encrypted", "--output-dir", str(tmp_path / "scored"),
+            "--vault-dir", str(vdir), "--vault-key-file", str(kf),
+            "--deferred-meta-json", str(tmp_path / "out/vault_v2b_gen0_sub8b_deferred_meta.json"),
+            "--encrypted-transcript-path", meta["encrypted_transcript_path"],
+            "--transcript-privkey-file", str(priv_p),
+        ])
+    )
+    assert scored["correct"] == 1 and scored["sample_size_n"] == 1 and scored["accuracy"] == 1.0
+    assert (vdir / "usage_log.jsonl").is_file()
