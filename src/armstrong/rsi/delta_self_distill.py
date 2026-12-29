@@ -15,8 +15,12 @@ import torch.nn.functional as F
 
 from armstrong.cortex.shlora_recovery import extract_shlora_delta_state_dict
 from armstrong.cortex.substrate import build_fp32_recurrent_cache
+from armstrong.cerebellum.mcp_hot_registry import run_ast_rlimit_python_worker
 from armstrong.rsi.ring0_evaluator import grade_vault_item, run_in_bwrap_sandbox
-from armstrong.training.tree_grpo_loss import build_brain_v1_obs_mask, configure_qwen35_moe_checkpointing, enforce_delta_only_rsi_training_guard
+from armstrong.training.tree_grpo_loss import (
+    build_brain_v1_obs_mask, build_turn_sliced_recovery_mask, compute_cf_moe_credit_weights,
+    compute_sod_af_scs_forward_kl_loss, configure_qwen35_moe_checkpointing, enforce_delta_only_rsi_training_guard,
+)
 
 _FINAL_ANS_RE = re.compile(r"FINAL_ANSWER:\s*([^\n]+)", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:python)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -147,41 +151,36 @@ def select_uopsd_consensus_pair(rollouts: Sequence[Mapping[str, Any]], *, min_co
     return {"consensus_answer": top_ans, "consensus_fraction": round(frac, 6), "winner": winner, "loser": loser, "disagreeing_start_idx": int(start_idx)}
 
 
-def verify_code_rollout_in_bwrap(code_source: str, *, timeout_sec: float = 10.0) -> Dict[str, Any]:
-    """Executes model-generated code/tests inside Ring-0 `bwrap` (never unsandboxed fallback)."""
-    if shutil.which("bwrap") is None:
-        return {"passed": False, "returncode": -1, "status": "BWRAP_UNAVAILABLE", "obs_text": ""}
+def verify_code_rollout_in_bwrap(code_source: str, *, timeout_sec: float = 10.0, allow_pod_ast_fallback: bool = False) -> Dict[str, Any]:
+    """Executes code inside Ring-0 `bwrap` (optional pod-only AST/rlimit fallback when `bwrap` absent)."""
     m = _CODE_FENCE_RE.search(code_source or "")
     src = m.group(1) if m else str(code_source or "")
+    if shutil.which("bwrap") is None:
+        if allow_pod_ast_fallback:
+            return run_ast_rlimit_python_worker(src, timeout_sec=float(timeout_sec), require_bwrap_unavailable=True)
+        return {"passed": False, "returncode": -1, "status": "BWRAP_UNAVAILABLE", "grader_mode": "bwrap_unavailable", "obs_text": ""}
     try: rc, stdout, stderr, status = run_in_bwrap_sandbox(src, timeout_sec=float(timeout_sec))
-    except RuntimeError: return {"passed": False, "returncode": -1, "status": "BWRAP_UNAVAILABLE", "obs_text": ""}
+    except RuntimeError:
+        if allow_pod_ast_fallback:
+            return run_ast_rlimit_python_worker(src, timeout_sec=float(timeout_sec), require_bwrap_unavailable=False)
+        return {"passed": False, "returncode": -1, "status": "BWRAP_UNAVAILABLE", "grader_mode": "bwrap_unavailable", "obs_text": ""}
     obs = "\n".join(x for x in (stdout.strip(), stderr.strip()) if x).strip()[:1024]
-    return {"passed": bool(rc == 0 and status == "OK"), "returncode": int(rc), "status": str(status), "obs_text": obs}
+    return {"passed": bool(rc == 0 and status == "OK"), "returncode": int(rc), "status": str(status), "grader_mode": "bwrap_ring0", "obs_text": obs}
 
 
 def compute_convex_forward_kl_loss(
     *, student_logits: torch.Tensor, teacher_logits: torch.Tensor, ref_logits: torch.Tensor, obs_token_mask: torch.Tensor,
     active_token_mask: Optional[torch.Tensor] = None, sign_mask: Optional[torch.Tensor] = None,
     w_pos: float = 1.0, w_neg: float = 0.25, kl_beta: float = 0.1,
+    special_token_ids: Sequence[int] = (), eos_token_id: Optional[int] = None,
 ) -> Tuple[torch.Tensor, Dict[str, Any]]:
-    """Exact unclipped strictly convex forward KL (w_pos > w_neg > 0) with zero-grad `<obs>` & prefix masking."""
-    if not (float(w_pos) > float(w_neg) > 0.0):
-        raise ValueError(f"Convex KL requires w_pos > w_neg > 0, got w_pos={w_pos}, w_neg={w_neg}")
-    eff_mask = obs_token_mask.to(device=student_logits.device) > 0
-    if active_token_mask is not None:
-        eff_mask = eff_mask & (active_token_mask.to(device=student_logits.device) > 0)
-    mask_3d = eff_mask.unsqueeze(-1)
-    safe_s = student_logits.float().masked_fill(~mask_3d, 0.0)
-    safe_t = teacher_logits.detach().float().masked_fill(~mask_3d, 0.0)
-    safe_r = ref_logits.detach().float().masked_fill(~mask_3d, 0.0)
-    log_ps, log_pt, log_pr = F.log_softmax(safe_s, dim=-1), F.log_softmax(safe_t, dim=-1), F.log_softmax(safe_r, dim=-1)
-    kl_teach = (log_pt.exp() * (log_pt - log_ps)).sum(dim=-1).clamp_min(0.0)
-    kl_ref = (log_pr.exp() * (log_pr - log_ps)).sum(dim=-1).clamp_min(0.0)
-    tok_obj = torch.where(sign_mask.to(device=student_logits.device) >= 0, float(w_pos) * kl_teach, float(w_neg) * kl_ref) if sign_mask is not None else float(w_pos) * kl_teach
-    denom = eff_mask.float().sum().clamp_min(1.0)
-    loss = ((tok_obj + float(kl_beta) * kl_ref) * eff_mask.float()).sum() / denom
-    approx_kl = float(((kl_ref.detach() * eff_mask.float()).sum() / denom).item())
-    return loss, {"approx_kl": round(approx_kl, 6), "active_tokens": int(eff_mask.sum().item()), "obs_max_abs_grad_checked": True}
+    """Wave 17A unclipped convex forward KL via SOD + AF-OPD + SCS-OPD + SkipStop (zero-grad `<obs>`)."""
+    return compute_sod_af_scs_forward_kl_loss(
+        student_logits=student_logits, teacher_logits=teacher_logits, ref_logits=ref_logits,
+        obs_token_mask=obs_token_mask, active_token_mask=active_token_mask,
+        special_token_ids=special_token_ids, eos_token_id=eos_token_id,
+        w_pos=w_pos, w_neg=w_neg, kl_beta=kl_beta,
+    )
 
 
 def enforce_disk_rollback_if_degraded(
@@ -253,7 +252,7 @@ def _collect_wake_signals(
     if m_sub:
         enc = {k: v.to(device) for k, v in tok([p for p in m_sub for _ in range(g_cnt)], return_tensors="pt", padding=True, truncation=True, max_length=max_seq_len).items()}
         in_len = int(enc["input_ids"].shape[1])
-        g_kw: Dict[str, Any] = {"max_new_tokens": 8 if is_mini_smoke else 96, "do_sample": True, "temperature": 0.7, "pad_token_id": int(getattr(tok, "pad_token_id", 0) or 0), "use_cache": True}
+        g_kw: Dict[str, Any] = {"max_new_tokens": 8 if is_mini_smoke else 1024, "do_sample": True, "temperature": 0.7, "pad_token_id": int(getattr(tok, "pad_token_id", 0) or 0), "use_cache": True}
         if getattr(model, "config", None) is not None:
             g_kw["past_key_values"] = build_fp32_recurrent_cache(model)
         with torch.no_grad():
@@ -294,11 +293,11 @@ def run_multi_gen_delta_rsi(
     eval_tool_math_fn: Callable[..., Dict[str, Any]],
     wake_rows: Sequence[Mapping[str, Any]], select_items: Sequence[Mapping[str, Any]],
     h_select_seqs: Sequence[str], h_test_seqs: Sequence[str], device: torch.device, dtype: torch.dtype,
-    num_generations: int = 2, gen_batch_size: int = 16, max_seq_len: int = 128, max_new_tokens: int = 256,
+    num_generations: int = 2, gen_batch_size: int = 16, max_seq_len: int = 128, max_new_tokens: int = 1024,
     steps_per_gen: int = 4, lr: float = 1e-5, max_grad_norm: float = 0.1,
     stop_at_unix: Optional[float] = None, reserve_seconds: float = 1200.0, is_mini_smoke: bool = False,
 ) -> Dict[str, Any]:
-    """Orchestrates sequential cold-reloaded Gen-0 v2 -> Gen-1 -> Gen-2 pure air-gapped Delta RSI."""
+    """Orchestrates sequential cold-reloaded Gen-0 v3 -> Gen-1 -> Gen-2 pure air-gapped SOD Delta RSI."""
     output_dir.mkdir(parents=True, exist_ok=True)
     delta_path = gen0_dir / "model-deltas-00001-of-00001.safetensors"
     airgap = write_pre_rsi_airgap_proof(gen0_dir, out_path=output_dir / "rsi_airgap_proof.json", parent_model_dir=parent_model_dir)
@@ -312,7 +311,7 @@ def run_multi_gen_delta_rsi(
     g0_hsel, _, _ = eval_ppl_fn(sub0.model, tok0, h_select_seqs, max_seq_len=max_seq_len, batch_size=bsz_ppl)
     g0_htest, _, _ = eval_ppl_fn(sub0.model, tok0, h_test_seqs, max_seq_len=max_seq_len, batch_size=bsz_ppl)
     inc_correct, g0_trunc = _evaluate_disjoint_select_cold(sub0.model, tok0, select_items, device=device, batch_size=bsz_eval, max_new_tokens=16 if is_mini_smoke else max_new_tokens)
-    g0_tool = eval_tool_math_fn(sub0.model, tok0, n=6 if is_mini_smoke else 56, batch_size=bsz_eval, max_new_tokens=16 if is_mini_smoke else 512, out_jsonl=output_dir / "rsi_gen0_tool_math.jsonl")
+    g0_tool = eval_tool_math_fn(sub0.model, tok0, n=6 if is_mini_smoke else 56, batch_size=bsz_eval, max_new_tokens=16 if is_mini_smoke else max_new_tokens, out_jsonl=output_dir / "rsi_gen0_tool_math.jsonl")
     gen0_hsel_ppl = float(g0_hsel["perplexity"])
     generations: List[Dict[str, Any]] = [{
         "generation": "Gen-0 v2", "h_select_ppl": gen0_hsel_ppl, "h_test_ppl": float(g0_htest["perplexity"]),
@@ -377,8 +376,11 @@ def run_multi_gen_delta_rsi(
                 r_full = ref_logits_cpu
         t_len, n_rows = min(int(st_ids.shape[1]), int(t_full.shape[1])), int(st_ids.shape[0])
         t_lg, r_lg, obs_m, act_m = t_full[:, -t_len:, :], r_full[:, -t_len:, :], obs_m[:, -t_len:], act_m[:, -t_len:]
+        act_m = build_turn_sliced_recovery_mask(act_m, st_ids[:, -t_len:], loop_ngram=4)
         if obs_m.shape[1] >= 4:
             obs_m[:, 1:2] = 0
+        cf_scales = compute_cf_moe_credit_weights(list(delta_params.keys()))
+        sp_tok_ids = [int(x) for x in (getattr(tok_tr, "eos_token_id", None),) if x is not None]
         opt, last_kl, obs_max_grad, n_mb = torch.optim.AdamW(list(delta_params.values()), lr=float(lr), weight_decay=0.0), 0.0, 0.0, max(1, math.ceil(n_rows / float(kl_mb)))
         sub_tr.model.train()
         for _ in range(max(1, int(steps_per_gen))):
@@ -390,7 +392,8 @@ def run_multi_gen_delta_rsi(
                 s_out.retain_grad()
                 ob_mb = obs_m[m0:m1].to(device)
                 loss, m_step = compute_convex_forward_kl_loss(
-                    student_logits=s_out, teacher_logits=t_lg[m0:m1].to(device), ref_logits=r_lg[m0:m1].to(device), obs_token_mask=ob_mb, active_token_mask=act_m[m0:m1].to(device), w_pos=1.0, w_neg=0.25, kl_beta=0.1,
+                    student_logits=s_out, teacher_logits=t_lg[m0:m1].to(device), ref_logits=r_lg[m0:m1].to(device),
+                    obs_token_mask=ob_mb, active_token_mask=act_m[m0:m1].to(device), special_token_ids=sp_tok_ids, eos_token_id=getattr(tok_tr, "eos_token_id", None),
                 )
                 (loss / float(n_mb)).backward()
                 if s_out.grad is not None and bool((ob_mb == 0).any().item()):
@@ -398,6 +401,8 @@ def run_multi_gen_delta_rsi(
                     if obs_max_grad != 0.0:
                         raise RuntimeError(f"<obs> zero-grad invariant violated: obs_max_abs_grad={obs_max_grad}")
                 kl_acc += float(m_step["approx_kl"])
+            for p_name, p_obj in delta_params.items():
+                if p_obj.grad is not None: p_obj.grad.mul_(cf_scales.get(p_name, 1.0))
             torch.nn.utils.clip_grad_norm_(list(delta_params.values()), float(max_grad_norm))
             opt.step()
             last_kl = kl_acc / float(n_mb)
@@ -414,7 +419,7 @@ def run_multi_gen_delta_rsi(
             continue
         cand_htest, _, _ = eval_ppl_fn(sub_ev.model, tok_ev, h_test_seqs, max_seq_len=max_seq_len, batch_size=bsz_ppl)
         cand_correct, c_trunc = _evaluate_disjoint_select_cold(sub_ev.model, tok_ev, select_items, device=device, batch_size=bsz_eval, max_new_tokens=16 if is_mini_smoke else max_new_tokens)
-        c_tool = eval_tool_math_fn(sub_ev.model, tok_ev, n=6 if is_mini_smoke else 56, batch_size=bsz_eval, max_new_tokens=16 if is_mini_smoke else 512, out_jsonl=output_dir / f"rsi_gen{g_idx}_tool_math.jsonl")
+        c_tool = eval_tool_math_fn(sub_ev.model, tok_ev, n=6 if is_mini_smoke else 56, batch_size=bsz_eval, max_new_tokens=16 if is_mini_smoke else max_new_tokens, out_jsonl=output_dir / f"rsi_gen{g_idx}_tool_math.jsonl")
         mcnemar = compute_paired_mcnemar(inc_correct, cand_correct)
         if mcnemar["promote"]:
             shutil.copy2(delta_path, incumbent_backup)

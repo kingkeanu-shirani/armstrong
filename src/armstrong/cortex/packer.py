@@ -63,6 +63,9 @@ class CheckpointSurgicalPacker:
         pack_use_hadamard: bool = True,
         pack_hadamard_seed: int = 1969,
         eora_metadata: Optional[Dict[str, Any]] = None,
+        quilt_slot_biases: Optional[Dict[int, torch.Tensor]] = None,
+        light_subnet_layers: Optional[Dict[str, Any]] = None,
+        more_r2_pool_map: Optional[Dict[int, int]] = None,
     ) -> None:
         self.mask = mask
         self.surgery_generation: int = (
@@ -79,6 +82,9 @@ class CheckpointSurgicalPacker:
         self.pack_use_hadamard: bool = bool(pack_use_hadamard)
         self.pack_hadamard_seed: int = int(pack_hadamard_seed)
         self.eora_metadata: Optional[Dict[str, Any]] = dict(eora_metadata) if eora_metadata is not None else None
+        self.quilt_slot_biases: Dict[int, torch.Tensor] = dict(quilt_slot_biases or {})
+        self.light_subnet_layers: Optional[Dict[str, Any]] = dict(light_subnet_layers) if light_subnet_layers is not None else None
+        self.more_r2_pool_map: Optional[Dict[int, int]] = {int(k): int(v) for k, v in more_r2_pool_map.items()} if more_r2_pool_map else None
         self._last_bitpack_meta: Optional[Dict[str, Any]] = None
         self._last_bitpack_stats: Optional[Dict[str, Any]] = None
 
@@ -249,6 +255,13 @@ class CheckpointSurgicalPacker:
             surgery_meta["bitpack"] = self._last_bitpack_meta
         if self.eora_metadata is not None:
             surgery_meta["eora_compensation"] = self.eora_metadata
+        if self.quilt_slot_biases:
+            surgery_meta["quilt_bias_layers"] = sorted(int(k) for k in self.quilt_slot_biases.keys())
+            surgery_meta["quilt_bias_bytes"] = int(sum(int(t.numel()) * int(t.element_size()) for t in self.quilt_slot_biases.values()))
+        if self.light_subnet_layers is not None:
+            surgery_meta["light_subnet_layers"] = self.light_subnet_layers
+        if self.more_r2_pool_map is not None:
+            surgery_meta["more_r2_pool_map"] = {str(k): int(v) for k, v in sorted(self.more_r2_pool_map.items())}
         cfg["armstrong_surgery"] = surgery_meta
         return cfg
 
@@ -288,6 +301,8 @@ class CheckpointSurgicalPacker:
                 cur_g = ghost_bank.get(g_key)
                 if cur_g is None or int(g_w.shape[0]) > int(cur_g.shape[0]):
                     ghost_bank[g_key] = g_w.detach().cpu().contiguous()
+        for l_idx, q_bias in sorted(self.quilt_slot_biases.items()):
+            ghost_bank[f"layer_{int(l_idx)}.quilt_static_bias"] = q_bias.detach().to(dtype=torch.bfloat16).cpu().contiguous()
 
         bytes_unquant_total = sum(int(t.numel()) * int(t.element_size()) for t in packed_sd.values())
         bytes_unquant_routed = sum(

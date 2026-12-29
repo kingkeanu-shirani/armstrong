@@ -2774,9 +2774,20 @@ class SubMoeFactorizedExperts3D(nn.Module):
 
 from armstrong.cortex.shlora_recovery import (  # noqa: E402
     allocate_laminar_singletons,
+    apply_quilt_ghost_slot_bias,
+    build_ace_anchor_shlora_groups,
+    build_more_r2_layer_pool_map,
     compute_exact_layer_reap_saliency,
+    compute_optep_weighted_saliency,
+    compute_prop2_shlora_shrinkage,
     compute_q35_sub8b_exact_budget,
+    compute_quilt_static_slot_biases,
     compute_shlora_two_rung_40l_budgets,
+    compute_sub6p4b_pareto_budget,
     fit_shared_expert_ridge_down_delta,
+    pack_int2_g64_light_subnet,
+    pack_int3_g64,
     partition_experts_routing_balanced,
+    unpack_int2_g64_light_subnet,
+    unpack_int3_g64,
 )

@@ -277,11 +277,25 @@ def compute_exact_layer_reap_saliency(
     *,
     top_k: int = 8,
     active_experts: Optional[Sequence[int]] = None,
+    token_weights: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Computes exact token-averaged activation-weighted REAP saliency ``E_x[g_j(x) * ||f_j(x)||_2]``."""
+    """Computes exact token-averaged activation-weighted REAP saliency ``E_x[g_j(x) * ||f_j(x)||_2]`` (or OptEP(w) when ``token_weights`` is passed)."""
     xf = x_in.detach().float().reshape(-1, int(x_in.shape[-1]))
     n_tok = max(1, int(xf.shape[0]))
     e_cnt = int(gate_w.shape[0])
+    tw_tok: Optional[torch.Tensor] = None
+    denom_tok = float(n_tok)
+    if token_weights is not None:
+        raw_tw = token_weights.detach().float().reshape(-1).to(device=xf.device)
+        if int(raw_tw.numel()) != int(xf.shape[0]):
+            raise ValueError(f"token_weights length {raw_tw.numel()} != n_tok={xf.shape[0]}")
+        valid_m = raw_tw > 0.0
+        n_valid = int(valid_m.sum().item())
+        if n_valid == 0:
+            return torch.zeros(e_cnt, dtype=torch.float32, device=xf.device)
+        mean_v = raw_tw[valid_m].mean().clamp_min(1e-6)
+        tw_tok = torch.where(valid_m, raw_tw / mean_v, torch.zeros_like(raw_tw))
+        denom_tok = float(n_valid)
     logits = F.linear(xf, gate_w.detach().float())
     if active_experts is not None and len(active_experts) < e_cnt:
         keep_m = torch.zeros(e_cnt, dtype=torch.bool, device=logits.device)
@@ -305,8 +319,11 @@ def compute_exact_layer_reap_saliency(
         gu = F.linear(xe, gu_w[int(eid)].detach().float())
         mid = F.silu(gu[:, :inter]) * gu[:, inter:]
         ye = F.linear(mid, dn_w[int(eid)].detach().float())
-        sal[int(eid)] += (flat_w[sel] * ye.norm(dim=-1)).double().sum()
-    return (sal / float(n_tok)).float()
+        prod = flat_w[sel] * ye.norm(dim=-1)
+        if tw_tok is not None:
+            prod = prod * tw_tok.index_select(0, t_ids)
+        sal[int(eid)] += prod.double().sum()
+    return (sal / denom_tok).float()
 
 
 @torch.no_grad()
@@ -654,16 +671,473 @@ __all__ = [
     "LinearLoRAOverlay",
     "Q35_40L_COMPONENT_PARAMS",
     "Q35_40L_PARAMS_PER_EXPERT",
+    "QuiltMlpOverlay",
     "RouterGateLoRAOverlay",
     "ShLoRAExpertsOverlay",
+    "accumulate_quilt_slot_bias_stats",
     "allocate_laminar_singletons",
+    "apply_quilt_ghost_slot_bias",
     "attach_shlora_deltas_to_model",
+    "build_ace_anchor_shlora_groups",
+    "build_more_r2_layer_pool_map",
     "collect_mixer_linear_specs",
     "compute_exact_layer_reap_saliency",
+    "compute_optep_weighted_saliency",
+    "compute_prop2_shlora_shrinkage",
     "compute_q35_sub8b_exact_budget",
+    "compute_quilt_static_slot_biases",
     "compute_shlora_two_rung_40l_budgets",
+    "compute_sub6p4b_pareto_budget",
     "extract_shlora_delta_state_dict",
     "fit_shared_expert_ridge_down_delta",
     "init_shlora_delta_bank",
+    "pack_int2_g64_light_subnet",
+    "pack_int3_g64",
     "partition_experts_routing_balanced",
+    "unpack_int2_g64_light_subnet",
+    "unpack_int3_g64",
 ]
+
+
+def compute_optep_weighted_saliency(
+    reap_per_token: torch.Tensor,
+    token_rare_weights: torch.Tensor,
+    *,
+    rare_power: float = 1.0,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """OptEP(w) / PEEP rare-token-weighted expert saliency (``rare_power=0`` == baseline REAP)."""
+    rpt = reap_per_token.detach().float()
+    if rpt.ndim != 2:
+        raise ValueError(f"reap_per_token must be [T, E], got {tuple(rpt.shape)}")
+    tw = token_rare_weights.detach().float().reshape(-1).clamp_min(eps)
+    if int(tw.numel()) != int(rpt.shape[0]):
+        raise ValueError(f"token_rare_weights length {tw.numel()} != T={rpt.shape[0]}")
+    w = tw.pow(float(rare_power)) if float(rare_power) != 0.0 else torch.ones_like(tw)
+    w = w / w.mean().clamp_min(eps)
+    return (rpt * w.unsqueeze(1)).mean(dim=0)
+
+
+@torch.no_grad()
+def compute_quilt_static_slot_biases(
+    x_in: torch.Tensor,
+    gate_w: torch.Tensor,
+    gu_w: torch.Tensor,
+    dn_w: torch.Tensor,
+    pruned_experts: Sequence[int],
+    *,
+    top_k: int = 8,
+) -> torch.Tensor:
+    """Computes QUILT calibration-mean static slot biases ``b_e = E_x[f_e(x) | e routed]``."""
+    xf = x_in.detach().float().reshape(-1, int(x_in.shape[-1]))
+    pruned = [int(e) for e in pruned_experts]
+    h_dim = int(xf.shape[1])
+    if not pruned or int(xf.shape[0]) == 0:
+        return torch.zeros((len(pruned), h_dim), dtype=torch.bfloat16, device=xf.device)
+
+    logits = F.linear(xf, gate_w.detach().float())
+    probs = F.softmax(logits, dim=-1)
+    _, top_i = torch.topk(probs, k=min(int(top_k), int(gate_w.shape[0])), dim=-1)
+    inter = int(dn_w.shape[2])
+    biases = torch.zeros((len(pruned), h_dim), dtype=torch.float32, device=xf.device)
+
+    for out_j, eid in enumerate(pruned):
+        tok_m, _pos_m = torch.where(top_i == eid)
+        if tok_m.numel() == 0:
+            continue
+        xe = xf.index_select(0, tok_m)
+        gu = F.linear(xe, gu_w[eid].detach().float())
+        mid = F.silu(gu[:, :inter]) * gu[:, inter:]
+        ye = F.linear(mid, dn_w[eid].detach().float())
+        biases[out_j] = ye.mean(dim=0)
+    return biases.to(dtype=torch.bfloat16).contiguous()
+
+
+@torch.no_grad()
+def accumulate_quilt_slot_bias_stats(
+    x_in: torch.Tensor,
+    gate_w: torch.Tensor,
+    gu_w: torch.Tensor,
+    dn_w: torch.Tensor,
+    sum_buf: torch.Tensor,
+    cnt_buf: torch.Tensor,
+    *,
+    top_k: int = 8,
+    valid_mask: Optional[torch.Tensor] = None,
+) -> None:
+    """Accumulates per-expert output sum/count under full unmasked router logits for QUILT static biases."""
+    xf = x_in.detach().float().reshape(-1, int(x_in.shape[-1]))
+    if valid_mask is not None:
+        vm = valid_mask.detach().reshape(-1).bool().to(device=xf.device)
+        if int(vm.numel()) != int(xf.shape[0]):
+            raise ValueError(f"valid_mask length {vm.numel()} != n_tok={xf.shape[0]}")
+        xf = xf[vm]
+    if int(xf.shape[0]) == 0:
+        return
+    logits = F.linear(xf, gate_w.detach().float())
+    probs = F.softmax(logits, dim=-1)
+    _, top_i = torch.topk(probs, k=min(int(top_k), int(gate_w.shape[0])), dim=-1)
+    inter = int(dn_w.shape[2])
+    flat_tok = torch.arange(int(xf.shape[0]), dtype=torch.long, device=xf.device).unsqueeze(1).expand_as(top_i).reshape(-1)
+    flat_exp = top_i.reshape(-1)
+    for eid in torch.unique(flat_exp).tolist():
+        eid_i = int(eid)
+        t_ids = flat_tok[flat_exp == eid_i]
+        xe = xf.index_select(0, t_ids)
+        gu = F.linear(xe, gu_w[eid_i].detach().float())
+        mid = F.silu(gu[:, :inter]) * gu[:, inter:]
+        ye = F.linear(mid, dn_w[eid_i].detach().float())
+        sum_buf[eid_i] += ye.double().sum(dim=0).cpu()
+        cnt_buf[eid_i] += int(t_ids.numel())
+
+
+class QuiltMlpOverlay(nn.Module):
+    """Wraps a sliced ``Qwen3_5MoeSparseMoeBlock`` with intact full-router QUILT static slot-bias injection."""
+
+    def __init__(
+        self,
+        base_mlp: nn.Module,
+        full_router_weight: torch.Tensor,
+        surviving_ids: Sequence[int],
+        pruned_ids: Sequence[int],
+        slot_biases: torch.Tensor,
+        *,
+        top_k: int = 8,
+    ) -> None:
+        super().__init__()
+        self.base_mlp = base_mlp
+        self.top_k = int(top_k)
+        num_full = int(full_router_weight.shape[0])
+        self.register_buffer("full_gate_w", full_router_weight.detach().clone(), persistent=False)
+        self.register_buffer("slot_biases", slot_biases.detach().clone(), persistent=False)
+        surv_list = [int(e) for e in surviving_ids]
+        pruned_list = [int(e) for e in pruned_ids]
+        o2l = torch.full((num_full,), -1, dtype=torch.long)
+        for loc, orig in enumerate(surv_list):
+            o2l[orig] = loc
+        o2p = torch.full((num_full,), -1, dtype=torch.long)
+        for b_idx, orig in enumerate(pruned_list):
+            o2p[orig] = b_idx
+        self.register_buffer("surviving_idx", torch.tensor(surv_list, dtype=torch.long), persistent=False)
+        self.register_buffer("orig_to_local", o2l, persistent=False)
+        self.register_buffer("orig_to_pruned", o2p, persistent=False)
+
+    @property
+    def gate(self) -> nn.Module:
+        return self.base_mlp.gate
+
+    @gate.setter
+    def gate(self, value: nn.Module) -> None:
+        self.base_mlp.gate = value
+
+    @property
+    def experts(self) -> nn.Module:
+        return self.base_mlp.experts
+
+    @experts.setter
+    def experts(self, value: nn.Module) -> None:
+        self.base_mlp.experts = value
+
+    @property
+    def shared_expert(self) -> Optional[nn.Module]:
+        return getattr(self.base_mlp, "shared_expert", None)
+
+    @property
+    def shared_expert_gate(self) -> Optional[nn.Module]:
+        return getattr(self.base_mlp, "shared_expert_gate", None)
+
+    @property
+    def num_experts(self) -> int:
+        return int(getattr(self.base_mlp, "num_experts", int(self.surviving_idx.numel())))
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        orig_shape = hidden_states.shape
+        hs = hidden_states.reshape(-1, int(orig_shape[-1]))
+        orig_dt = hs.dtype
+        fg = self.full_gate_w.to(device=hs.device, dtype=orig_dt)
+        logits = F.linear(hs, fg)
+        gate_mod = self.base_mlp.gate
+        if isinstance(gate_mod, RouterGateLoRAOverlay):
+            delta = F.linear(F.linear(hs.to(gate_mod.lora_b.dtype), gate_mod.lora_b), gate_mod.lora_a)
+            logits = logits.clone()
+            logits.index_add_(1, self.surviving_idx.to(hs.device), delta.to(logits.dtype))
+        probs = F.softmax(logits, dim=-1, dtype=torch.float32)
+        tw, ti = torch.topk(probs, k=min(self.top_k, int(fg.shape[0])), dim=-1)
+        tw = tw / tw.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+        o2l = self.orig_to_local.to(hs.device)
+        o2p = self.orig_to_pruned.to(hs.device)
+        loc_idx = o2l[ti]
+        is_surv = loc_idx >= 0
+        surv_idx = torch.where(is_surv, loc_idx, torch.zeros_like(loc_idx))
+        surv_w = torch.where(is_surv, tw, torch.zeros_like(tw)).to(orig_dt)
+        out = self.base_mlp.experts(hs, surv_idx, surv_w)
+
+        pruned_idx = o2p[ti]
+        is_pruned = pruned_idx >= 0
+        if bool(is_pruned.any().item()) and int(self.slot_biases.shape[0]) > 0:
+            sb = self.slot_biases.to(device=hs.device, dtype=torch.float32)
+            p_safe = torch.where(is_pruned, pruned_idx, torch.zeros_like(pruned_idx))
+            p_w = torch.where(is_pruned, tw, torch.zeros_like(tw)).unsqueeze(-1)
+            bias_out = (sb[p_safe] * p_w).sum(dim=1)
+            out = out + bias_out.to(orig_dt)
+
+        se = getattr(self.base_mlp, "shared_expert", None)
+        if se is not None:
+            se_out = se(hs)
+            se_g = getattr(self.base_mlp, "shared_expert_gate", None)
+            if se_g is not None:
+                se_out = F.sigmoid(se_g(hs)) * se_out
+            out = out + se_out
+        return out.reshape(orig_shape)
+
+
+@torch.no_grad()
+def apply_quilt_ghost_slot_bias(
+    h_in: torch.Tensor,
+    full_gate_w: torch.Tensor,
+    pruned_experts: Sequence[int],
+    slot_biases: torch.Tensor,
+    *,
+    top_k: int = 8,
+) -> torch.Tensor:
+    """Evaluates QUILT static slot-bias injection under Qwen3_5Moe trained-scale gate semantics."""
+    xf = h_in.detach().float().reshape(-1, int(h_in.shape[-1]))
+    if len(pruned_experts) == 0 or int(slot_biases.shape[0]) == 0:
+        return torch.zeros_like(xf)
+    logits = F.linear(xf, full_gate_w.detach().float())
+    probs = F.softmax(logits, dim=-1)
+    tw, ti = torch.topk(probs, k=min(int(top_k), int(full_gate_w.shape[0])), dim=-1)
+    tw = tw / tw.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    b_map = {int(e): i for i, e in enumerate(pruned_experts)}
+    b_f = slot_biases.detach().float().to(device=xf.device)
+    out = torch.zeros_like(xf)
+    for eid in torch.unique(ti).tolist():
+        bi = b_map.get(int(eid))
+        if bi is None:
+            continue
+        tok_m, pos_m = torch.where(ti == int(eid))
+        out.index_add_(0, tok_m, tw[tok_m, pos_m, None] * b_f[bi].unsqueeze(0))
+    return out.view_as(h_in.float()).to(dtype=h_in.dtype)
+
+
+def build_more_r2_layer_pool_map(
+    num_layers: int = 40,
+    *,
+    start_layer: int = 2,
+    end_layer: int = 7,
+) -> Dict[int, int]:
+    """Builds MoRE (R=2) adjacent-layer expert-pool reuse map (mixers/routers/norms stay untied)."""
+    if start_layer < 0 or end_layer >= num_layers or start_layer >= end_layer:
+        raise ValueError(f"Invalid MoRE range [{start_layer}, {end_layer}] for num_layers={num_layers}")
+    pool_map: Dict[int, int] = {l: l for l in range(num_layers)}
+    l_cur = int(start_layer)
+    while l_cur + 1 <= int(end_layer):
+        pool_map[l_cur + 1] = l_cur
+        l_cur += 2
+    return pool_map
+
+
+def pack_int3_g64(w: torch.Tensor, *, group_size: int = 64) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
+    """Packs tensor into symmetric group-64 signed 3-bit integers ([-3..+3], 3 bits/param logical)."""
+    orig_shape = list(w.shape)
+    flat = w.detach().float().reshape(-1)
+    numel = int(flat.numel())
+    g = max(1, int(group_size))
+    pad = (g - (numel % g)) % g
+    if pad:
+        flat = F.pad(flat, (0, pad))
+    groups = flat.view(-1, g)
+    scales = groups.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 3.0
+    q = torch.clamp(torch.round(groups / scales), -3, 3).to(torch.int8) + 3
+    q_flat = q.reshape(-1).to(torch.uint8)
+    pad8 = (8 - (int(q_flat.numel()) % 8)) % 8
+    if pad8:
+        q_flat = F.pad(q_flat, (0, pad8))
+    q8 = q_flat.view(-1, 8).to(torch.int32)
+    packed_bits = (
+        q8[:, 0] | (q8[:, 1] << 3) | (q8[:, 2] << 6) | (q8[:, 3] << 9)
+        | (q8[:, 4] << 12) | (q8[:, 5] << 15) | (q8[:, 6] << 18) | (q8[:, 7] << 21)
+    )
+    packed = torch.stack([(packed_bits & 0xFF).to(torch.uint8), ((packed_bits >> 8) & 0xFF).to(torch.uint8), ((packed_bits >> 16) & 0xFF).to(torch.uint8)], dim=-1).reshape(-1).contiguous()
+    return packed, scales.squeeze(-1).to(torch.float16).cpu().contiguous(), {
+        "scheme": "int3_g64_sym", "group_size": g, "orig_shape": orig_shape, "logical_numel": numel, "padded_numel": int(q_flat.numel()),
+    }
+
+
+def unpack_int3_g64(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    meta: Dict[str, Any],
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    g, numel, padded_numel, orig_shape = int(meta["group_size"]), int(meta["logical_numel"]), int(meta["padded_numel"]), list(meta["orig_shape"])
+    b = packed.to(device=device, dtype=torch.int32).view(-1, 3)
+    bits = b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16)
+    vals = torch.stack([(bits >> (3 * k)) & 0x7 for k in range(8)], dim=-1).reshape(-1)[:padded_numel]
+    n_groups = int(scales.numel())
+    g_vals = (vals[: n_groups * g].float() - 3.0).view(n_groups, g)
+    deq = (g_vals * scales.to(device=device, dtype=torch.float32).unsqueeze(-1)).reshape(-1)[:numel]
+    return deq.view(*orig_shape).to(dtype=dtype).contiguous()
+
+
+def pack_int2_g64_light_subnet(
+    gu_w: torch.Tensor,
+    dn_w: torch.Tensor,
+    *,
+    width_ratio: float = 0.5,
+    group_size: int = 64,
+    observed_mass_scale: float = 1.0,
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
+    """Exports a contiguous channel-permuted 2-bit Light Subnet (0.25x-0.50x FFN width + Observed Mass Rescaling)."""
+    if not (0.125 <= float(width_ratio) <= 1.0):
+        raise ValueError(f"width_ratio must be in [0.125, 1.0], got {width_ratio}")
+    inter = int(dn_w.shape[-1])
+    keep_i = max(1, min(inter, int(round(inter * float(width_ratio)))))
+    gu_f, dn_f = gu_w.detach().float(), dn_w.detach().float()
+    gate_slice, up_slice = gu_f[..., :inter, :], gu_f[..., inter:, :]
+    ch_energy = gate_slice.norm(dim=-1) * up_slice.norm(dim=-1) * dn_f.norm(dim=-2)
+    if ch_energy.ndim > 1:
+        ch_energy = ch_energy.mean(dim=0)
+    perm = torch.argsort(ch_energy, descending=True)[:keep_i].contiguous()
+    gu_sub = torch.cat([gate_slice.index_select(-2, perm), up_slice.index_select(-2, perm)], dim=-2)
+    dn_sub = dn_f.index_select(-1, perm) * float(observed_mass_scale)
+
+    def _p2(t: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, List[int], int]:
+        orig, flat, n, g = list(t.shape), t.reshape(-1), int(t.numel()), max(1, int(group_size))
+        pad = (g - (n % g)) % g
+        if pad:
+            flat = F.pad(flat, (0, pad))
+        grp = flat.view(-1, g)
+        sc = grp.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 1.5
+        q = torch.clamp(torch.round(grp / sc + 1.5), 0, 3).to(torch.uint8).reshape(-1)
+        pad4 = (4 - (int(q.numel()) % 4)) % 4
+        if pad4:
+            q = F.pad(q, (0, pad4))
+        q4 = q.view(-1, 4)
+        pk = (q4[:, 0] | (q4[:, 1] << 2) | (q4[:, 2] << 4) | (q4[:, 3] << 6)).contiguous()
+        return pk.cpu(), sc.squeeze(-1).to(torch.float16).cpu().contiguous(), orig, n
+
+    gu_pk, gu_sc, gu_orig, gu_n = _p2(gu_sub)
+    dn_pk, dn_sc, dn_orig, dn_n = _p2(dn_sub)
+    return {
+        "gu.qweight_int2": gu_pk, "gu.scales_fp16": gu_sc,
+        "dn.qweight_int2": dn_pk, "dn.scales_fp16": dn_sc,
+        "channel_perm": perm.to(torch.int32).cpu().contiguous(),
+    }, {
+        "scheme": "int2_g64_light_subnet", "width_ratio": float(width_ratio), "kept_channels": int(keep_i),
+        "orig_channels": int(inter), "group_size": int(group_size), "observed_mass_scale": float(observed_mass_scale),
+        "gu_orig_shape": gu_orig, "dn_orig_shape": dn_orig, "gu_logical_numel": gu_n, "dn_logical_numel": dn_n,
+    }
+
+
+def unpack_int2_g64_light_subnet(
+    tensors: Dict[str, torch.Tensor],
+    meta: Dict[str, Any],
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    device: Optional[torch.device] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    g = int(meta["group_size"])
+
+    def _u2(pk: torch.Tensor, sc: torch.Tensor, orig: List[int], numel: int) -> torch.Tensor:
+        pb = pk.to(device=device, dtype=torch.uint8).reshape(-1)
+        vals = torch.stack([(pb >> (2 * k)) & 0x3 for k in range(4)], dim=-1).reshape(-1).float() - 1.5
+        n_grp = int(sc.numel())
+        deq = (vals[: n_grp * g].view(n_grp, g) * sc.to(device=device, dtype=torch.float32).unsqueeze(-1)).reshape(-1)[:numel]
+        return deq.view(*orig).to(dtype=dtype).contiguous()
+
+    return (
+        _u2(tensors["gu.qweight_int2"], tensors["gu.scales_fp16"], meta["gu_orig_shape"], int(meta["gu_logical_numel"])),
+        _u2(tensors["dn.qweight_int2"], tensors["dn.scales_fp16"], meta["dn_orig_shape"], int(meta["dn_logical_numel"])),
+        tensors["channel_perm"].to(device=device, dtype=torch.long),
+    )
+
+
+def build_ace_anchor_shlora_groups(
+    expert_signatures: torch.Tensor,
+    routing_shares: torch.Tensor,
+    *,
+    min_group_size: int = 8,
+    max_group_size: int = 16,
+) -> torch.Tensor:
+    """Groups surviving experts by functional cosine similarity using farthest-first ACE anchors."""
+    sigs = F.normalize(expert_signatures.detach().cpu().float(), dim=-1)
+    shares = routing_shares.detach().cpu().float().reshape(-1)
+    k = int(sigs.shape[0])
+    if k <= 0:
+        return torch.zeros(0, dtype=torch.long)
+    lo, hi = max(1, int(min_group_size)), max(max(1, int(min_group_size)), int(max_group_size))
+    n_groups = (1 if k < 2 * lo else 2) if k <= hi else max(2, int(math.ceil(k / float(hi))))
+    seed_idx = int(torch.argmax(shares).item())
+    anchors: List[int] = [seed_idx]
+    max_sim = sigs @ sigs[seed_idx]
+    for _ in range(1, n_groups):
+        nxt = int(torch.argmin(max_sim).item())
+        anchors.append(nxt)
+        max_sim = torch.maximum(max_sim, sigs @ sigs[nxt])
+    return torch.argmax(sigs @ sigs[anchors].T, dim=-1).long()
+
+
+def compute_prop2_shlora_shrinkage(group_token_counts: Sequence[float], *, kappa: float = 32.0) -> List[float]:
+    """Proposition-2 closed-form post-hoc token-count shrinkage ``w_g = n_g / (n_g + kappa)``."""
+    k = max(0.0, float(kappa))
+    return [round(max(0.0, float(n)) / (max(0.0, float(n)) + k) if (max(0.0, float(n)) + k) > 0.0 else 0.0, 6) for n in group_token_counts]
+
+
+def compute_sub6p4b_pareto_budget(
+    *,
+    exec_singletons: int = 440,
+    light_subnet_experts: int = 640,
+    light_width_ratio: float = 0.5,
+    more_r2_saved_experts: int = 60,
+    quilt_pruned_slots: int = 9000,
+    bf16_delta_params: int = 117_000_000,
+    exec_bits: int = 3,
+    mixer_bits: int = 8,
+    lm_head_bits: int = 4,
+    embed_bits: int = 4,
+    visual_bits: int = 4,
+    mtp_retained_experts: int = 64,
+) -> Dict[str, Any]:
+    """Exact 40-layer budget for hybrid W3/W4 executive singletons + 2-bit Light Subnets + QUILT + MoRE(R=2)."""
+    p = Q35_40L_COMPONENT_PARAMS
+    eff_exec = max(0, int(exec_singletons) - int(more_r2_saved_experts))
+    exec_params = eff_exec * Q35_40L_PARAMS_PER_EXPERT
+    light_params = int(round(int(light_subnet_experts) * float(light_width_ratio) * Q35_40L_PARAMS_PER_EXPERT))
+    quilt_params = int(quilt_pruned_slots) * 2048
+    mtp_routed = max(1, min(256, int(mtp_retained_experts))) * Q35_40L_PARAMS_PER_EXPERT
+    fixed_lm = sum(p[k] for k in ("gdn_mixers", "full_attn_mixers", "embed_tokens", "lm_head", "shared_expert", "router_gates", "norms"))
+    total_params = fixed_lm + p["visual_vit_full"] + p["mtp_other"] + mtp_routed + p["ghost_receptors"] + quilt_params + exec_params + light_params + int(bf16_delta_params)
+
+    def _qb(n: int, b: int, g: int = 128) -> int:
+        return int(n) * 2 if b >= 16 else int(math.ceil(n * (b + 16.0 / g) / 8.0))
+
+    total_bytes = (
+        _qb(p["gdn_mixers"] + p["full_attn_mixers"], mixer_bits)
+        + _qb(p["embed_tokens"], embed_bits)
+        + _qb(p["lm_head"], lm_head_bits)
+        + _qb(p["shared_expert"], 8)
+        + (p["router_gates"] + p["norms"]) * 2
+        + _qb(p["visual_vit_full"], visual_bits) + 8_000_000
+        + _qb(mtp_routed, 4) + p["mtp_other"] * 2
+        + (p["ghost_receptors"] + quilt_params) * 2
+        + _qb(exec_params, exec_bits, g=64)
+        + _qb(light_params, 2, g=64)
+        + int(bf16_delta_params) * 2
+    )
+    dir_est = total_bytes + 25_000_000
+    return {
+        "addressable_routed_experts": int(exec_singletons + light_subnet_experts),
+        "effective_full_width_experts": round((exec_params + light_params) / float(Q35_40L_PARAMS_PER_EXPERT), 2),
+        "quilt_bias_mb_decimal": round((quilt_params * 2) / 1e6, 3),
+        "total_logical_params": int(total_params),
+        "total_logical_params_b": round(total_params / 1e9, 6),
+        "total_safetensors_gb_decimal": round(total_bytes / 1e9, 6),
+        "total_dir_est_gb_decimal": round(dir_est / 1e9, 6),
+        "under_6p4b_target": bool(total_params <= 6_400_000_000),
+        "under_4p50gb_target": bool(dir_est <= 4_500_000_000),
+        "under_8b_and_5p50gb_cap": bool(total_params < 8_000_000_000 and dir_est <= 5_500_000_000),
+    }

@@ -54,6 +54,161 @@ class Fp32RecurrentDynamicCache(DynamicCache):
             return state.to(dtype=torch.float32)
         return state
 
+    def snapshot_span_state(self, *, tag: str = "tool_attempt") -> Dict[str, Any]:
+        """Captures an in-memory replay-free snapshot of FP32 Gated DeltaNet & KV cache state."""
+        import time as _time
+
+        t0 = _time.perf_counter()
+        conv_snap: Dict[int, List[Optional[torch.Tensor]]] = {}
+        rec_snap: Dict[int, List[Optional[torch.Tensor]]] = {}
+        kv_lens: Dict[int, int] = {}
+
+        if hasattr(self, "layers") and isinstance(self.layers, list) and len(self.layers) > 0:
+            for l_idx, layer in enumerate(self.layers):
+                cs = getattr(layer, "conv_states", None)
+                if isinstance(cs, list) and cs:
+                    conv_snap[l_idx] = [t.detach().clone() if isinstance(t, torch.Tensor) else None for t in cs]
+                rs = getattr(layer, "recurrent_states", None)
+                if isinstance(rs, list) and rs:
+                    rec_snap[l_idx] = [
+                        t.detach().to(dtype=torch.float32).clone() if isinstance(t, torch.Tensor) else None
+                        for t in rs
+                    ]
+                keys = getattr(layer, "keys", None)
+                if isinstance(keys, torch.Tensor) and keys.ndim >= 3:
+                    kv_lens[l_idx] = int(keys.shape[-2])
+        else:
+            for attr_name, target in (("conv_states", conv_snap), ("recurrent_states", rec_snap)):
+                raw = getattr(self, attr_name, None)
+                if isinstance(raw, list):
+                    for l_idx, entry in enumerate(raw):
+                        if isinstance(entry, torch.Tensor):
+                            t_c = entry.detach().to(dtype=torch.float32).clone() if attr_name == "recurrent_states" else entry.detach().clone()
+                            target[l_idx] = [t_c]
+                        elif isinstance(entry, list):
+                            target[l_idx] = [
+                                (t.detach().to(dtype=torch.float32).clone() if attr_name == "recurrent_states" else t.detach().clone())
+                                if isinstance(t, torch.Tensor) else None
+                                for t in entry
+                            ]
+            k_cache = getattr(self, "key_cache", None)
+            if isinstance(k_cache, list):
+                for l_idx, kt in enumerate(k_cache):
+                    if isinstance(kt, torch.Tensor) and kt.ndim >= 3:
+                        kv_lens[l_idx] = int(kt.shape[-2])
+
+        elapsed_ms = (_time.perf_counter() - t0) * 1000.0
+        return {
+            "tag": str(tag),
+            "conv_states": conv_snap,
+            "recurrent_states": rec_snap,
+            "kv_lens": kv_lens,
+            "seen_tokens": int(getattr(self, "_seen_tokens", 0)),
+            "snapshot_ms": round(elapsed_ms, 4),
+        }
+
+    def rollback_failed_span(self, snapshot: Dict[str, Any]) -> Dict[str, Any]:
+        """Replay-free FP32 Gated DeltaNet failed-span Unwrite rollback (zero prompt replay)."""
+        import time as _time
+
+        t0 = _time.perf_counter()
+        conv_snap: Dict[int, List[Optional[torch.Tensor]]] = snapshot.get("conv_states") or {}
+        rec_snap: Dict[int, List[Optional[torch.Tensor]]] = snapshot.get("recurrent_states") or {}
+        kv_lens: Dict[int, int] = snapshot.get("kv_lens") or {}
+        layers_restored = 0
+
+        if hasattr(self, "layers") and isinstance(self.layers, list) and len(self.layers) > 0:
+            for l_idx, layer in enumerate(self.layers):
+                touched = False
+                if l_idx in conv_snap and hasattr(layer, "conv_states"):
+                    layer.conv_states = [
+                        t.detach().clone() if isinstance(t, torch.Tensor) else None
+                        for t in conv_snap[l_idx]
+                    ]
+                    touched = True
+                if l_idx in rec_snap and hasattr(layer, "recurrent_states"):
+                    layer.recurrent_states = [
+                        t.detach().to(dtype=torch.float32).clone() if isinstance(t, torch.Tensor) else None
+                        for t in rec_snap[l_idx]
+                    ]
+                    touched = True
+                if l_idx in kv_lens:
+                    ln = int(kv_lens[l_idx])
+                    keys = getattr(layer, "keys", None)
+                    vals = getattr(layer, "values", None)
+                    if isinstance(keys, torch.Tensor) and keys.ndim >= 3 and int(keys.shape[-2]) > ln:
+                        layer.keys = keys[..., :ln, :].contiguous()
+                        touched = True
+                    if isinstance(vals, torch.Tensor) and vals.ndim >= 3 and int(vals.shape[-2]) > ln:
+                        layer.values = vals[..., :ln, :].contiguous()
+                        touched = True
+                if touched:
+                    layers_restored += 1
+        else:
+            for attr_name, src in (("conv_states", conv_snap), ("recurrent_states", rec_snap)):
+                raw = getattr(self, attr_name, None)
+                if isinstance(raw, list):
+                    for l_idx, saved in src.items():
+                        if 0 <= l_idx < len(raw):
+                            if isinstance(raw[l_idx], list):
+                                raw[l_idx] = [
+                                    (t.detach().to(dtype=torch.float32).clone() if attr_name == "recurrent_states" else t.detach().clone())
+                                    if isinstance(t, torch.Tensor) else None
+                                    for t in saved
+                                ]
+                            elif saved and isinstance(saved[0], torch.Tensor):
+                                raw[l_idx] = (
+                                    saved[0].detach().to(dtype=torch.float32).clone()
+                                    if attr_name == "recurrent_states"
+                                    else saved[0].detach().clone()
+                                )
+                            layers_restored += 1
+            for cache_attr in ("key_cache", "value_cache"):
+                cache_list = getattr(self, cache_attr, None)
+                if isinstance(cache_list, list):
+                    for l_idx, ln in kv_lens.items():
+                        if 0 <= l_idx < len(cache_list):
+                            ct = cache_list[l_idx]
+                            if isinstance(ct, torch.Tensor) and ct.ndim >= 3 and int(ct.shape[-2]) > int(ln):
+                                cache_list[l_idx] = ct[..., : int(ln), :].contiguous()
+        if hasattr(self, "_seen_tokens") and "seen_tokens" in snapshot:
+            self._seen_tokens = int(snapshot["seen_tokens"])
+        elapsed_ms = (_time.perf_counter() - t0) * 1000.0
+        return {
+            "rolled_back": True,
+            "zero_replay": True,
+            "layers_restored": int(layers_restored),
+            "elapsed_ms": round(elapsed_ms, 4),
+            "tag": str(snapshot.get("tag", "tool_attempt")),
+        }
+
+
+class SpanRollbackGuard:
+    """Bounds malformed tool-attempt retries (<= max_retries=3) with replay-free GDN rollback."""
+
+    def __init__(self, cache: Fp32RecurrentDynamicCache, *, max_retries: int = 3) -> None:
+        self.cache = cache
+        self.max_retries = max(1, int(max_retries))
+        self.attempts = 0
+        self.rollbacks = 0
+        self._snapshot: Optional[Dict[str, Any]] = None
+
+    def begin(self, tag: str = "tool_attempt") -> Dict[str, Any]:
+        self._snapshot = self.cache.snapshot_span_state(tag=tag)
+        self.attempts = 0
+        return self._snapshot
+
+    def record_failure_and_rollback(self) -> Dict[str, Any]:
+        if self._snapshot is None:
+            raise RuntimeError("SpanRollbackGuard.begin() must be called before rollback.")
+        self.attempts += 1
+        res = self.cache.rollback_failed_span(self._snapshot)
+        self.rollbacks += 1
+        res["attempt"] = int(self.attempts)
+        res["retries_remaining"] = max(0, self.max_retries - self.attempts)
+        res["exhausted"] = bool(self.attempts >= self.max_retries)
+        return res
+
 
 def build_fp32_recurrent_cache(model_or_config: Any) -> Fp32RecurrentDynamicCache:
     """Constructs a fresh uninterrupted FP32 Gated DeltaNet cache for ``model.generate``."""

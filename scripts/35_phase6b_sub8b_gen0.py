@@ -49,6 +49,8 @@ if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
 
 from armstrong.cortex.eora_compensation import build_template_disjoint_tool_call_eval
 from armstrong.cortex.shlora_recovery import (
+    QuiltMlpOverlay,
+    accumulate_quilt_slot_bias_stats,
     allocate_laminar_singletons,
     attach_shlora_deltas_to_model,
     collect_mixer_linear_specs,
@@ -682,11 +684,18 @@ def cold_reload_gen0_sub8b(
         delta_tensors.update(load_file(str(sp), device="cpu"))
 
     ghost_weights: Dict[int, torch.Tensor] = {}
+    quilt_biases: Dict[int, torch.Tensor] = {}
+    quilt_pruned_ids: Dict[int, torch.Tensor] = {}
     ghost_p = root / "ghost_receptors.safetensors"
     if ghost_p.is_file():
         for gk, gt in load_file(str(ghost_p), device="cpu").items():
             l_id = int(gk.split(".")[0].replace("layer_", ""))
-            ghost_weights[l_id] = gt
+            if gk.endswith(".quilt_static_bias"):
+                quilt_biases[l_id] = gt
+            elif gk.endswith(".quilt_pruned_ids"):
+                quilt_pruned_ids[l_id] = gt
+            else:
+                ghost_weights[l_id] = gt
 
     # Unpack non-routed base tensors into full state dict (separating visual.* and mtp.*)
     quant_entries: Dict[str, Dict[str, Any]] = manifest["quant_entries"]
@@ -830,6 +839,24 @@ def cold_reload_gen0_sub8b(
     else:
         model.to(device=device, dtype=dtype)
 
+    # Optional QUILT static slot-bias injection (only when explicitly recorded in manifest, default-off)
+    quilt_layers_manifest = manifest.get("quilt_layers") or {}
+    quilt_attached: List[int] = []
+    if quilt_layers_manifest:
+        for l_key, surv_ids in quilt_layers_manifest.items():
+            l_idx = int(l_key)
+            if l_idx in ghost_weights and l_idx in quilt_biases and l_idx in quilt_pruned_ids:
+                layer = layers[l_idx]
+                layer.mlp = QuiltMlpOverlay(
+                    layer.mlp,
+                    ghost_weights[l_idx].to(device=device, dtype=dtype),
+                    surv_ids,
+                    quilt_pruned_ids[l_idx].tolist(),
+                    quilt_biases[l_idx].to(device=device, dtype=dtype),
+                    top_k=int(getattr(layer.mlp.gate, "top_k", 8)),
+                )
+                quilt_attached.append(l_idx)
+
     delta_params: Dict[str, nn.Parameter] = {}
     if has_shlora:
         raw_ga = manifest.get("shlora_group_assignments") or {}
@@ -866,6 +893,7 @@ def cold_reload_gen0_sub8b(
         "vis_state_dict": vis_sd,
         "raw_config": raw_cfg,
         "delta_params": delta_params,
+        "quilt_layers_attached": sorted(quilt_attached),
     }
     return substrate, tok, reload_info
 
@@ -1166,7 +1194,7 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
                 h_ch = s34._extract_backbone_hidden_states(model, enc_ch["input_ids"].to(device), enc_ch["attention_mask"].to(device))
                 chap_parent_h_list.append((enc_ch["input_ids"].cpu(), enc_ch["attention_mask"].cpu(), h_ch.detach().to(torch.bfloat16).cpu()))
 
-    # (b) Collect CHAP (1969) per-layer calibration activations + exact REAP saliency under winning mask
+    # (b) Collect CHAP (1969) per-layer calibration activations + exact REAP/OptEP(w) saliency (+ optional QUILT L12-L27 stats)
     _bb, layers = s34._get_text_backbone_and_layers(model)
     h_dim = int(layers[0].mlp.gate.weight.shape[1])
     orig_num_exp = int(layers[0].mlp.gate.weight.shape[0])
@@ -1176,6 +1204,32 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     calib_x_chunks: Dict[int, List[torch.Tensor]] = {l: [] for l in range(num_layers)}
     reap_sal_full: Dict[int, torch.Tensor] = {l: torch.zeros(orig_num_exp, dtype=torch.float64) for l in range(num_layers)}
     max_calib_toks = 64 if is_smoke else 256
+
+    use_optep = bool(args.use_optep_saliency)
+    use_quilt = bool(args.use_quilt_bias)
+    quilt_min = int(args.quilt_layer_min)
+    quilt_max = int(args.quilt_layer_max)
+    chap_idf_map: Dict[int, float] = {}
+    if use_optep:
+        from collections import Counter
+
+        tf_chap: Counter[int] = Counter()
+        enc_tf = tok(chap_seqs, return_tensors="pt", padding=True, truncation=True, max_length=int(args.max_seq_len))
+        for row_ids, row_am in zip(enc_tf["input_ids"].tolist(), enc_tf["attention_mask"].tolist()):
+            tf_chap.update(int(tid) for tid, mv in zip(row_ids, row_am) if int(mv) > 0)
+        n_tot_chap = max(1, sum(tf_chap.values()))
+        chap_idf_map = {tid: math.log((n_tot_chap + 1.0) / (cnt + 1.0)) + 1.0 for tid, cnt in tf_chap.items()}
+    quilt_sum_buf: Dict[int, torch.Tensor] = {
+        l: torch.zeros((orig_num_exp, h_dim), dtype=torch.float64)
+        for l in range(num_layers)
+        if use_quilt and quilt_min <= l <= quilt_max
+    }
+    quilt_cnt_buf: Dict[int, torch.Tensor] = {
+        l: torch.zeros(orig_num_exp, dtype=torch.int64)
+        for l in quilt_sum_buf
+    }
+    cur_batch_tok_w: List[Optional[torch.Tensor]] = [None]
+    cur_batch_valid_m: List[Optional[torch.Tensor]] = [None]
 
     hooks = []
     for l_idx, layer in enumerate(layers):
@@ -1192,8 +1246,20 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
                     mlp_mod.experts.down_proj,
                     top_k=int(getattr(mlp_mod.gate, "top_k", 8)),
                     active_experts=kept_map[li],
+                    token_weights=(cur_batch_tok_w[0] if use_optep else None),
                 )
                 reap_sal_full[li] += sal_b.double().cpu()
+                if li in quilt_sum_buf:
+                    accumulate_quilt_slot_bias_stats(
+                        x2,
+                        mlp_mod.gate.weight,
+                        mlp_mod.experts.gate_up_proj,
+                        mlp_mod.experts.down_proj,
+                        quilt_sum_buf[li],
+                        quilt_cnt_buf[li],
+                        top_k=int(getattr(mlp_mod.gate, "top_k", 8)),
+                        valid_mask=cur_batch_valid_m[0],
+                    )
             return _pre_hook
         hooks.append(layer.mlp.register_forward_pre_hook(_make_mlp_hook(l_idx, layer.mlp)))
 
@@ -1201,10 +1267,20 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         with torch.no_grad():
             for c0 in range(0, len(chap_seqs), max(1, int(args.batch_size) * 2)):
                 enc = tok(chap_seqs[c0 : c0 + int(args.batch_size) * 2], return_tensors="pt", padding=True, truncation=True, max_length=int(args.max_seq_len))
-                _ = s34._extract_backbone_hidden_states(model, enc["input_ids"].to(device), enc["attention_mask"].to(device))
+                am_c = enc["attention_mask"]
+                cur_batch_valid_m[0] = am_c.reshape(-1) > 0
+                if use_optep:
+                    ids_l = enc["input_ids"].tolist()
+                    am_l = am_c.tolist()
+                    cur_batch_tok_w[0] = torch.tensor(
+                        [[chap_idf_map.get(int(t), 1.0) if int(mv) > 0 else 0.0 for t, mv in zip(row, m)] for row, m in zip(ids_l, am_l)],
+                        dtype=torch.float32,
+                    ).reshape(-1)
+                _ = s34._extract_backbone_hidden_states(model, enc["input_ids"].to(device), am_c.to(device))
     for h_rm in hooks:
         h_rm.remove()
-    print(f"[6b] CHAP(1969) exact REAP & ridge activations collected across {len(chap_seqs)} seqs", flush=True)
+    sal_mode_lbl = "OptEP(w)" if use_optep else "REAP"
+    print(f"[6b] CHAP(1969) exact {sal_mode_lbl} & ridge activations collected across {len(chap_seqs)} seqs (quilt_layers={sorted(quilt_sum_buf.keys())})", flush=True)
 
     # (c) Slice in-memory model to K_l winning experts & record full-router ghost_receptors
     ghost_bank: Dict[str, torch.Tensor] = {}
@@ -1247,6 +1323,7 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     shlora_group_assignments: Dict[int, torch.Tensor] = {}
     ridge_stats: Dict[str, Any] = {}
     singleton_int4_cache: Dict[int, Dict[str, Any]] = {}
+    quilt_layers_meta: Dict[str, List[int]] = {}
 
     for l_idx, layer in enumerate(layers):
         k_ids = kept_map[l_idx]
@@ -1257,6 +1334,14 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         surv_orig = [k_ids[j] for j in top_local]
         kept_map_final[l_idx] = surv_orig
         layer_num_experts[str(l_idx)] = s_l
+        if l_idx in quilt_sum_buf:
+            surv_set = set(surv_orig)
+            pruned_orig = [e for e in range(orig_num_exp) if e not in surv_set]
+            p_t = torch.tensor(pruned_orig, dtype=torch.long)
+            sb = (quilt_sum_buf[l_idx][p_t] / quilt_cnt_buf[l_idx][p_t].clamp_min(1).unsqueeze(1).double()).to(torch.bfloat16).contiguous()
+            ghost_bank[f"layer_{l_idx}.quilt_static_bias"] = sb
+            ghost_bank[f"layer_{l_idx}.quilt_pruned_ids"] = torch.tensor(pruned_orig, dtype=torch.int32).contiguous()
+            quilt_layers_meta[str(l_idx)] = list(surv_orig)
 
         # Compute FP64 ridge compensation on shared_expert.down_proj for dropped tail experts (zero added params)
         if s_l < len(k_ids) and calib_x_chunks[l_idx] and getattr(layer.mlp, "shared_expert", None) is not None:
@@ -1315,16 +1400,32 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
             "gu_pk": gu_pk, "gu_sc": gu_sc, "gu_meta": gu_meta,
             "dn_pk": dn_pk, "dn_sc": dn_sc, "dn_meta": dn_meta,
         }
-    del calib_x_chunks
+    del calib_x_chunks, quilt_sum_buf, quilt_cnt_buf
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    step3_res, _, _ = evaluate_model_ppl_and_kl_gpu(
-        model, tok, h_select_seqs,
-        max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), lm_head_chunk_size=int(args.lm_head_chunk_size),
-        parent_normed_hidden_list=parent_h_list, parent_lm_head_w=parent_lm_w_cpu,
-    )
+    orig_mlps_for_quilt: Dict[int, nn.Module] = {}
+    for l_key, surv_ids in quilt_layers_meta.items():
+        li = int(l_key)
+        orig_mlps_for_quilt[li] = layers[li].mlp
+        layers[li].mlp = QuiltMlpOverlay(
+            orig_mlps_for_quilt[li],
+            ghost_bank[f"layer_{li}.full_router_weight"].to(device=device, dtype=dtype),
+            surv_ids,
+            ghost_bank[f"layer_{li}.quilt_pruned_ids"].tolist(),
+            ghost_bank[f"layer_{li}.quilt_static_bias"].to(device=device, dtype=dtype),
+            top_k=int(getattr(orig_mlps_for_quilt[li].gate, "top_k", 8)),
+        )
+    try:
+        step3_res, _, _ = evaluate_model_ppl_and_kl_gpu(
+            model, tok, h_select_seqs,
+            max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), lm_head_chunk_size=int(args.lm_head_chunk_size),
+            parent_normed_hidden_list=parent_h_list, parent_lm_head_w=parent_lm_w_cpu,
+        )
+    finally:
+        for li, m_orig in orig_mlps_for_quilt.items():
+            layers[li].mlp = m_orig
     hselect_steps["step3_merged_bf16"] = step3_res
     print(f"[6b] step3_untouched_singletons_ridge_bf16 H_select PPL={step3_res['perplexity']} KL={step3_res['mean_kl_vs_parent']}", flush=True)
 
@@ -1374,11 +1475,26 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
             "dn_bases_shape": sc_d["dn_meta"]["orig_shape"],
         }
 
-    step4_res, _, _ = evaluate_model_ppl_and_kl_gpu(
-        model, tok, h_select_seqs,
-        max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), lm_head_chunk_size=int(args.lm_head_chunk_size),
-        parent_normed_hidden_list=parent_h_list, parent_lm_head_w=parent_lm_w_cpu,
-    )
+    for l_key, surv_ids in quilt_layers_meta.items():
+        li = int(l_key)
+        orig_mlps_for_quilt[li] = layers[li].mlp
+        layers[li].mlp = QuiltMlpOverlay(
+            orig_mlps_for_quilt[li],
+            ghost_bank[f"layer_{li}.full_router_weight"].to(device=device, dtype=dtype),
+            surv_ids,
+            ghost_bank[f"layer_{li}.quilt_pruned_ids"].tolist(),
+            ghost_bank[f"layer_{li}.quilt_static_bias"].to(device=device, dtype=dtype),
+            top_k=int(getattr(orig_mlps_for_quilt[li].gate, "top_k", 8)),
+        )
+    try:
+        step4_res, _, _ = evaluate_model_ppl_and_kl_gpu(
+            model, tok, h_select_seqs,
+            max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), lm_head_chunk_size=int(args.lm_head_chunk_size),
+            parent_normed_hidden_list=parent_h_list, parent_lm_head_w=parent_lm_w_cpu,
+        )
+    finally:
+        for li, m_orig in orig_mlps_for_quilt.items():
+            layers[li].mlp = m_orig
     hselect_steps["step4_packed_no_deltas"] = step4_res
     print(f"[6b] step4_packed_no_deltas H_select PPL={step4_res['perplexity']} KL={step4_res['mean_kl_vs_parent']}", flush=True)
 
@@ -1510,6 +1626,9 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         "active_rung": 1,
         "mtp_retained_experts": int(args.mtp_retained_experts),
         "shared_expert_ridge_stats": ridge_stats,
+        "quilt_layers": quilt_layers_meta,
+        "use_optep_saliency": bool(use_optep),
+        "use_quilt_bias": bool(use_quilt),
         "ternary_used": False,
     }
     atomic_write_json(gen0_dir / "sub8b_gen0_manifest.json", manifest_payload)
@@ -1530,7 +1649,10 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     }
     s1b_init_loss, s1b_final_loss = float(step4_res["mean_nll"]), float(step4_res["mean_nll"])
 
+    # Stage-1B: Floor-crossing multi-turn <tool_call> + 15-20% [] abstention + SkipStop (tau=2.5, lam=0)
     def _run_shlora_rung_steps(n_steps: int) -> Tuple[float, float, float]:
+        from armstrong.training.tree_grpo_loss import build_floor_crossing_tool_sft_batch, compute_skipstop_distill_loss
+
         sub_r, tok_r, rinfo_r = cold_reload_gen0_sub8b(gen0_dir, device=device, dtype=dtype, trainable_deltas=True)
         d_params: Dict[str, nn.Parameter] = dict(rinfo_r.get("delta_params") or {})
         if not is_smoke and torch.cuda.is_available():
@@ -1538,6 +1660,8 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         opt = torch.optim.AdamW(list(d_params.values()), lr=1e-4, weight_decay=0.0)
         lm_w = s34._get_lm_head_weight(sub_r.model)
         p_lm_dev = parent_lm_w_cpu.to(device=device, dtype=lm_w.dtype) if chap_parent_h_list else None
+        eos_id = getattr(tok_r, "eos_token_id", None)
+        floor_batch = build_floor_crossing_tool_sft_batch(num_tool_traces=20, abstention_ratio=float(args.abstention_ratio), seed=1969)
         sub_r.model.train()
         losses: List[float] = []
         chunk_sz = max(16, int(args.lm_head_chunk_size))
@@ -1563,10 +1687,16 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
                     ce_c = F.cross_entropy(s_lg, sh_y[k0:k1], reduction="sum")
                     kl_c = (p_prob * (p_logp - F.log_softmax(s_lg, dim=-1))).sum()
                     c_term = (0.7 * kl_c + 0.3 * ce_c) / float(max(n_tok, 1))
+                    if eos_id is not None:
+                        am_c = torch.ones((s_lg.shape[0],), dtype=torch.bool, device=device)
+                        c_term = c_term + 0.05 * compute_skipstop_distill_loss(
+                            s_lg, p_lg, int(eos_id), active_mask=am_c, tau=float(args.skipstop_tau), lam=float(args.skipstop_lambda)
+                        ) * (float(k1 - k0) / float(max(n_tok, 1)))
                     loss_acc = c_term if loss_acc is None else (loss_acc + c_term)
                 loss = loss_acc if loss_acc is not None else torch.zeros((), device=device, requires_grad=True)
             else:
-                enc_c = tok_r(chap_seqs[: max(2, min(len(chap_seqs), 4))], return_tensors="pt", padding=True, truncation=True, max_length=int(args.max_seq_len))
+                txts = [r["text"] for r in floor_batch[: max(2, min(len(floor_batch), 4))]] if step_i % 2 == 1 else chap_seqs[: max(2, min(len(chap_seqs), 4))]
+                enc_c = tok_r(txts, return_tensors="pt", padding=True, truncation=True, max_length=int(args.max_seq_len))
                 c_ids, c_am = enc_c["input_ids"].to(device), enc_c["attention_mask"].to(device)
                 lg = sub_r.model(input_ids=c_ids, attention_mask=c_am, use_cache=False).logits
                 sh_lg = lg[:, :-1, :].reshape(-1, lg.shape[-1]).float()
@@ -1689,17 +1819,18 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     print(f"[6b] Cold-reloaded Gen-0 H_test PPL={htest_res['perplexity']} (S4 limit={s4_limit:.4f}, S4_fired={s4_fired})", flush=True)
 
     # Template-disjoint unseen-template tool-call math eval (n=56) + warm BS=16 tok/s
+    sym_max_new = 8 if is_smoke else int(args.max_new_tokens)
     math_eval_res = evaluate_template_disjoint_closed_book_math(
         substrate.model,
         tok_reloaded,
         n=50 if is_smoke else 56,
         batch_size=2 if is_smoke else int(args.gen_batch_size),
-        max_new_tokens=8 if is_smoke else 512,
+        max_new_tokens=sym_max_new,
         out_jsonl=out_dir / "gen0_closed_book_math_eval.jsonl",
     )
     peak_vram = round(torch.cuda.max_memory_allocated() / float(1024 ** 3), 3) if torch.cuda.is_available() else 0.0
 
-    # Critical 16C Continuity Rule: DO NOT skip Stage 2 Endogenous Delta RSI even when S4 fires!
+    # Critical Continuity Rule: DO NOT skip Stage 2 Endogenous Delta RSI even when S4 fires!
     stage2_rsi_scoreboard: Optional[Dict[str, Any]] = None
     if bool(args.run_stage2_rsi):
         del substrate
@@ -1730,7 +1861,7 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
             num_generations=int(args.rsi_generations),
             gen_batch_size=int(args.gen_batch_size),
             max_seq_len=int(args.max_seq_len),
-            max_new_tokens=16 if is_smoke else 256,
+            max_new_tokens=16 if is_smoke else int(args.max_new_tokens),
             steps_per_gen=1 if is_smoke else int(args.rsi_steps_per_gen),
             stop_at_unix=args.stop_at_unix,
             is_mini_smoke=is_smoke,
@@ -1809,6 +1940,22 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         "stage2_rsi_promoted_generation": (stage2_rsi_scoreboard or {}).get("promoted_generation"),
         "vit_and_mtp_verification": vit_mtp_res,
         "closed_book_math_eval": math_eval_res,
+        "wave17a_config": {
+            "enable_thinking": bool(args.enable_thinking),
+            "max_new_tokens": int(args.max_new_tokens),
+            "skipstop_tau": float(args.skipstop_tau),
+            "skipstop_lambda": float(args.skipstop_lambda),
+            "abstention_ratio": float(args.abstention_ratio),
+            "use_quilt_bias": bool(args.use_quilt_bias),
+            "quilt_layer_min": int(args.quilt_layer_min),
+            "quilt_layer_max": int(args.quilt_layer_max),
+            "quilt_layers_active": sorted(int(k) for k in quilt_layers_meta.keys()),
+            "use_optep_saliency": bool(args.use_optep_saliency),
+            "light_subnet_ratio": float(args.light_subnet_ratio),
+            "use_more_r2": bool(args.use_more_r2),
+            "routed_bits": int(args.routed_bits),
+            "shlora_shrinkage_kappa": float(args.shlora_shrinkage_kappa),
+        },
         "peak_vram_gib": peak_vram,
         "hf_private_upload": hf_upload_res,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
@@ -2217,7 +2364,7 @@ def run_stage2_rsi_substage(args: argparse.Namespace) -> Dict[str, Any]:
         num_generations=int(args.rsi_generations),
         gen_batch_size=int(args.gen_batch_size),
         max_seq_len=int(args.max_seq_len),
-        max_new_tokens=16 if is_smoke else 256,
+        max_new_tokens=16 if is_smoke else int(args.max_new_tokens),
         steps_per_gen=1 if is_smoke else int(args.rsi_steps_per_gen),
         stop_at_unix=args.stop_at_unix,
         is_mini_smoke=is_smoke,
@@ -2261,6 +2408,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--max-seq-len", type=int, default=256)
     ap.add_argument("--max-new-tokens", type=int, default=1024)
     ap.add_argument("--lm-head-chunk-size", type=int, default=128)
+    ap.add_argument("--skipstop-tau", type=float, default=2.5)
+    ap.add_argument("--skipstop-lambda", type=float, default=0.0)
+    ap.add_argument("--abstention-ratio", type=float, default=0.18)
+    ap.add_argument("--use-quilt-bias", action="store_true")
+    ap.add_argument("--quilt-layer-min", type=int, default=12)
+    ap.add_argument("--quilt-layer-max", type=int, default=27)
+    ap.add_argument("--use-optep-saliency", action="store_true")
+    ap.add_argument("--light-subnet-ratio", type=float, default=0.0, help="0.0 disables; 0.25-0.50 packs tail routes as 2-bit Light Subnets.")
+    ap.add_argument("--use-more-r2", action="store_true")
+    ap.add_argument("--routed-bits", type=int, choices=(3, 4), default=4)
+    ap.add_argument("--shlora-shrinkage-kappa", type=float, default=32.0)
+    ap.add_argument("--enable-thinking", action="store_true", default=False)
     ap.add_argument("--purge-parent-cache", action="store_true")
     ap.add_argument("--push-hf-private", action="store_true")
     ap.add_argument("--hf-token-file", default="/root/.config/armstrong/hf_token")

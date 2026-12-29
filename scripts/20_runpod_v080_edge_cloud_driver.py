@@ -41,8 +41,9 @@ if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
 
 DEFAULT_SOURCE_REPO = "Qwen/Qwen3.6-35B-A3B"
 DEFAULT_TARGET_REPO = "beyblado5/armstrong-qwen3.6-sub8b"
-DEFAULT_GPU_TYPE = "NVIDIA A100-SXM4-80GB"
+DEFAULT_GPU_TYPE = "NVIDIA A100 80GB PCIe"
 DEFAULT_GPU_CASCADE: Tuple[Tuple[str, float], ...] = (
+    ("NVIDIA A100 80GB PCIe", 2.09),
     ("NVIDIA A100-SXM4-80GB", 2.19),
     ("NVIDIA H100 PCIe", 2.89),
     ("NVIDIA H100 80GB HBM3", 4.39),
@@ -533,6 +534,40 @@ def build_queue_continuity_plan(
         "next_task_status": None,
         "local_fallback_mode": False,
         "halt_unsafe_active_pod": False,
+    }
+
+
+def build_explicit_queue_drain_plan(
+    *,
+    waves: Sequence[Tuple[str, float, str]] = (
+        ("TASK-20261229-17A", 0.00, "local_cpu"),
+        ("TASK-20261229-17B", 18.00, "cloud_80gb"),
+        ("TASK-20261229-17C", 0.00, "local_cpu"),
+        ("TASK-20261229-17D", 16.00, "cloud_80gb"),
+    ),
+    cumulative_cap_usd: float = 34.00,
+    pause_after_final: bool = True,
+) -> Dict[str, Any]:
+    """Builds zero-idle sequential handoff plan (`17A->17B->17C->17D`, auto-pause after final wave)."""
+    total_cap = round(sum(float(cap) for _, cap, _ in waves), 4)
+    if total_cap > float(cumulative_cap_usd) + 1e-9:
+        raise ValueError(f"Cumulative wave caps ${total_cap:.2f} exceed budget ${cumulative_cap_usd:.2f}")
+    transitions = [
+        {"from_task": waves[i][0], "to_task": waves[i + 1][0], "idle_gap_sec": 0, "requires_reviewer_signoff": True}
+        for i in range(len(waves) - 1)
+    ]
+    return {
+        "schema": "armstrong_explicit_queue_drain_v1",
+        "drain_explicit_queue": True,
+        "waves": [
+            {"task_id": tid, "hard_cap_usd": float(cap), "mode": mode, "container_disk_gb": DEFAULT_NVME_GB, "volume_gb": 0}
+            for tid, cap, mode in waves
+        ],
+        "transitions": transitions,
+        "cumulative_cap_usd": float(cumulative_cap_usd),
+        "total_allocated_cap_usd": total_cap,
+        "auto_pause_after_task": waves[-1][0] if (pause_after_final and waves) else None,
+        "note": "Reuses scripts/20 queue continuity planner (scripts/26 and scripts/27 were removed in f522cda; zero bloat modules restored).",
     }
 
 
@@ -1594,7 +1629,12 @@ def main() -> int:
     ap.add_argument("--live-ssh", action="store_true")
     ap.add_argument("--output-dir", default=str(_REPO_ROOT / "artifacts/phase6_cloud_driver"))
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--drain-explicit-queue", action="store_true", help="Emit zero-idle 17A->17B->17C->17D sequential handoff plan and exit.")
     args = ap.parse_args()
+
+    if args.drain_explicit_queue:
+        print(json.dumps(build_explicit_queue_drain_plan(), indent=2))
+        return 0
 
     if args.remote_helper == "verify_env":
         print(json.dumps(remote_helper_verify_env(require_cuda=not bool(args.helper_allow_cpu), min_throughput_mb_s=args.helper_min_mb_s, probe_dir=args.helper_probe_dir)))

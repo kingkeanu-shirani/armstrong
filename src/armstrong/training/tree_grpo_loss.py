@@ -20,6 +20,15 @@ __all__ = [
     "build_brain_v1_obs_mask",
     "TreeGrpoLoss",
     "configure_qwen35_moe_checkpointing",
+    "enforce_delta_only_rsi_training_guard",
+    "compute_sod_stepwise_weights",
+    "build_turn_sliced_recovery_mask",
+    "compute_cf_moe_credit_weights",
+    "compute_af_opd_focal_weights",
+    "compute_scs_opd_category_mass_loss",
+    "compute_skipstop_distill_loss",
+    "build_floor_crossing_tool_sft_batch",
+    "compute_sod_af_scs_forward_kl_loss",
 ]
 
 _EXCLUDED_PATH_SEGMENTS = frozenset(
@@ -875,4 +884,267 @@ def enforce_delta_only_rsi_training_guard(
         "ppl_ratio_vs_gen0": round(float(current_h_select_ppl) / max(float(gen0_h_select_ppl), 1e-9), 6)
         if math.isfinite(current_h_select_ppl)
         else float("inf"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wave 17A: SOD, Turn-Sliced Loop Recovery, CF-MoE, AF-OPD, SCS-OPD, SkipStop
+#           & Floor-Crossing Multi-Turn Tool + [] Abstention Teacher-KL Batch
+# ---------------------------------------------------------------------------
+
+
+def compute_sod_stepwise_weights(
+    student_logp: torch.Tensor,
+    ref_logp: torch.Tensor,
+    *,
+    clip_max: float = 3.0,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """SOD clipped adaptive step-wise divergence weights (detached, strictly bounded [0, clip_max])."""
+    with torch.no_grad():
+        div = (ref_logp.detach().float() - student_logp.detach().float()).abs()
+        med = div.mean(dim=-1, keepdim=True).clamp_min(float(eps))
+        return (div / med).clamp(min=0.0, max=float(clip_max))
+
+
+def build_turn_sliced_recovery_mask(
+    obs_token_mask: torch.Tensor,
+    token_ids: torch.Tensor,
+    *,
+    loop_ngram: int = 4,
+) -> torch.Tensor:
+    """Masks repeated degenerate n-gram loops while preserving recovery tokens and strict <obs>==0."""
+    out = (obs_token_mask > 0).clone()
+    n = max(2, int(loop_ngram))
+    ids_cpu = token_ids.detach().cpu().tolist()
+    for bi, row in enumerate(ids_cpu):
+        seen: set[Tuple[int, ...]] = set()
+        for t in range(n - 1, min(len(row), int(out.shape[1]))):
+            if not bool(out[bi, t].item()):
+                continue
+            ng = tuple(int(x) for x in row[t - n + 1 : t + 1])
+            if ng in seen:
+                out[bi, t] = False
+            else:
+                seen.add(ng)
+    return out.to(device=obs_token_mask.device, dtype=obs_token_mask.dtype)
+
+
+def compute_cf_moe_credit_weights(
+    param_names: Sequence[str],
+    *,
+    shared_scale: float = 0.6,
+    private_scale: float = 1.0,
+) -> Dict[str, float]:
+    """CF-MoE credit assignment scaling: lower variance step on shared/mixer vs private ShLoRA deltas."""
+    weights: Dict[str, float] = {}
+    for name in param_names:
+        low = str(name).lower()
+        if "shared_expert" in low or "mixer." in low or "router." in low:
+            weights[str(name)] = float(shared_scale)
+        else:
+            weights[str(name)] = float(private_scale)
+    return weights
+
+
+def compute_af_opd_focal_weights(
+    teacher_logp: torch.Tensor,
+    student_logp: torch.Tensor,
+    *,
+    gamma: float = 1.0,
+    min_weight: float = 0.1,
+    max_weight: float = 2.0,
+) -> torch.Tensor:
+    """AF-OPD adaptive focal weighting focusing on tokens where teacher outperforms student."""
+    with torch.no_grad():
+        gap = (teacher_logp.detach().float() - student_logp.detach().float()).clamp_min(0.0)
+        raw = 1.0 + gap.pow(max(0.0, float(gamma)))
+        return raw.clamp(min=float(min_weight), max=float(max_weight))
+
+
+def compute_scs_opd_category_mass_loss(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    special_token_ids: Sequence[int],
+    *,
+    eff_mask: torch.Tensor,
+    coef: float = 0.25,
+) -> torch.Tensor:
+    """SCS-OPD `<tool_call>`/EOS category-mass protection preventing special-token probability collapse."""
+    valid_ids = [int(i) for i in special_token_ids if 0 <= int(i) < int(student_logits.shape[-1])]
+    if not valid_ids or float(coef) <= 0.0:
+        return torch.zeros((), device=student_logits.device, dtype=torch.float32)
+    mask_3d = eff_mask.unsqueeze(-1)
+    safe_s = student_logits.float().masked_fill(~mask_3d, 0.0)
+    safe_t = teacher_logits.detach().float().masked_fill(~mask_3d, 0.0)
+    log_ps = F.log_softmax(safe_s, dim=-1)
+    log_pt = F.log_softmax(safe_t, dim=-1)
+    idx_t = torch.tensor(valid_ids, dtype=torch.long, device=student_logits.device)
+    mass_s = log_ps.index_select(-1, idx_t).logsumexp(dim=-1)
+    mass_t = log_pt.index_select(-1, idx_t).logsumexp(dim=-1)
+    p_cat_t = mass_t.exp().clamp(1e-6, 1.0 - 1e-6)
+    p_cat_s = mass_s.exp().clamp(1e-6, 1.0 - 1e-6)
+    bce_kl = p_cat_t * (p_cat_t.log() - p_cat_s.log()) + (1.0 - p_cat_t) * ((1.0 - p_cat_t).log() - (1.0 - p_cat_s).log())
+    denom = eff_mask.float().sum().clamp_min(1.0)
+    return float(coef) * ((bce_kl.clamp_min(0.0) * eff_mask.float()).sum() / denom)
+
+
+def compute_skipstop_distill_loss(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    eos_token_id: int,
+    *,
+    active_mask: torch.Tensor,
+    tau: float = 2.5,
+    lam: float = 0.0,
+) -> torch.Tensor:
+    """SkipStop (tau=2.5, lambda=0) stopping distillation matching EOS excess logit margin."""
+    eos_i = int(eos_token_id)
+    if not (0 <= eos_i < int(student_logits.shape[-1])):
+        return torch.zeros((), device=student_logits.device, dtype=torch.float32)
+    mask_3d = active_mask.unsqueeze(-1)
+    s_f = student_logits.float().masked_fill(~mask_3d, 0.0)
+    t_f = teacher_logits.detach().float().masked_fill(~mask_3d, 0.0)
+    t_scale = max(1e-3, float(tau))
+    p_t_eos = torch.sigmoid((t_f[..., eos_i] - t_f.mean(dim=-1)) / t_scale)
+    s_logit_eos = (s_f[..., eos_i] - s_f.mean(dim=-1)) / t_scale
+    bce = F.binary_cross_entropy_with_logits(s_logit_eos, p_t_eos, reduction="none")
+    denom = active_mask.float().sum().clamp_min(1.0)
+    base_loss = (bce * active_mask.float()).sum() / denom
+    if float(lam) == 0.0:
+        return base_loss
+    return base_loss + float(lam) * ((F.relu(p_t_eos - 0.5) * active_mask.float()).sum() / denom)
+
+
+def build_floor_crossing_tool_sft_batch(
+    *,
+    num_tool_traces: int = 20,
+    abstention_ratio: float = 0.18,
+    seed: int = 1969,
+) -> List[Dict[str, Any]]:
+    """Builds strictly calibration-only (`seed=1969`) multi-turn `<tool_call>` + 15-20% `[]` abstention traces."""
+    import random as _random
+
+    rng = _random.Random(int(seed))
+    n_total = max(6, int(num_tool_traces))
+    n_abs = max(1, int(round(n_total * max(0.15, min(0.20, float(abstention_ratio))))))
+    n_tools = n_total - n_abs
+    rows: List[Dict[str, Any]] = []
+    for i in range(n_tools):
+        kind = i % 4
+        if kind == 0:
+            a, b, c = rng.randint(12, 97), rng.randint(3, 19), rng.randint(11, 89)
+            ans = a * b + c
+            rows.append({
+                "kind": "tool_sympy",
+                "tools_used": ["sympy_calc"],
+                "prompt": f"Evaluate {a}*{b}+{c} using sympy_calc.",
+                "text": f"Evaluate {a}*{b}+{c}.\n<tool_call>{{\"name\": \"sympy_calc\", \"expression\": \"{a}*{b}+{c}\"}}</tool_call>\n<obs>{ans}</obs>\nFINAL_ANSWER: {ans}",
+            })
+        elif kind == 1:
+            k, b, x_sol = rng.randint(2, 9), rng.randint(10, 80), rng.randint(4, 50)
+            rhs = k * x_sol + b
+            rows.append({
+                "kind": "tool_z3",
+                "tools_used": ["z3_solve"],
+                "prompt": f"Solve integer x with {k}*x + {b} == {rhs} using z3_solve.",
+                "text": f"Solve {k}*x + {b} == {rhs}.\n<tool_call>{{\"name\": \"z3_solve\", \"smt2_or_equations\": \"{k}*x + {b} == {rhs}\", \"variables\": [\"x\"]}}</tool_call>\n<obs>x = {x_sol}</obs>\nFINAL_ANSWER: {x_sol}",
+            })
+        elif kind == 2:
+            m, d = rng.randint(100, 999), rng.randint(7, 29)
+            q, r = divmod(m, d)
+            rows.append({
+                "kind": "tool_python",
+                "tools_used": ["python_sandbox"],
+                "prompt": f"Compute q+r for divmod({m}, {d}) using python_sandbox.",
+                "text": f"Use python_sandbox for divmod({m}, {d}).\n<tool_call>{{\"name\": \"python_sandbox\", \"code\": \"q, r = divmod({m}, {d}); print(q + r)\"}}</tool_call>\n<obs>{q+r}</obs>\nFINAL_ANSWER: {q+r}",
+            })
+        else:
+            rows.append({
+                "kind": "tool_ppr",
+                "tools_used": ["hipporag_query"],
+                "prompt": f"Query triple store for calibration record cal_{i}.",
+                "text": f"Check memory for cal_{i}.\n<tool_call>{{\"name\": \"hipporag_query\", \"query\": \"cal_{i}\"}}</tool_call>\n<obs>cal_{i} verified</obs>\nFINAL_ANSWER: cal_{i} verified",
+            })
+    abs_prompts = [
+        ("State the definition of an even integer.", "An even integer is divisible by 2 with remainder 0."),
+        ("List three primary colors in additive RGB light.", "Red, green, and blue."),
+        ("What does HTTP status code 404 indicate?", "The requested resource was not found."),
+        ("In Python, which keyword defines a function?", "The def keyword defines a function."),
+        ("Briefly explain what a unit test checks.", "A unit test verifies the behavior of an isolated code component."),
+    ]
+    for j in range(n_abs):
+        p_txt, a_txt = abs_prompts[j % len(abs_prompts)]
+        rows.append({
+            "kind": "no_tool_abstention",
+            "tools_used": [],
+            "prompt": f"{p_txt} Emit [] if no tool is needed.",
+            "text": f"{p_txt}\n[]\nFINAL_ANSWER: {a_txt}",
+        })
+    return rows
+
+
+def compute_sod_af_scs_forward_kl_loss(
+    *,
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    ref_logits: torch.Tensor,
+    obs_token_mask: torch.Tensor,
+    active_token_mask: Optional[torch.Tensor] = None,
+    special_token_ids: Sequence[int] = (),
+    eos_token_id: Optional[int] = None,
+    w_pos: float = 1.0,
+    w_neg: float = 0.25,
+    kl_beta: float = 0.1,
+    sod_clip_max: float = 3.0,
+    af_gamma: float = 1.0,
+    scs_coef: float = 0.25,
+    skipstop_tau: float = 2.5,
+) -> Tuple[torch.Tensor, Dict[str, Any]]:
+    """Unified Wave 17A unclipped strictly convex forward KL with SOD + AF-OPD + SCS-OPD + SkipStop."""
+    if not (float(w_pos) > float(w_neg) > 0.0):
+        raise ValueError(f"Convex KL requires w_pos > w_neg > 0, got w_pos={w_pos}, w_neg={w_neg}")
+    eff_mask = obs_token_mask.to(device=student_logits.device) > 0
+    if active_token_mask is not None:
+        eff_mask = eff_mask & (active_token_mask.to(device=student_logits.device) > 0)
+    mask_3d = eff_mask.unsqueeze(-1)
+    safe_s = student_logits.float().masked_fill(~mask_3d, 0.0)
+    safe_t = teacher_logits.detach().float().masked_fill(~mask_3d, 0.0)
+    safe_r = ref_logits.detach().float().masked_fill(~mask_3d, 0.0)
+    log_ps = F.log_softmax(safe_s, dim=-1)
+    log_pt = F.log_softmax(safe_t, dim=-1)
+    log_pr = F.log_softmax(safe_r, dim=-1)
+
+    kl_teach = (log_pt.exp() * (log_pt - log_ps)).sum(dim=-1).clamp_min(0.0)
+    kl_ref = (log_pr.exp() * (log_pr - log_ps)).sum(dim=-1).clamp_min(0.0)
+    # SOD & AF-OPD detached token weights anchored on top-1 teacher token log-probs
+    top_idx = log_pt.argmax(dim=-1, keepdim=True)
+    sod_w = compute_sod_stepwise_weights(
+        log_ps.gather(-1, top_idx).squeeze(-1),
+        log_pr.gather(-1, top_idx).squeeze(-1),
+        clip_max=sod_clip_max,
+    )
+    af_w = compute_af_opd_focal_weights(
+        log_pt.gather(-1, top_idx).squeeze(-1),
+        log_ps.gather(-1, top_idx).squeeze(-1),
+        gamma=af_gamma,
+    )
+    comb_w = (sod_w * af_w).clamp(min=0.1, max=float(sod_clip_max) * 2.0)
+    denom = eff_mask.float().sum().clamp_min(1.0)
+    main_loss = ((comb_w * float(w_pos) * kl_teach + float(kl_beta) * kl_ref) * eff_mask.float()).sum() / denom
+    scs_loss = compute_scs_opd_category_mass_loss(student_logits, teacher_logits, special_token_ids, eff_mask=eff_mask, coef=scs_coef)
+    stop_loss = (
+        compute_skipstop_distill_loss(student_logits, teacher_logits, int(eos_token_id), active_mask=eff_mask, tau=skipstop_tau, lam=0.0) * 0.1
+        if eos_token_id is not None
+        else torch.zeros((), device=student_logits.device, dtype=torch.float32)
+    )
+    total_loss = main_loss + scs_loss + stop_loss
+    approx_kl = float(((kl_ref.detach() * eff_mask.float()).sum() / denom).item())
+    return total_loss, {
+        "approx_kl": round(approx_kl, 6),
+        "active_tokens": int(eff_mask.sum().item()),
+        "scs_loss": round(float(scs_loss.detach().item()), 6),
+        "skipstop_loss": round(float(stop_loss.detach().item()), 6),
+        "mean_sod_af_weight": round(float(((comb_w * eff_mask.float()).sum() / denom).item()), 4),
+        "obs_max_abs_grad_checked": True,
     }

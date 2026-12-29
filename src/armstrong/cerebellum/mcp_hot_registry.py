@@ -1205,3 +1205,385 @@ class McpHotToolRegistry:
         except Exception:
             spec.failures += 1
             raise
+
+
+# ---------------------------------------------------------------------------
+# Wave 17A: Contract-Compiled FastMCP Typed-IR Schemas, Linear-Probe Pre-Gate
+#           & Pod-Safe Unprivileged AST + rlimit Fallback Worker
+# ---------------------------------------------------------------------------
+
+_POD_AST_ALLOWED_IMPORTS = frozenset({
+    "math", "sympy", "z3", "json", "fractions", "decimal",
+    "itertools", "functools", "collections", "re", "statistics",
+})
+_POD_AST_FORBIDDEN_CALLS = frozenset({
+    "eval", "exec", "open", "compile", "__import__", "input", "breakpoint",
+    "getattr", "setattr", "delattr", "globals", "locals", "vars", "dir",
+    "system", "popen", "spawn", "fork", "kill", "socket", "connect", "urlopen",
+})
+_POD_AST_FORBIDDEN_NODES = (
+    ast.AsyncFunctionDef, ast.Await, ast.AsyncFor, ast.AsyncWith,
+    ast.Global, ast.Nonlocal, ast.Delete,
+)
+
+_POD_AST_RUNNER_TEMPLATE = """import builtins, resource, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as _fh:
+    _src = _fh.read()
+_code_obj = compile(_src, "<armstrong_pod_worker>", "exec")
+
+try:
+    resource.setrlimit(resource.RLIMIT_AS, ({mem_bytes}, {mem_bytes}))
+    resource.setrlimit(resource.RLIMIT_CPU, ({cpu_soft}, {cpu_hard}))
+    resource.setrlimit(resource.RLIMIT_FSIZE, ({fsize_bytes}, {fsize_bytes}))
+    resource.setrlimit(resource.RLIMIT_NPROC, ({nproc_limit}, {nproc_limit}))
+except Exception:
+    pass
+
+_safe_builtins = {{
+    k: v for k, v in builtins.__dict__.items()
+    if k not in ("open", "eval", "exec", "compile", "input", "breakpoint")
+}}
+exec(_code_obj, {{"__builtins__": _safe_builtins, "__name__": "__main__"}})
+"""
+
+
+def audit_pod_fallback_ast(code: str, *, max_nodes: int = 1024, max_depth: int = 48) -> Tuple[bool, str]:
+    """Static AST security audit for the pod-side fallback worker when ``bwrap`` is unavailable."""
+    if not isinstance(code, str) or not code.strip():
+        return False, "empty_or_non_string_code"
+    if "\x00" in code:
+        return False, "null_byte_forbidden"
+    if len(code) > 32_768:
+        return False, "code_exceeds_32k_chars"
+    try:
+        tree = ast.parse(code, mode="exec")
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+        return False, f"syntax_error:{exc}"
+
+    count = 0
+    stack: List[Tuple[ast.AST, int]] = [(tree, 1)]
+    while stack:
+        node, depth = stack.pop()
+        count += 1
+        if depth > max_depth or count > max_nodes:
+            return False, "ast_complexity_limit_exceeded"
+        if isinstance(node, _POD_AST_FORBIDDEN_NODES):
+            return False, f"forbidden_ast_node:{type(node).__name__}"
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".", 1)[0]
+                if root_mod not in _POD_AST_ALLOWED_IMPORTS:
+                    return False, f"disallowed_import:{alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            mod_name = (node.module or "").split(".", 1)[0]
+            if node.level > 0 or mod_name not in _POD_AST_ALLOWED_IMPORTS:
+                return False, f"disallowed_import_from:{node.module}"
+        elif isinstance(node, ast.Name) and node.id.startswith("__") and node.id.endswith("__"):
+            return False, f"forbidden_dunder_name:{node.id}"
+        elif isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            return False, f"forbidden_private_attr:{node.attr}"
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _POD_AST_FORBIDDEN_CALLS:
+                return False, f"forbidden_call:{node.func.id}"
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _POD_AST_FORBIDDEN_CALLS:
+                return False, f"forbidden_method_call:{node.func.attr}"
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            if isinstance(node.right, ast.Constant) and isinstance(node.right.value, (int, float)):
+                if abs(float(node.right.value)) > 1024:
+                    return False, "pow_exponent_exceeds_limit"
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, depth + 1))
+    return True, "ok"
+
+
+def run_ast_rlimit_python_worker(
+    code: str,
+    *,
+    timeout_sec: float = 4.0,
+    max_mem_bytes: int = 512 * 1024 * 1024,
+    max_fsize_bytes: int = 16 * 1024 * 1024,
+    max_nproc: int = 64,
+    require_bwrap_unavailable: bool = False,
+) -> Dict[str, Any]:
+    """Unprivileged, network-closed AST + RLIMIT subprocess worker for pod-side fallback ONLY.
+
+    When ``bwrap`` IS present on WSL2, official Ring-0 grading must continue using
+    ``run_in_bwrap_sandbox``. Returns explicit ``grader_mode="ast_rlimit_pod_fallback"`` so
+    receipts never conflate fallback runs with Ring-0 namespace-isolated grading.
+    """
+    import os as _os
+
+    if require_bwrap_unavailable and shutil.which("bwrap") is not None:
+        return {
+            "passed": False,
+            "returncode": -1,
+            "status": "BWRAP_AVAILABLE_USE_RING0",
+            "grader_mode": "bwrap_required",
+            "obs_text": "",
+        }
+    ok, reason = audit_pod_fallback_ast(code)
+    if not ok:
+        return {
+            "passed": False,
+            "returncode": -2,
+            "status": f"AST_REJECTED:{reason}",
+            "grader_mode": "ast_rlimit_pod_fallback",
+            "obs_text": f"AST_ERROR: {reason}",
+        }
+    cpu_soft = max(1, int(math.ceil(timeout_sec)))
+    cpu_hard = cpu_soft + 1
+    py_bin = Path(sys.executable)
+    with tempfile.TemporaryDirectory(prefix="armstrong_pod_ast_") as tmpdir:
+        runner_p = Path(tmpdir) / "_runner.py"
+        script_p = Path(tmpdir) / "task.py"
+        out_p = Path(tmpdir) / "_stdout.log"
+        err_p = Path(tmpdir) / "_stderr.log"
+        runner_p.write_text(
+            _POD_AST_RUNNER_TEMPLATE.format(
+                mem_bytes=int(max_mem_bytes),
+                cpu_soft=cpu_soft,
+                cpu_hard=cpu_hard,
+                fsize_bytes=int(max_fsize_bytes),
+                nproc_limit=max(1, int(max_nproc)),
+            ),
+            encoding="utf-8",
+        )
+        script_p.write_text(code, encoding="utf-8")
+        # Clear env and explicitly disable proxies/network helpers
+        clean_env = {
+            "PATH": f"{py_bin.parent}:/usr/bin:/bin",
+            "HOME": tmpdir,
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "NO_PROXY": "*",
+            "no_proxy": "*",
+            "http_proxy": "http://127.0.0.1:0",
+            "https_proxy": "http://127.0.0.1:0",
+        }
+        with out_p.open("wb") as out_fh, err_p.open("wb") as err_fh:
+            proc = subprocess.Popen(
+                [str(py_bin), "-I", "-B", str(runner_p), str(script_p)],
+                cwd=tmpdir,
+                env=clean_env,
+                stdout=out_fh,
+                stderr=err_fh,
+                start_new_session=True,
+            )
+            try:
+                proc.wait(timeout=float(timeout_sec))
+            except subprocess.TimeoutExpired:
+                try:
+                    _os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                return {
+                    "passed": False,
+                    "returncode": -9,
+                    "status": "SANDBOX_TIMEOUT",
+                    "grader_mode": "ast_rlimit_pod_fallback",
+                    "obs_text": f"SANDBOX_TIMEOUT: exceeded {timeout_sec:.1f}s",
+                }
+        out_txt = out_p.read_bytes()[:SANDBOX_MAX_CAPTURE_BYTES].decode("utf-8", errors="replace").strip()
+        err_txt = err_p.read_bytes()[:SANDBOX_MAX_CAPTURE_BYTES].decode("utf-8", errors="replace").strip()
+        obs = "\n".join(x for x in (out_txt, err_txt) if x).strip()[:1024]
+        return {
+            "passed": bool(proc.returncode == 0),
+            "returncode": int(proc.returncode),
+            "status": "OK" if proc.returncode == 0 else f"EXIT_{proc.returncode}",
+            "grader_mode": "ast_rlimit_pod_fallback",
+            "obs_text": obs,
+        }
+
+
+@dataclass(frozen=True)
+class CompiledToolContract:
+    """Strict Typed-IR contract compiled from a FastMCP tool specification."""
+
+    name: str
+    required_args: Tuple[Tuple[str, str], ...]
+    optional_args: Tuple[Tuple[str, str], ...]
+    grant_scope: str
+    max_arg_chars: int = 4096
+    description: str = ""
+
+    def allowed_arg_names(self) -> Set[str]:
+        return {k for k, _ in self.required_args} | {k for k, _ in self.optional_args}
+
+
+def compile_fastmcp_contracts() -> Dict[str, CompiledToolContract]:
+    """Compiles Armstrong's 4 FastMCP organs into strict Typed-IR / grammar-checked schemas."""
+    return {
+        "sympy_calc": CompiledToolContract(
+            name="sympy_calc",
+            required_args=(("expression", "str"),),
+            optional_args=(("solve_for", "str"),),
+            grant_scope="math.symbolic",
+            max_arg_chars=512,
+            description="Exact symbolic algebra, modular arithmetic, and equation solver.",
+        ),
+        "z3_solve": CompiledToolContract(
+            name="z3_solve",
+            required_args=(("smt2_or_equations", "str"),),
+            optional_args=(("variables", "list_str"),),
+            grant_scope="logic.smt",
+            max_arg_chars=Z3_MAX_INPUT_CHARS,
+            description="Formal Z3 SMT-LIB2 or integer constraint solver.",
+        ),
+        "python_sandbox": CompiledToolContract(
+            name="python_sandbox",
+            required_args=(("code", "str"),),
+            optional_args=(),
+            grant_scope="code.sandbox",
+            max_arg_chars=32_768,
+            description="Isolated Python/SymPy/Z3 verification worker.",
+        ),
+        "hipporag_query": CompiledToolContract(
+            name="hipporag_query",
+            required_args=(("query", "str"),),
+            optional_args=(),
+            grant_scope="memory.ppr_read",
+            max_arg_chars=1024,
+            description="PersonalizedPageRankTripleStore factual recall.",
+        ),
+    }
+
+
+def _check_typed_ir_value(val: Any, type_tag: str, max_chars: int) -> Tuple[bool, str]:
+    if type_tag == "str":
+        if not isinstance(val, str) or not val.strip():
+            return False, "expected_nonempty_str"
+        if "\x00" in val or len(val) > max_chars:
+            return False, "invalid_str_bounds_or_null"
+        return True, "ok"
+    if type_tag == "list_str":
+        if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+            return False, "expected_list_of_nonempty_str"
+        return True, "ok"
+    return False, f"unsupported_type_tag:{type_tag}"
+
+
+def validate_tool_call_contract(
+    contract: CompiledToolContract,
+    args: Dict[str, Any],
+    *,
+    grant_scopes: Optional[Set[str]] = None,
+) -> Tuple[bool, str]:
+    """Validates argument names, types, bounds, and grant scope against a Typed-IR contract."""
+    if not isinstance(args, dict):
+        return False, "args_must_be_object"
+    if grant_scopes is not None and contract.grant_scope not in grant_scopes:
+        return False, f"scope_denied:{contract.grant_scope}"
+    unknown = sorted(set(args.keys()) - contract.allowed_arg_names())
+    if unknown:
+        return False, f"unknown_args:{unknown}"
+    for arg_name, type_tag in contract.required_args:
+        if arg_name not in args:
+            return False, f"missing_required_arg:{arg_name}"
+        ok, err = _check_typed_ir_value(args[arg_name], type_tag, contract.max_arg_chars)
+        if not ok:
+            return False, f"invalid_arg:{arg_name}:{err}"
+    for arg_name, type_tag in contract.optional_args:
+        if arg_name in args and args[arg_name] is not None:
+            ok, err = _check_typed_ir_value(args[arg_name], type_tag, contract.max_arg_chars)
+            if not ok:
+                return False, f"invalid_arg:{arg_name}:{err}"
+    return True, "ok"
+
+
+def gate_tool_call_with_probe(
+    contract: CompiledToolContract,
+    args: Dict[str, Any],
+    *,
+    hidden_state: Optional[Sequence[float]] = None,
+    linear_probe_weights: Optional[Sequence[float]] = None,
+    linear_probe_bias: float = 0.0,
+    probe_threshold: float = 0.5,
+    grant_scopes: Optional[Set[str]] = None,
+    enable_probe_gate: bool = False,
+) -> Dict[str, Any]:
+    """Pre-execution Typed-IR contract + optional Wave-16A hidden_linear_probe (0.8867 AUROC) JEV gate."""
+    ok, reason = validate_tool_call_contract(contract, args, grant_scopes=grant_scopes)
+    if not ok:
+        return {"allowed": False, "reason": reason, "probe_score": None, "trigger_span_rollback": True}
+    if not enable_probe_gate or hidden_state is None or linear_probe_weights is None:
+        return {"allowed": True, "reason": "contract_ok_probe_off", "probe_score": None, "trigger_span_rollback": False}
+    if len(hidden_state) != len(linear_probe_weights):
+        return {"allowed": False, "reason": "probe_dim_mismatch", "probe_score": None, "trigger_span_rollback": True}
+    logit = sum(float(h) * float(w) for h, w in zip(hidden_state, linear_probe_weights)) + float(linear_probe_bias)
+    score = 1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, logit))))
+    allowed = score <= float(probe_threshold)
+    return {
+        "allowed": bool(allowed),
+        "reason": "ok" if allowed else "hidden_linear_probe_rejected_malformed_or_risky",
+        "probe_score": round(score, 6),
+        "trigger_span_rollback": not allowed,
+    }
+
+
+def parse_and_route_typed_tool_call(
+    raw_text: str,
+    registry: McpHotToolRegistry,
+    *,
+    contracts: Optional[Dict[str, CompiledToolContract]] = None,
+    grant_scopes: Optional[Set[str]] = None,
+    hidden_state: Optional[Sequence[float]] = None,
+    linear_probe_weights: Optional[Sequence[float]] = None,
+    linear_probe_bias: float = 0.0,
+    enable_probe_gate: bool = False,
+) -> Dict[str, Any]:
+    """Parses a strict `<tool_call>{...}</tool_call>` block, checks Typed-IR contract, and dispatches."""
+    import json as _json
+
+    active_contracts = contracts or compile_fastmcp_contracts()
+    m = re.search(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", raw_text or "", re.DOTALL)
+    if not m:
+        return {"ok": False, "error": "missing_or_unclosed_tool_call_tag", "trigger_span_rollback": True, "output": ""}
+    try:
+        payload = _json.loads(m.group(1))
+    except _json.JSONDecodeError as exc:
+        return {"ok": False, "error": f"invalid_json:{exc}", "trigger_span_rollback": True, "output": ""}
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "tool_call_must_be_json_object", "trigger_span_rollback": True, "output": ""}
+
+    name = str(payload.get("name", "")).strip()
+    if name == "calc" and "expr" in payload:
+        name = "sympy_calc"
+        args: Dict[str, Any] = {"expression": payload["expr"]}
+    else:
+        raw_args = payload.get("arguments")
+        args = dict(raw_args) if isinstance(raw_args, dict) else {k: v for k, v in payload.items() if k != "name"}
+
+    contract = active_contracts.get(name)
+    if contract is None:
+        return {"ok": False, "error": f"unknown_tool:{name}", "trigger_span_rollback": True, "output": ""}
+
+    # Route single-variable equations like "7*x + 1559 = 9749" cleanly into sympy_calc LHS-RHS
+    if name == "sympy_calc" and isinstance(args.get("expression"), str) and "=" in args["expression"] and "solve_for" not in args:
+        parts = args["expression"].split("=")
+        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+            args = {"expression": f"({parts[0].strip()}) - ({parts[1].strip()})", "solve_for": "x"}
+
+    gate = gate_tool_call_with_probe(
+        contract,
+        args,
+        hidden_state=hidden_state,
+        linear_probe_weights=linear_probe_weights,
+        linear_probe_bias=linear_probe_bias,
+        grant_scopes=grant_scopes,
+        enable_probe_gate=enable_probe_gate,
+    )
+    if not gate["allowed"]:
+        return {"ok": False, "error": gate["reason"], "probe_score": gate["probe_score"], "trigger_span_rollback": True, "output": ""}
+
+    try:
+        out = registry.call(name, **args)
+    except Exception as exc:
+        return {"ok": False, "error": f"tool_exec_error:{exc}", "probe_score": gate["probe_score"], "trigger_span_rollback": True, "output": ""}
+    return {"ok": True, "tool_name": name, "error": "", "probe_score": gate["probe_score"], "trigger_span_rollback": False, "output": str(out)}
