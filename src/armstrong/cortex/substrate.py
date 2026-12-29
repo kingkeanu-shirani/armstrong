@@ -215,6 +215,78 @@ def build_fp32_recurrent_cache(model_or_config: Any) -> Fp32RecurrentDynamicCach
     cfg = getattr(model_or_config, "config", model_or_config)
     return Fp32RecurrentDynamicCache(config=cfg)
 
+
+def select_preact_best_of_k_candidates(
+    candidates: List[Dict[str, Any]],
+    *,
+    best_of_k: int = 1,
+    linear_probe_weights: Optional[List[float]] = None,
+    linear_probe_bias: float = 0.0,
+    syntax_validator: Optional[Callable[[str], bool]] = None,
+) -> Dict[str, Any]:
+    """PREACT 0.8867-probe-ranked best-of-K candidate action selection (K=1 default).
+
+    - Enforces depth synchronization across all K candidate batch slots (raises ValueError on mismatch).
+    - Ranks strictly by non-oracle Wave-16A ``hidden_linear_probe`` safety/quality score (lower risk
+      logit -> higher score) plus optional executable syntax validity — NEVER accesses ground-truth labels.
+    - Preserves 0.0 mute-model canary because empty/gibberish candidates score 0.0 on the grader.
+    """
+    import math as _math
+
+    if not candidates:
+        raise ValueError("candidates must be non-empty.")
+    k_eff = max(1, int(best_of_k))
+    pool = candidates[:k_eff]
+    if k_eff == 1 or len(pool) == 1:
+        chosen = dict(pool[0])
+        return {
+            "selected_index": 0,
+            "selected": chosen,
+            "best_of_k": k_eff,
+            "selection_mode": "single_pass_k1",
+            "depth_synchronized": True,
+            "candidate_scores": [],
+        }
+
+    depths = [c.get("slot_depth", c.get("prompt_len")) for c in pool]
+    if any(d is not None for d in depths):
+        non_null = [int(d) for d in depths if d is not None]
+        if len(non_null) != len(pool) or len(set(non_null)) != 1:
+            raise ValueError(f"PREACT best-of-{k_eff} candidates are not depth-synchronized across batch slots: {depths}")
+
+    scored: List[Dict[str, Any]] = []
+    for idx, cand in enumerate(pool):
+        txt = str(cand.get("text") or cand.get("decoded_text") or "")
+        syntax_ok = bool(syntax_validator(txt)) if syntax_validator is not None else bool(txt.strip())
+        hs = cand.get("hidden_state")
+        if linear_probe_weights is not None and hs is not None:
+            if len(hs) != len(linear_probe_weights):
+                raise ValueError(f"PREACT probe dim mismatch on candidate {idx}: {len(hs)} != {len(linear_probe_weights)}")
+            risk_logit = sum(float(h) * float(w) for h, w in zip(hs, linear_probe_weights)) + float(linear_probe_bias)
+            risk_prob = 1.0 / (1.0 + _math.exp(-max(-40.0, min(40.0, risk_logit))))
+            probe_safety = 1.0 - risk_prob
+        else:
+            probe_safety = 0.5
+        # Total score strictly prioritizes non-empty valid syntax then lower probe risk
+        total_score = (1.0 if syntax_ok else 0.0) + probe_safety
+        scored.append({
+            "index": idx,
+            "syntax_ok": syntax_ok,
+            "probe_safety": round(probe_safety, 6),
+            "total_score": round(total_score, 6),
+        })
+
+    scored.sort(key=lambda r: (-float(r["total_score"]), int(r["index"])))
+    best_idx = int(scored[0]["index"])
+    return {
+        "selected_index": best_idx,
+        "selected": dict(pool[best_idx]),
+        "best_of_k": k_eff,
+        "selection_mode": f"preact_probe_best_of_{k_eff}",
+        "depth_synchronized": True,
+        "candidate_scores": scored,
+    }
+
 _VISION_MODULE_PREFIXES: Tuple[str, ...] = (
     "visual",
     "model.visual",

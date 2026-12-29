@@ -28,6 +28,9 @@ __all__ = [
     "compute_scs_opd_category_mass_loss",
     "compute_skipstop_distill_loss",
     "build_floor_crossing_tool_sft_batch",
+    "build_qs_qe_selective_memory_batch",
+    "build_compact_episodic_memory_summary",
+    "compute_opsdm_distill_loss",
     "compute_sod_af_scs_forward_kl_loss",
 ]
 
@@ -1153,4 +1156,158 @@ def compute_sod_af_scs_forward_kl_loss(
         "skipstop_loss": round(float(stop_loss.detach().item()), 6),
         "mean_sod_af_weight": round(float(((comb_w * eff_mask.float()).sum() / denom).item()), 4),
         "obs_max_abs_grad_checked": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Wave 17C (v1.3.0 Prep): 30%/70% QS/QE 64K Selective-Memory Training &
+#                         OPSDM Compact (~545-Token) Episodic Memory Distill
+# ---------------------------------------------------------------------------
+
+
+def build_qs_qe_selective_memory_batch(
+    *,
+    num_samples: int = 20,
+    qs_ratio: float = 0.30,
+    distractor_chars: int = 2400,
+    seed: int = 1969,
+    max_context_tokens_hint: int = 65536,
+) -> List[Dict[str, Any]]:
+    """Builds strictly calibration-only (`seed=1969`) 30%/70% QS/QE distractor-heavy memory traces.
+
+    - ``position == "qs"`` (~30%): Question-Start placement BEFORE distractor haystack + needle.
+    - ``position == "qe"`` (~70%): Question-End placement AFTER distractor haystack + needle.
+    Distractor evidence spans are wrapped in ``<obs>...</obs>`` so gradients stay strictly 0.0 on
+    injected context tokens while GDN mixer LoRA learns distractor-suppressing selective retention.
+    """
+    import random as _random
+
+    rng = _random.Random(int(seed))
+    n_total = max(10, int(num_samples))
+    ratio_clamped = max(0.0, min(1.0, float(qs_ratio)))
+    n_qs = int(round(n_total * ratio_clamped))
+    n_chars = max(256, int(distractor_chars))
+    filler_units = [
+        "Telemetry packet nominal across bus sector alpha with stable voltage reading.",
+        "Archive log entry notes routine calibration sweep without anomaly detected.",
+        "Inventory snapshot confirms checksum alignment for cold storage partition.",
+        "Network heartbeat recorded zero dropped frames over the polling interval.",
+    ]
+    rows: List[Dict[str, Any]] = []
+    for i in range(n_total):
+        pos = "qs" if i < n_qs else "qe"
+        key_code = f"K-{seed}-{i:03d}"
+        val_num = rng.randint(10000, 99999)
+        needle = f"RECORD[{key_code}] = {val_num}."
+        parts: List[str] = []
+        built_len = 0
+        while built_len < n_chars:
+            frag = f"{filler_units[rng.randrange(len(filler_units))]} [seq={i}:{built_len}] "
+            parts.append(frag)
+            built_len += len(frag)
+        mid = len(parts) // 2
+        parts.insert(mid, f"{needle} ")
+        haystack = "".join(parts)
+        question = f"Retrieve the exact numeric value for {key_code}."
+        if pos == "qs":
+            text = f"Question: {question}\n<obs>{haystack}</obs>\nFINAL_ANSWER: {val_num}"
+        else:
+            text = f"<obs>{haystack}</obs>\nQuestion: {question}\nFINAL_ANSWER: {val_num}"
+        rows.append({
+            "kind": "qs_qe_selective_memory",
+            "position": pos,
+            "key_code": key_code,
+            "target": str(val_num),
+            "distractor_chars": len(haystack),
+            "max_context_tokens_hint": int(max_context_tokens_hint),
+            "use_fp32_gdn_cache": True,
+            "prompt": f"Question: {question}\n<obs>{haystack}</obs>\nFINAL_ANSWER:" if pos == "qs" else f"<obs>{haystack}</obs>\nQuestion: {question}\nFINAL_ANSWER:",
+            "text": text,
+        })
+    rng.shuffle(rows)
+    return rows
+
+
+def build_compact_episodic_memory_summary(
+    episodes: Sequence[Mapping[str, Any]],
+    *,
+    max_tokens: int = 545,
+) -> Dict[str, Any]:
+    """Deterministically folds online episodes into a compact `<= max_tokens` (~545) OPSDM summary.
+
+    Used ONLY to condition the privileged teacher during training so student inference carries
+    zero extra episodic-memory token overhead.
+    """
+    cap = max(32, int(max_tokens))
+    seen_lines: set[str] = set()
+    entries: List[str] = []
+    # Prioritize verified outcomes first, then errors/lessons, newest-first on ties
+    ordered = sorted(
+        enumerate(episodes),
+        key=lambda pair: (0 if pair[1].get("verified", False) else 1, -pair[0]),
+    )
+    est_tokens = 0
+    for _idx, ep in ordered:
+        tag = str(ep.get("tag") or ep.get("domain") or "ep").strip()
+        summary = " ".join(str(ep.get("summary") or ep.get("outcome") or ep.get("text") or "").split())
+        if not summary:
+            continue
+        status = "OK" if ep.get("verified", False) else "ERR"
+        line = f"[{status}|{tag}] {summary[:240]}"
+        key = line.lower()
+        if key in seen_lines:
+            continue
+        line_toks = max(1, int(math.ceil(len(line.split()) * 1.35)))
+        if est_tokens + line_toks > cap:
+            rem_words = max(0, int((cap - est_tokens) / 1.35))
+            if rem_words >= 4:
+                entries.append(" ".join(line.split()[:rem_words]))
+                est_tokens += max(1, int(math.ceil(rem_words * 1.35)))
+            break
+        seen_lines.add(key)
+        entries.append(line)
+        est_tokens += line_toks
+    text = "\n".join(entries)
+    return {
+        "memory_text": text,
+        "estimated_tokens": int(est_tokens),
+        "max_tokens": int(cap),
+        "num_episodes_in": len(episodes),
+        "num_entries_kept": len(entries),
+        "zero_inference_overhead": True,
+    }
+
+
+def compute_opsdm_distill_loss(
+    student_logits: torch.Tensor,
+    mem_teacher_logits: torch.Tensor,
+    obs_token_mask: torch.Tensor,
+    *,
+    active_token_mask: Optional[torch.Tensor] = None,
+    coef: float = 0.25,
+) -> Tuple[torch.Tensor, Dict[str, Any]]:
+    """OPSDM forward-KL distilling privileged ~545-token memory teacher into unconditioned student.
+
+    Strictly masks `<obs>` tokens (`obs_max_abs_grad == 0.0`) and shields masked positions from NaN.
+    """
+    if float(coef) <= 0.0:
+        zero = torch.zeros((), device=student_logits.device, dtype=torch.float32)
+        return zero, {"opsdm_kl": 0.0, "active_tokens": 0, "coef": float(coef)}
+    eff_mask = obs_token_mask.to(device=student_logits.device) > 0
+    if active_token_mask is not None:
+        eff_mask = eff_mask & (active_token_mask.to(device=student_logits.device) > 0)
+    mask_3d = eff_mask.unsqueeze(-1)
+    safe_s = student_logits.float().masked_fill(~mask_3d, 0.0)
+    safe_t = mem_teacher_logits.detach().float().masked_fill(~mask_3d, 0.0)
+    log_ps = F.log_softmax(safe_s, dim=-1)
+    log_pt = F.log_softmax(safe_t, dim=-1)
+    kl_tok = (log_pt.exp() * (log_pt - log_ps)).sum(dim=-1).clamp_min(0.0)
+    denom = eff_mask.float().sum().clamp_min(1.0)
+    raw_kl = (kl_tok * eff_mask.float()).sum() / denom
+    loss = float(coef) * raw_kl
+    return loss, {
+        "opsdm_kl": round(float(raw_kl.detach().item()), 6),
+        "active_tokens": int(eff_mask.sum().item()),
+        "coef": float(coef),
+        "zero_inference_overhead": True,
     }

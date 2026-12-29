@@ -8,7 +8,13 @@ from armstrong.cerebellum.mcp_hot_registry import McpHotToolRegistry
 from armstrong.memory.hipporag_graph import HippoRagMemory, KnowledgeTriple
 
 
-def create_armstrong_mcp_server(memory_jsonl: str | Path = "artifacts/hipporag_memory.jsonl"):
+def create_armstrong_mcp_server(
+    memory_jsonl: str | Path = "artifacts/hipporag_memory.jsonl",
+    *,
+    enable_open_book_tools: bool = False,
+    workspace_index=None,
+    repo_graph=None,
+):
     """Exposes Armstrong's Subcortical & Cerebellar Registry as an official FastMCP/MCPServer server."""
     try:
         from mcp.server.fastmcp import FastMCP  # type: ignore
@@ -18,7 +24,12 @@ def create_armstrong_mcp_server(memory_jsonl: str | Path = "artifacts/hipporag_m
     mem_path = Path(memory_jsonl)
     hippo = HippoRagMemory()
     hippo.load_jsonl(mem_path)
-    registry = McpHotToolRegistry(hipporag=hippo)
+    registry = McpHotToolRegistry(
+        hipporag=hippo,
+        enable_open_book_tools=enable_open_book_tools,
+        workspace_index=workspace_index,
+        repo_graph=repo_graph,
+    )
 
     mcp = FastMCP("Armstrong-Cerebellum")
 

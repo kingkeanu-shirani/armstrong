@@ -14,11 +14,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from armstrong.cortex.shlora_recovery import extract_shlora_delta_state_dict
-from armstrong.cortex.substrate import build_fp32_recurrent_cache
+from armstrong.cortex.substrate import build_fp32_recurrent_cache, select_preact_best_of_k_candidates
 from armstrong.cerebellum.mcp_hot_registry import run_ast_rlimit_python_worker
 from armstrong.rsi.ring0_evaluator import grade_vault_item, run_in_bwrap_sandbox
 from armstrong.training.tree_grpo_loss import (
-    build_brain_v1_obs_mask, build_turn_sliced_recovery_mask, compute_cf_moe_credit_weights,
+    build_brain_v1_obs_mask, build_compact_episodic_memory_summary, build_qs_qe_selective_memory_batch,
+    build_turn_sliced_recovery_mask, compute_cf_moe_credit_weights, compute_opsdm_distill_loss,
     compute_sod_af_scs_forward_kl_loss, configure_qwen35_moe_checkpointing, enforce_delta_only_rsi_training_guard,
 )
 
@@ -32,20 +33,17 @@ def _clear_cuda() -> None:
     if torch.cuda.is_available(): torch.cuda.empty_cache()
 
 def _utc_iso() -> str: return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""): h.update(chunk)
     return h.hexdigest()
-
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
     return path
-
 def _collect_frozen_shards(ckpt: Path) -> List[Path]:
     shards, ghost = sorted(ckpt.glob("model-base-*.safetensors")), ckpt / "ghost_receptors.safetensors"
     return shards + ([ghost] if ghost.is_file() else [])
@@ -91,9 +89,12 @@ def verify_post_rsi_base_shard_invariance(checkpoint_dir: Path | str, pre_rsi_sh
     return {"zero_bytes_changed": True, "checked_shard_count": len(pre_rsi_shard_sha256), "post_rsi_shard_sha256": post_hashes}
 
 
-def _strip_labels(row: Mapping[str, Any]) -> Dict[str, Any]:
-    return {k: v for k, v in row.items() if str(k).lower() not in _LABEL_KEYS}
-
+def _strip_labels(row: Mapping[str, Any]) -> Dict[str, Any]: return {k: v for k, v in row.items() if str(k).lower() not in _LABEL_KEYS}
+def _extract_answer_str(text: str) -> str:
+    m = _FINAL_ANS_RE.search(text or "")
+    if m: return m.group(1).strip().rstrip(".,;")
+    nums = re.findall(r"-?\d+(?:\.\d+)?", text or "")
+    return nums[-1] if nums else (text or "").strip()[-32:]
 
 @torch.no_grad()
 def run_epic_preflight(
@@ -117,14 +118,6 @@ def run_epic_preflight(
         model.train()
     mean_delta = sum(deltas) / max(len(deltas), 1)
     return {"num_prompts": len(deltas), "delta_rho": round(float(mean_delta), 6), "passed": bool(mean_delta > 0.0), "zero_grad_steps": 0, "ground_truth_labels_accessed": False}
-
-
-def _extract_answer_str(text: str) -> str:
-    m = _FINAL_ANS_RE.search(text or "")
-    if m:
-        return m.group(1).strip().rstrip(".,;")
-    nums = re.findall(r"-?\d+(?:\.\d+)?", text or "")
-    return nums[-1] if nums else (text or "").strip()[-32:]
 
 
 def select_uopsd_consensus_pair(rollouts: Sequence[Mapping[str, Any]], *, min_consensus: float = 0.5) -> Optional[Dict[str, Any]]:
@@ -213,27 +206,26 @@ def compute_paired_mcnemar(incumbent_correct: Sequence[bool], candidate_correct:
 
 
 def _evaluate_disjoint_select_cold(
-    model: nn.Module, tok: Any, items: Sequence[Mapping[str, Any]], *, device: torch.device, batch_size: int, max_new_tokens: int
+    model: nn.Module, tok: Any, items: Sequence[Mapping[str, Any]], *, device: torch.device, batch_size: int, max_new_tokens: int, best_of_k: int = 1,
 ) -> Tuple[List[bool], int]:
-    if hasattr(tok, "padding_side"):
-        tok.padding_side = "left"
-    correct_vec, trunc_cnt, bsz, eos_id = [], 0, max(1, int(batch_size)), getattr(tok, "eos_token_id", None)
+    if hasattr(tok, "padding_side"): tok.padding_side = "left"
+    correct_vec, trunc_cnt, bsz, eos_id, k_eff = [], 0, max(1, int(batch_size)), getattr(tok, "eos_token_id", None), max(1, int(best_of_k))
     for i0 in range(0, len(items), bsz):
         chunk = list(items[i0 : i0 + bsz])
-        enc = {k: v.to(device) for k, v in tok([str(it.get("prompt") or it.get("raw_text") or "") for it in chunk], return_tensors="pt", padding=True).items()}
+        prompts = [str(it.get("prompt") or it.get("raw_text") or "") for it in chunk]
+        enc = {k: v.to(device) for k, v in tok([p for p in prompts for _ in range(k_eff)], return_tensors="pt", padding=True).items()}
         in_len = int(enc["input_ids"].shape[1])
-        g_kw: Dict[str, Any] = {"max_new_tokens": int(max_new_tokens), "do_sample": False, "pad_token_id": int(getattr(tok, "pad_token_id", 0) or 0), "use_cache": True}
-        if getattr(model, "config", None) is not None:
-            g_kw["past_key_values"] = build_fp32_recurrent_cache(model)
-        with torch.no_grad():
-            out_ids = model.generate(**enc, **g_kw)
+        g_kw: Dict[str, Any] = {"max_new_tokens": int(max_new_tokens), "do_sample": k_eff > 1, "pad_token_id": int(getattr(tok, "pad_token_id", 0) or 0), "use_cache": True}
+        if k_eff > 1: g_kw["temperature"] = 0.7
+        if getattr(model, "config", None) is not None: g_kw["past_key_values"] = build_fp32_recurrent_cache(model)
+        with torch.no_grad(): out_ids = model.generate(**enc, **g_kw)
         for j, it in enumerate(chunk):
-            g_ids = out_ids[j, in_len:].tolist()
-            if len(g_ids) >= int(max_new_tokens) and not (eos_id is not None and int(eos_id) in g_ids):
-                trunc_cnt += 1
-            norm = dict(it)
-            norm.setdefault("domain", "math")
-            correct_vec.append(bool(grade_vault_item(norm, tok.decode(g_ids, skip_special_tokens=True))["correct"]))
+            cands = [{"text": tok.decode(out_ids[j * k_eff + s, in_len:].tolist(), skip_special_tokens=True), "g_ids": out_ids[j * k_eff + s, in_len:].tolist(), "slot_depth": in_len} for s in range(k_eff)]
+            chosen = select_preact_best_of_k_candidates(cands, best_of_k=k_eff)["selected"]
+            g_ids = chosen["g_ids"]
+            if len(g_ids) >= int(max_new_tokens) and not (eos_id is not None and int(eos_id) in g_ids): trunc_cnt += 1
+            norm = dict(it); norm.setdefault("domain", "math")
+            correct_vec.append(bool(grade_vault_item(norm, chosen["text"])["correct"]))
     return correct_vec, trunc_cnt
 
 
@@ -296,6 +288,7 @@ def run_multi_gen_delta_rsi(
     num_generations: int = 2, gen_batch_size: int = 16, max_seq_len: int = 128, max_new_tokens: int = 1024,
     steps_per_gen: int = 4, lr: float = 1e-5, max_grad_norm: float = 0.1,
     stop_at_unix: Optional[float] = None, reserve_seconds: float = 1200.0, is_mini_smoke: bool = False,
+    use_qs_qe_memory: bool = False, use_opsdm_memory: bool = False, test_time_best_of_k: int = 1,
 ) -> Dict[str, Any]:
     """Orchestrates sequential cold-reloaded Gen-0 v3 -> Gen-1 -> Gen-2 pure air-gapped SOD Delta RSI."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -310,7 +303,7 @@ def run_multi_gen_delta_rsi(
         raise RuntimeError(f"Zero-gradient EpiC preflight failed (Delta_rho <= 0): {epic}")
     g0_hsel, _, _ = eval_ppl_fn(sub0.model, tok0, h_select_seqs, max_seq_len=max_seq_len, batch_size=bsz_ppl)
     g0_htest, _, _ = eval_ppl_fn(sub0.model, tok0, h_test_seqs, max_seq_len=max_seq_len, batch_size=bsz_ppl)
-    inc_correct, g0_trunc = _evaluate_disjoint_select_cold(sub0.model, tok0, select_items, device=device, batch_size=bsz_eval, max_new_tokens=16 if is_mini_smoke else max_new_tokens)
+    inc_correct, g0_trunc = _evaluate_disjoint_select_cold(sub0.model, tok0, select_items, device=device, batch_size=bsz_eval, max_new_tokens=16 if is_mini_smoke else max_new_tokens, best_of_k=test_time_best_of_k)
     g0_tool = eval_tool_math_fn(sub0.model, tok0, n=6 if is_mini_smoke else 56, batch_size=bsz_eval, max_new_tokens=16 if is_mini_smoke else max_new_tokens, out_jsonl=output_dir / "rsi_gen0_tool_math.jsonl")
     gen0_hsel_ppl = float(g0_hsel["perplexity"])
     generations: List[Dict[str, Any]] = [{
@@ -352,24 +345,26 @@ def run_multi_gen_delta_rsi(
             p_len = int(tok_tr([f"Question: {up['prompt']}\nAnswer:"], return_tensors="pt", truncation=True, max_length=max_seq_len)["input_ids"].shape[1])
             prefix_lens.append(p_len + int(up["disagreeing_start_idx"]))
         for rp in wake_sig["rosd_repairs"][:8]:
-            s_texts.append(rp["student_text"])
-            t_texts.append(rp["teacher_text"])
-            prefix_lens.append(int(rp["prefix_len"]))
+            s_texts.append(rp["student_text"]); t_texts.append(rp["teacher_text"]); prefix_lens.append(int(rp["prefix_len"]))
+        if use_qs_qe_memory:
+            for qr in build_qs_qe_selective_memory_batch(num_samples=10, qs_ratio=0.30, distractor_chars=256 if is_mini_smoke else 1600, seed=1969)[:4]:
+                s_texts.append(qr["text"]); t_texts.append(f"Attend selectively to target.\n{qr['text']}"); prefix_lens.append(0)
+        opsdm_mem = build_compact_episodic_memory_summary([{"tag": "uopsd", "verified": True, "summary": str(up.get("consensus_answer", ""))} for up in wake_sig["uopsd_pairs"][:8]], max_tokens=545)["memory_text"] if use_opsdm_memory else ""
         if s_texts:
+            t_in = [f"{opsdm_mem}\n{tx}" if opsdm_mem else tx for tx in t_texts]
             enc_s = tok_tr(s_texts, return_tensors="pt", padding=True, truncation=True, max_length=max_seq_len)
-            enc_t = tok_tr(t_texts, return_tensors="pt", padding=True, truncation=True, max_length=max_seq_len)
+            enc_t = tok_tr(t_in, return_tensors="pt", padding=True, truncation=True, max_length=max_seq_len)
             st_ids, st_am = enc_s["input_ids"], enc_s["attention_mask"]
             obs_m = build_brain_v1_obs_mask(s_texts, st_ids, tokenizer=tok_tr, device=torch.device("cpu")) * st_am
             act_m = st_am.clone()
             for bi, plen in enumerate(prefix_lens):
-                if 0 < plen < int(act_m.shape[1]) - 1:
-                    act_m[bi, :plen] = 0
+                if 0 < plen < int(act_m.shape[1]) - 1: act_m[bi, :plen] = 0
             with torch.no_grad():
                 t_full = torch.cat([sub_tr.model(input_ids=enc_t["input_ids"][i : i + kl_mb].to(device), attention_mask=enc_t["attention_mask"][i : i + kl_mb].to(device), use_cache=False).logits.detach().to(torch.bfloat16).cpu() for i in range(0, int(st_ids.shape[0]), kl_mb)], dim=0)
                 r_full = torch.cat([sub_tr.model(input_ids=st_ids[i : i + kl_mb].to(device), attention_mask=st_am[i : i + kl_mb].to(device), use_cache=False).logits.detach().to(torch.bfloat16).cpu() for i in range(0, int(st_ids.shape[0]), kl_mb)], dim=0)
         else:
             st_ids, st_am = ref_ids, ref_am
-            enc_t = tok_tr([f"Verify every step.\n{p}" for p in train_prompts], return_tensors="pt", padding=True, truncation=True, max_length=max_seq_len)
+            enc_t = tok_tr([f"{opsdm_mem + chr(10) if opsdm_mem else ''}Verify every step.\n{p}" for p in train_prompts], return_tensors="pt", padding=True, truncation=True, max_length=max_seq_len)
             obs_m, act_m = st_am.clone(), st_am.clone()
             with torch.no_grad():
                 t_full = torch.cat([sub_tr.model(input_ids=enc_t["input_ids"][i : i + kl_mb].to(device), attention_mask=enc_t["attention_mask"][i : i + kl_mb].to(device), use_cache=False).logits.detach().to(torch.bfloat16).cpu() for i in range(0, int(st_ids.shape[0]), kl_mb)], dim=0)
@@ -395,6 +390,7 @@ def run_multi_gen_delta_rsi(
                     student_logits=s_out, teacher_logits=t_lg[m0:m1].to(device), ref_logits=r_lg[m0:m1].to(device),
                     obs_token_mask=ob_mb, active_token_mask=act_m[m0:m1].to(device), special_token_ids=sp_tok_ids, eos_token_id=getattr(tok_tr, "eos_token_id", None),
                 )
+                if use_opsdm_memory: loss = loss + compute_opsdm_distill_loss(s_out, t_lg[m0:m1].to(device), ob_mb, active_token_mask=act_m[m0:m1].to(device), coef=0.15)[0]
                 (loss / float(n_mb)).backward()
                 if s_out.grad is not None and bool((ob_mb == 0).any().item()):
                     obs_max_grad = max(obs_max_grad, float(s_out.grad[ob_mb == 0].abs().max().item()))
@@ -418,7 +414,7 @@ def run_multi_gen_delta_rsi(
             _clear_cuda()
             continue
         cand_htest, _, _ = eval_ppl_fn(sub_ev.model, tok_ev, h_test_seqs, max_seq_len=max_seq_len, batch_size=bsz_ppl)
-        cand_correct, c_trunc = _evaluate_disjoint_select_cold(sub_ev.model, tok_ev, select_items, device=device, batch_size=bsz_eval, max_new_tokens=16 if is_mini_smoke else max_new_tokens)
+        cand_correct, c_trunc = _evaluate_disjoint_select_cold(sub_ev.model, tok_ev, select_items, device=device, batch_size=bsz_eval, max_new_tokens=16 if is_mini_smoke else max_new_tokens, best_of_k=test_time_best_of_k)
         c_tool = eval_tool_math_fn(sub_ev.model, tok_ev, n=6 if is_mini_smoke else 56, batch_size=bsz_eval, max_new_tokens=16 if is_mini_smoke else max_new_tokens, out_jsonl=output_dir / f"rsi_gen{g_idx}_tool_math.jsonl")
         mcnemar = compute_paired_mcnemar(inc_correct, cand_correct)
         if mcnemar["promote"]:

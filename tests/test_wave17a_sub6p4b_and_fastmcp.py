@@ -204,6 +204,30 @@ def test_sod_af_scs_skipstop_and_floor_crossing_batch():
     n_abs = sum(1 for row in batch if row["tools_used"] == [])
     assert 0.15 <= (n_abs / len(batch)) <= 0.20
 
+    # Wave 17C closure of Wave 17A Reviewer coverage gaps:
+    # (a) NaN inside masked <obs> logits must NOT poison loss or gradients (catches M12 inside wave17a alone)
+    s_nan = s.detach().clone()
+    s_nan[om == 0] = float("nan")
+    s_nan.requires_grad_(True)
+    loss_nan, _ = compute_sod_af_scs_forward_kl_loss(
+        student_logits=s_nan, teacher_logits=t, ref_logits=r, obs_token_mask=om,
+        special_token_ids=[0, 1, 2], eos_token_id=2,
+    )
+    loss_nan.backward()
+    assert torch.isfinite(loss_nan) and s_nan.grad is not None and torch.isfinite(s_nan.grad).all()
+    assert float(s_nan.grad[om == 0].abs().max().item()) == 0.0
+
+    # (b) sign_mask must differentiate w_pos vs w_neg strictly
+    loss_pos, _ = compute_sod_af_scs_forward_kl_loss(
+        student_logits=s.detach(), teacher_logits=t, ref_logits=r, obs_token_mask=om,
+        sign_mask=torch.ones_like(om), w_pos=1.0, w_neg=0.25,
+    )
+    loss_neg, _ = compute_sod_af_scs_forward_kl_loss(
+        student_logits=s.detach(), teacher_logits=t, ref_logits=r, obs_token_mask=om,
+        sign_mask=torch.zeros_like(om), w_pos=1.0, w_neg=0.25,
+    )
+    assert float(loss_pos.item()) > float(loss_neg.item()) + 1e-5
+
 
 def test_scripts20_drain_explicit_queue_plan_and_gpu_preference():
     s20 = _load_script("scripts/20_runpod_v080_edge_cloud_driver.py", "s20_wave17a")
@@ -215,7 +239,7 @@ def test_scripts20_drain_explicit_queue_plan_and_gpu_preference():
     ]
     assert plan["total_allocated_cap_usd"] == 34.0
     assert plan["auto_pause_after_task"] == "TASK-20261229-17D"
-    assert all(w["container_disk_gb"] == 180 and w["volume_gb"] == 0 for w in plan["waves"])
+    assert all(w["container_disk_gb"] == 150 and w["volume_gb"] == 0 for w in plan["waves"])
 
 
 def test_packer_persists_quilt_static_biases(tmp_path: Path):
@@ -244,11 +268,30 @@ def test_packer_persists_quilt_static_biases(tmp_path: Path):
         layers={0: LayerMaskSpec(layer_idx=0, active_experts=[0, 1, 2, 3], super_experts=[0], ghost_fact_experts=[4, 5], ghost_calc_experts=[6, 7], ghost_dormant_experts=[], chap_scores=[1.0] * 8)},
     )
     qb = {0: torch.randn((4, 16), dtype=torch.bfloat16)}
-    packer = CheckpointSurgicalPacker(mask, quilt_slot_biases=qb, more_r2_pool_map={0: 0})
+    packer = CheckpointSurgicalPacker(
+        mask,
+        eora_metadata={"enabled": True, "damping": 1e-4},
+        quilt_slot_biases=qb,
+        light_subnet_layers={0: {"width_ratio": 0.5}},
+        more_r2_pool_map={0: 0},
+    )
     packer.pack_in_memory_substrate(_DummySub(), tmp_path)
     ghost = load_file(str(tmp_path / "ghost_receptors.safetensors"))
     assert "layer_0.full_router_weight" in ghost and ghost["layer_0.full_router_weight"].shape == (8, 16)
     assert "layer_0.quilt_static_bias" in ghost and ghost["layer_0.quilt_static_bias"].shape == (4, 16)
+
+    # Wave 17C closure of Wave 17A Reviewer coverage gap: assert export_mask forwards all Wave 17A metadata
+    import json
+
+    exp_dir = tmp_path / "with_export_mask"
+    packer.pack_in_memory_substrate(_DummySub(), exp_dir, export_mask=mask)
+    cfg_exp = json.loads((exp_dir / "config.json").read_text(encoding="utf-8"))
+    surg = cfg_exp["armstrong_surgery"]
+    assert surg["eora_compensation"]["enabled"] is True
+    assert surg["quilt_bias_layers"] == [0]
+    assert surg["quilt_bias_bytes"] == 4 * 16 * 2
+    assert surg["light_subnet_layers"] == {"0": {"width_ratio": 0.5}}
+    assert surg["more_r2_pool_map"] == {"0": 0}
 
 
 def test_scripts35_optep_and_quilt_l12_27_wiring(tmp_path: Path):

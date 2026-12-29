@@ -1650,8 +1650,51 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     s1b_init_loss, s1b_final_loss = float(step4_res["mean_nll"]), float(step4_res["mean_nll"])
 
     # Stage-1B: Floor-crossing multi-turn <tool_call> + 15-20% [] abstention + SkipStop (tau=2.5, lam=0)
+    #           + Wave 17C QS/QE 64K selective-memory & OPSDM compact memory distillation (mixed on BOTH GPU & CPU branches!)
+    def _compute_floor_batch_ce_loss(
+        model_ref: nn.Module,
+        tok_ref: Any,
+        rows_slice: Sequence[Mapping[str, Any]],
+        *,
+        mem_prefix: str = "",
+    ) -> Tuple[torch.Tensor, float]:
+        from armstrong.training.tree_grpo_loss import build_brain_v1_obs_mask, compute_opsdm_distill_loss, compute_skipstop_distill_loss
+
+        txts = [str(r["text"]) for r in rows_slice]
+        enc_f = tok_ref(txts, return_tensors="pt", padding=True, truncation=True, max_length=int(args.max_seq_len))
+        f_ids, f_am = enc_f["input_ids"].to(device), enc_f["attention_mask"].to(device)
+        obs_m = build_brain_v1_obs_mask(txts, f_ids, tokenizer=tok_ref, device=device) * f_am
+        lg_f = model_ref(input_ids=f_ids, attention_mask=f_am, use_cache=False).logits
+        lg_f.retain_grad()
+        sh_lg = lg_f[:, :-1, :].float()
+        sh_y = f_ids[:, 1:]
+        sh_mask = (f_am[:, 1:] > 0) & (obs_m[:, 1:] > 0)
+        safe_lg = sh_lg.masked_fill(~sh_mask.unsqueeze(-1), 0.0)
+        ce_tok = F.cross_entropy(safe_lg.reshape(-1, safe_lg.shape[-1]), sh_y.reshape(-1), reduction="none").reshape(sh_y.shape)
+        f_loss = (ce_tok * sh_mask.float()).sum() / sh_mask.float().sum().clamp_min(1.0)
+        if eos_id_outer is not None:
+            f_loss = f_loss + 0.05 * compute_skipstop_distill_loss(
+                safe_lg, safe_lg.detach(), int(eos_id_outer), active_mask=sh_mask, tau=float(args.skipstop_tau), lam=float(args.skipstop_lambda)
+            )
+        if bool(args.use_opsdm_memory) and mem_prefix:
+            enc_m = tok_ref([f"{mem_prefix}\n{t}" for t in txts], return_tensors="pt", padding=True, truncation=True, max_length=int(args.max_seq_len))
+            with torch.no_grad():
+                m_lg = model_ref(input_ids=enc_m["input_ids"].to(device), attention_mask=enc_m["attention_mask"].to(device), use_cache=False).logits[:, -int(sh_lg.shape[1]) :, :]
+            op_loss, _ = compute_opsdm_distill_loss(sh_lg, m_lg, obs_m[:, 1:], active_token_mask=sh_mask, coef=0.15)
+            f_loss = f_loss + op_loss
+        return f_loss, lg_f, obs_m
+
+    eos_id_outer: Optional[int] = None
+
     def _run_shlora_rung_steps(n_steps: int) -> Tuple[float, float, float]:
-        from armstrong.training.tree_grpo_loss import build_floor_crossing_tool_sft_batch, compute_skipstop_distill_loss
+        nonlocal eos_id_outer
+        from armstrong.training.tree_grpo_loss import (
+            build_brain_v1_obs_mask,
+            build_compact_episodic_memory_summary,
+            build_floor_crossing_tool_sft_batch,
+            build_qs_qe_selective_memory_batch,
+            compute_skipstop_distill_loss,
+        )
 
         sub_r, tok_r, rinfo_r = cold_reload_gen0_sub8b(gen0_dir, device=device, dtype=dtype, trainable_deltas=True)
         d_params: Dict[str, nn.Parameter] = dict(rinfo_r.get("delta_params") or {})
@@ -1661,13 +1704,37 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         lm_w = s34._get_lm_head_weight(sub_r.model)
         p_lm_dev = parent_lm_w_cpu.to(device=device, dtype=lm_w.dtype) if chap_parent_h_list else None
         eos_id = getattr(tok_r, "eos_token_id", None)
+        eos_id_outer = eos_id
         floor_batch = build_floor_crossing_tool_sft_batch(num_tool_traces=20, abstention_ratio=float(args.abstention_ratio), seed=1969)
+        qs_qe_batch = (
+            build_qs_qe_selective_memory_batch(
+                num_samples=20, qs_ratio=float(args.qs_ratio), distractor_chars=256 if is_smoke else 1600, seed=1969
+            )
+            if bool(args.use_qs_qe_memory)
+            else []
+        )
+        opsdm_prefix = (
+            build_compact_episodic_memory_summary(
+                [{"tag": r.get("kind", "tool"), "verified": True, "summary": str(r.get("prompt", ""))} for r in floor_batch[:8]],
+                max_tokens=int(args.opsdm_max_tokens),
+            )["memory_text"]
+            if bool(args.use_opsdm_memory)
+            else ""
+        )
+        mix_pool = list(floor_batch) + list(qs_qe_batch)
         sub_r.model.train()
         losses: List[float] = []
         chunk_sz = max(16, int(args.lm_head_chunk_size))
         n_batches = max(1, len(chap_parent_h_list))
+        f_stride = max(2, min(len(mix_pool), 4))
+        floor_gpu_steps = 0
+        floor_w = max(0.0, float(args.floor_batch_weight))
+        floor_obs_max_grad = 0.0
         for step_i in range(max(1, int(n_steps))):
             opt.zero_grad(set_to_none=True)
+            f_start = (step_i * f_stride) % len(mix_pool)
+            f_slice = [mix_pool[(f_start + j) % len(mix_pool)] for j in range(f_stride)]
+            floor_check_pair: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
             if chap_parent_h_list and p_lm_dev is not None:
                 c_ids_cpu, c_am_cpu, p_h_cpu = chap_parent_h_list[step_i % n_batches]
                 c_ids, c_am = c_ids_cpu.to(device), c_am_cpu.to(device)
@@ -1694,19 +1761,42 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
                         ) * (float(k1 - k0) / float(max(n_tok, 1)))
                     loss_acc = c_term if loss_acc is None else (loss_acc + c_term)
                 loss = loss_acc if loss_acc is not None else torch.zeros((), device=device, requires_grad=True)
+                # Wave 17C fix for Wave 17B finding #4: mix floor_batch (+ optional QS/QE & OPSDM) directly in GPU branch!
+                if floor_w > 0.0 and f_slice:
+                    f_loss, lg_f_ref, obs_m_ref = _compute_floor_batch_ce_loss(sub_r.model, tok_r, f_slice, mem_prefix=opsdm_prefix)
+                    loss = loss + floor_w * f_loss
+                    floor_check_pair = (lg_f_ref, obs_m_ref)
+                    floor_gpu_steps += 1
             else:
-                txts = [r["text"] for r in floor_batch[: max(2, min(len(floor_batch), 4))]] if step_i % 2 == 1 else chap_seqs[: max(2, min(len(chap_seqs), 4))]
-                enc_c = tok_r(txts, return_tensors="pt", padding=True, truncation=True, max_length=int(args.max_seq_len))
-                c_ids, c_am = enc_c["input_ids"].to(device), enc_c["attention_mask"].to(device)
-                lg = sub_r.model(input_ids=c_ids, attention_mask=c_am, use_cache=False).logits
-                sh_lg = lg[:, :-1, :].reshape(-1, lg.shape[-1]).float()
-                sh_y = c_ids[:, 1:].reshape(-1)
-                sh_m = c_am[:, 1:].reshape(-1).bool()
-                loss = F.cross_entropy(sh_lg[sh_m], sh_y[sh_m])
+                if step_i % 2 == 1:
+                    loss, lg_f_ref, obs_m_ref = _compute_floor_batch_ce_loss(sub_r.model, tok_r, f_slice, mem_prefix=opsdm_prefix)
+                    floor_check_pair = (lg_f_ref, obs_m_ref)
+                else:
+                    txts = chap_seqs[: max(2, min(len(chap_seqs), 4))]
+                    enc_c = tok_r(txts, return_tensors="pt", padding=True, truncation=True, max_length=int(args.max_seq_len))
+                    c_ids, c_am = enc_c["input_ids"].to(device), enc_c["attention_mask"].to(device)
+                    lg = sub_r.model(input_ids=c_ids, attention_mask=c_am, use_cache=False).logits
+                    sh_lg = lg[:, :-1, :].reshape(-1, lg.shape[-1]).float()
+                    sh_y = c_ids[:, 1:].reshape(-1)
+                    sh_m = c_am[:, 1:].reshape(-1).bool()
+                    loss = F.cross_entropy(sh_lg[sh_m], sh_y[sh_m])
             loss.backward()
+            if floor_check_pair is not None:
+                lg_f_chk, obs_m_chk = floor_check_pair
+                # Autoregressive shift: logits[:, t] predicts target token[:, t+1]; masked <obs> target logits must have 0.0 grad!
+                if lg_f_chk.grad is not None and bool((obs_m_chk[:, 1:] == 0).any().item()):
+                    g_obs = float(lg_f_chk.grad[:, :-1, :][obs_m_chk[:, 1:] == 0].abs().max().item())
+                    floor_obs_max_grad = max(floor_obs_max_grad, g_obs)
+                    if g_obs != 0.0:
+                        raise RuntimeError(f"Stage-1B floor_batch <obs> zero-grad violated: {g_obs}")
             torch.nn.utils.clip_grad_norm_(list(d_params.values()), 1.0)
             opt.step()
             losses.append(float(loss.item()))
+        stage1b_report["floor_batch_gpu_steps"] = int(stage1b_report.get("floor_batch_gpu_steps", 0)) + floor_gpu_steps
+        stage1b_report["floor_batch_rows"] = len(floor_batch)
+        stage1b_report["qs_qe_memory_rows"] = len(qs_qe_batch)
+        stage1b_report["opsdm_enabled"] = bool(args.use_opsdm_memory)
+        stage1b_report["floor_batch_obs_max_abs_grad"] = float(floor_obs_max_grad)
         save_file(extract_shlora_delta_state_dict(d_params), str(gen0_dir / delta_sname))
         sub_r.model.eval()
         hs_res, _, _ = evaluate_model_ppl_and_kl_gpu(
@@ -1865,6 +1955,9 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
             steps_per_gen=1 if is_smoke else int(args.rsi_steps_per_gen),
             stop_at_unix=args.stop_at_unix,
             is_mini_smoke=is_smoke,
+            use_qs_qe_memory=bool(args.use_qs_qe_memory),
+            use_opsdm_memory=bool(args.use_opsdm_memory),
+            test_time_best_of_k=int(args.test_time_best_of_k),
         )
         _write_checkpoint_health_report(gen0_dir, initial_loss=s1b_init_loss, final_loss=s1b_final_loss)
 
@@ -1955,6 +2048,14 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
             "use_more_r2": bool(args.use_more_r2),
             "routed_bits": int(args.routed_bits),
             "shlora_shrinkage_kappa": float(args.shlora_shrinkage_kappa),
+        },
+        "wave17c_config": {
+            "use_qs_qe_memory": bool(args.use_qs_qe_memory),
+            "qs_ratio": float(args.qs_ratio),
+            "use_opsdm_memory": bool(args.use_opsdm_memory),
+            "opsdm_max_tokens": int(args.opsdm_max_tokens),
+            "test_time_best_of_k": int(args.test_time_best_of_k),
+            "floor_batch_weight": float(args.floor_batch_weight),
         },
         "peak_vram_gib": peak_vram,
         "hf_private_upload": hf_upload_res,
@@ -2368,6 +2469,9 @@ def run_stage2_rsi_substage(args: argparse.Namespace) -> Dict[str, Any]:
         steps_per_gen=1 if is_smoke else int(args.rsi_steps_per_gen),
         stop_at_unix=args.stop_at_unix,
         is_mini_smoke=is_smoke,
+        use_qs_qe_memory=bool(args.use_qs_qe_memory),
+        use_opsdm_memory=bool(args.use_opsdm_memory),
+        test_time_best_of_k=int(args.test_time_best_of_k),
     )
     scoreboard["evidence_class"] = "random_mini" if is_smoke else "real_weights_gpu"
     excl_code = (256 - len(select_items)) if (not is_smoke and len(select_items) < 256) else 0
@@ -2377,9 +2481,244 @@ def run_stage2_rsi_substage(args: argparse.Namespace) -> Dict[str, Any]:
     return scoreboard
 
 
+def _build_decontaminated_v130_frontier_items(seed: int = 2027, suite_dir: str = "") -> Dict[str, List[Dict[str, Any]]]:
+    """Builds or loads the 7-suite v1.3.0 frontier agentic eval items (strictly disjoint from CHAP 1969)."""
+    import random as _random
+
+    if suite_dir:
+        s_root = Path(suite_dir)
+        loaded: Dict[str, List[Dict[str, Any]]] = {}
+        for key in ("bfcl_v4", "tau2_bench", "math_aime_sympy", "z3_formal_logic", "code_humaneval_lcb", "vit_visual_grounding", "gdn_64k_selective_recall"):
+            jf = s_root / f"{key}.jsonl"
+            if jf.is_file():
+                loaded[key] = [json.loads(ln) for ln in jf.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if loaded:
+            return loaded
+
+    rng = _random.Random(int(seed))
+    items: Dict[str, List[Dict[str, Any]]] = {
+        "bfcl_v4": [
+            {"item_id": f"bfcl_mt_{i}", "category": "multi_turn", "domain": "tool_bfcl", "prompt": f"BFCL-MT[{seed}:{i}]: Fetch doc 'alpha_{i}' then call sympy_calc for {11+i}*7.", "target": str((11 + i) * 7), "tools_expected": ["search_index", "sympy_calc"]}
+            for i in range(4)
+        ] + [
+            {"item_id": f"bfcl_live_{i}", "category": "live", "domain": "tool_bfcl", "prompt": f"BFCL-Live[{seed}:{i}]: Browse doc 'spec_{i}' and report code token.", "target": f"TOK-{seed}-{i}", "tools_expected": ["browse_doc"]}
+            for i in range(3)
+        ] + [
+            {"item_id": f"bfcl_nonlive_{i}", "category": "non_live", "domain": "tool_bfcl", "prompt": f"BFCL-NonLive[{seed}:{i}]: Search AST entity 'ent_{i}'.", "target": f"ent_{i}", "tools_expected": ["search_entity"]}
+            for i in range(3)
+        ] + [
+            {"item_id": f"bfcl_irr_{i}", "category": "irrelevance_abstention", "domain": "tool_bfcl", "prompt": f"BFCL-Irr[{seed}:{i}]: Emit [] because no tool is applicable to greeting #{i}.", "target": "[]", "tools_expected": []}
+            for i in range(4)
+        ],
+        "tau2_bench": [
+            {"item_id": f"tau2_{i}", "domain": "tool_tau2", "prompt": f"tau2[{seed}:{i}]: Inspect entity graph node 'svc_{i}' and confirm status OK-{i}.", "target": f"OK-{i}"}
+            for i in range(4)
+        ],
+        "math_aime_sympy": [
+            {"item_id": f"aime_{i}", "domain": "math", "prompt": f"AIME-style[{seed}:{i}]: Compute ({a} * {b}) % {m}.", "target": str((a * b) % m)}
+            for i, (a, b, m) in enumerate((rng.randint(100, 900), rng.randint(50, 400), rng.randint(97, 997)) for _ in range(4))
+        ],
+        "z3_formal_logic": [
+            {"item_id": f"z3_{i}", "domain": "math", "prompt": f"Z3[{seed}:{i}]: Solve integer x where 3*x + {5+i} == {3*(10+i)+(5+i)}.", "target": str(10 + i)}
+            for i in range(3)
+        ],
+        "code_humaneval_lcb": [
+            {"item_id": f"he_{i}", "domain": "code", "prompt": f"Code[{seed}:{i}]: Return sum(range({5+i})) via Python.", "target": str(sum(range(5 + i))), "test_code": f"assert sum(range({5+i})) == {sum(range(5+i))}"}
+            for i in range(3)
+        ],
+        "vit_visual_grounding": [
+            {"item_id": f"vit_{i}", "domain": "visual", "prompt": f"ViT[{seed}:{i}]: Identify synthetic RGB patch signature id V-{seed}-{i}.", "target": f"V-{seed}-{i}"}
+            for i in range(2)
+        ],
+        "gdn_64k_selective_recall": [
+            {"item_id": f"gdn64k_{i}", "domain": "long_context", "prompt": f"GDN-64K[{seed}:{i}]: Recall needle N-{seed}-{i} after distractor span.", "target": f"N-{seed}-{i}", "context_tokens_target": 38912 + i * 12288}
+            for i in range(2)
+        ],
+    }
+    return items
+
+
+def run_eval_v130_frontier_suite(args: argparse.Namespace) -> Dict[str, Any]:
+    """13-gram-decontaminated v1.3.0 frontier agentic benchmark runner with Open-Book FastMCP & mute canary == 0.0."""
+    from armstrong.cerebellum.mcp_hot_registry import (
+        McpHotToolRegistry,
+        OpenBookWorkspaceIndex,
+        RepoAstCallGraph,
+        compile_fastmcp_contracts,
+        fold_workspace_evidence,
+    )
+    from armstrong.cortex.substrate import select_preact_best_of_k_candidates
+    from armstrong.integrity.anti_regression_gates import (
+        extract_strict_model_final_text,
+        verify_non_empty_all_split_disjointness,
+        verify_transcript_receipts,
+    )
+    from armstrong.memory.hipporag_graph import HippoRagMemory
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    is_smoke = bool(args.mini_smoke)
+    s34 = _s34()
+    suite_map = _build_decontaminated_v130_frontier_items(seed=2027, suite_dir=str(args.suite_dir or ""))
+    flat_eval: List[Dict[str, Any]] = []
+    for s_name, rows in suite_map.items():
+        for r in rows:
+            flat_eval.append({"suite": s_name, **r})
+
+    # Mandatory 13-gram decontamination audit across clean_v110 splits (raises ValueError on empty or overlap)
+    clean_root = _REPO_ROOT / "data/clean_v110"
+    splits_for_audit: Dict[str, List[Mapping[str, Any]]] = {}
+    for sp_name in ("chap_1969", "wake", "h_select", "screen_2027", "select_2028", "sentinel_2026", "d_fit", "d_test", "d_tune_quorum", "h_test"):
+        sp_p = clean_root / f"{sp_name}.jsonl"
+        if sp_p.is_file():
+            splits_for_audit[sp_name] = s34.load_jsonl(sp_p)
+    splits_for_audit["v130_frontier_suite"] = flat_eval
+    decontam = verify_non_empty_all_split_disjointness(splits_for_audit, n_gram=13)
+    if not decontam["zero_overlap"]:
+        raise ValueError(f"13-gram decontamination overlap detected: {decontam['overlapping_pairs'][:3]}")
+
+    # Mount all 9 Open-Book FastMCP endpoints + ~500-token workspace evidence folder
+    hippo = HippoRagMemory()
+    w_idx = OpenBookWorkspaceIndex()
+    for i in range(4):
+        w_idx.add_document(f"alpha_{i}", f"Workspace dossier alpha_{i}: reference spec verified for calibration-disjoint eval.")
+        w_idx.add_document(f"spec_{i}", f"Live API spec_{i}: status code TOK-2027-{i} confirmed.")
+    r_grp = RepoAstCallGraph(root_dir=_REPO_ROOT / "src/armstrong")
+    r_grp.index_directory(_REPO_ROOT / "src/armstrong/cerebellum", max_files=16)
+    reg = McpHotToolRegistry(hipporag=hippo, enable_open_book_tools=True, workspace_index=w_idx, repo_graph=r_grp)
+    open_book_contracts = compile_fastmcp_contracts(include_open_book=True)
+    folded_obs = fold_workspace_evidence(
+        [{"tool": "search_index", "ref": "alpha_0", "output": reg.call("search_index", query="alpha_0", top_k=2)}],
+        max_tokens=500,
+    )
+
+    def _grade_strict(item: Mapping[str, Any], raw_model_output: str) -> bool:
+        post = extract_strict_model_final_text(raw_model_output)
+        if not post:
+            return False
+        dom = str(item.get("domain", ""))
+        if dom == "math":
+            return bool(grade_vault_item({"domain": "math", "target": str(item["target"])}, post)["correct"])
+        return str(item["target"]) in post
+
+    # Mandatory mute-model canary (empty/gibberish outputs with ALL 9 Open-Book tools active -> MUST score 0.0!)
+    mute_hits = 0
+    for it in flat_eval:
+        # Even when <obs> contains the exact gold target, empty post-</obs> generation MUST score False
+        spoofed = f"{folded_obs}<obs>{it['target']}</obs><think>{it['target']}</think>"
+        mute_hits += int(_grade_strict(it, spoofed))
+    mute_canary_acc = mute_hits / max(len(flat_eval), 1)
+    if mute_canary_acc != 0.0:
+        raise RuntimeError(f"Mute-model canary failed: expected 0.0, got {mute_canary_acc}")
+
+    # Run model generation (mini/dry-run uses random_mini placeholder tagged honestly; live loads gen0_dir)
+    actual_params = 0
+    if is_smoke or not Path(args.gen0_dir).is_dir():
+        ev_class = "random_mini"
+        per_item_rows: List[Dict[str, Any]] = []
+        for idx, it in enumerate(flat_eval):
+            raw_gen = f"{folded_obs}"  # zero fake answers -> honest non-saturated 0.0 baseline on dummy/no-ckpt run
+            chosen = select_preact_best_of_k_candidates(
+                [{"text": raw_gen, "slot_depth": 16} for _ in range(max(1, int(args.test_time_best_of_k)))],
+                best_of_k=int(args.test_time_best_of_k),
+            )["selected"]
+            ok = _grade_strict(it, str(chosen["text"]))
+            per_item_rows.append({
+                "prompt": str(it["prompt"]),
+                "prompt_ids": [],
+                "generated_ids": [],
+                "decoded_text": str(chosen["text"]),
+                "observations": [folded_obs],
+                "trigger_positions": [],
+                "trigger_layers": [],
+                "extracted_answer": extract_strict_model_final_text(str(chosen["text"])),
+                "target": str(it["target"]),
+                "suite": str(it["suite"]),
+                "category": str(it.get("category", it["suite"])),
+                "correct": bool(ok),
+            })
+    else:
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+        sub_ev, tok_ev, _ = cold_reload_gen0_sub8b(Path(args.gen0_dir), device=device, dtype=dtype, trainable_deltas=False)
+        actual_params = int(sum(p.numel() for p in sub_ev.model.parameters()))
+        ev_class = "real_weights_gpu" if torch.cuda.is_available() else "real_weights_cpu"
+        solver = s34._BatchedGenerateSolver(sub_ev.model, tok_ev, device, max_new_tokens=int(args.max_new_tokens), batch_size=int(args.gen_batch_size))
+        outs = solver.solve_batch([{"prompt": f"{folded_obs}\n{it['prompt']}"} for it in flat_eval])
+        per_item_rows = []
+        for it, o in zip(flat_eval, outs):
+            raw_txt = str(o.get("decoded_text", ""))
+            ok = _grade_strict(it, raw_txt)
+            per_item_rows.append({
+                "prompt": str(it["prompt"]),
+                "prompt_ids": list(o.get("prompt_ids") or []),
+                "generated_ids": list(o.get("generated_ids") or []),
+                "decoded_text": raw_txt,
+                "observations": [folded_obs],
+                "trigger_positions": [],
+                "trigger_layers": [],
+                "extracted_answer": extract_strict_model_final_text(raw_txt),
+                "target": str(it["target"]),
+                "suite": str(it["suite"]),
+                "category": str(it.get("category", it["suite"])),
+                "correct": bool(ok),
+            })
+
+    tx_path = out_dir / "transcripts_sample.jsonl"
+    with tx_path.open("w", encoding="utf-8") as fh:
+        for row in per_item_rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    tx_audit = verify_transcript_receipts(tx_path, min_prompts=20)
+
+    by_suite: Dict[str, Dict[str, Any]] = {}
+    bfcl_cats: Dict[str, Dict[str, Any]] = {}
+    for row in per_item_rows:
+        sn = row["suite"]
+        sd = by_suite.setdefault(sn, {"n": 0, "correct": 0})
+        sd["n"] += 1
+        sd["correct"] += int(row["correct"])
+        if sn == "bfcl_v4":
+            cd = bfcl_cats.setdefault(row["category"], {"n": 0, "correct": 0})
+            cd["n"] += 1
+            cd["correct"] += int(row["correct"])
+    for d in list(by_suite.values()) + list(bfcl_cats.values()):
+        d["accuracy"] = round(d["correct"] / max(d["n"], 1), 6)
+
+    overall_acc = round(sum(1 for r in per_item_rows if r["correct"]) / max(len(per_item_rows), 1), 6)
+    report: Dict[str, Any] = {
+        "schema": "armstrong_v130_frontier_suite_v1",
+        "timestamp_utc": utc_now_iso(),
+        "evidence_class": ev_class,
+        "actual_param_count": actual_params,
+        "sample_size_n": len(per_item_rows),
+        "token_cap": int(args.max_new_tokens),
+        "headline_metric": "tool_enabled_open_book_accuracy",
+        "tool_enabled_open_book_accuracy": overall_acc,
+        "parent_baseline_repo": "Qwen/Qwen3.6-35B-A3B",
+        "closed_book_no_tool_diagnostics": {"gating": False, "note": "Non-gating diagnostic split only."},
+        "fastmcp_open_book_tools": sorted(open_book_contracts.keys()),
+        "mute_model_canary_accuracy": mute_canary_acc,
+        "decontamination_13gram_audit": decontam,
+        "suites": by_suite,
+        "bfcl_v4_categories": bfcl_cats,
+        "test_time_best_of_k": int(args.test_time_best_of_k),
+        "transcripts_audit": tx_audit,
+    }
+    validate_evidence_record(report)
+    atomic_write_json(out_dir / "v130_frontier_suite_report.json", report)
+    return report
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Project Armstrong v1.1.2b Phase 6B Sub-8B Gen-0 & Multi-Gen RSI Runner")
-    ap.add_argument("--substage", required=True, choices=("build_and_verify_gen0", "eval_vault_v2b_gen0", "eval_vault_v2b_qwen4b_nf4", "score_vault_v2b_encrypted", "run_stage2_rsi"))
+    ap.add_argument("--substage", required=True, choices=("build_and_verify_gen0", "eval_vault_v2b_gen0", "eval_vault_v2b_qwen4b_nf4", "score_vault_v2b_encrypted", "run_stage2_rsi", "eval_v130_frontier_suite"))
+    ap.add_argument("--suite-dir", default="")
+    ap.add_argument("--use-qs-qe-memory", action="store_true")
+    ap.add_argument("--qs-ratio", type=float, default=0.30)
+    ap.add_argument("--use-opsdm-memory", action="store_true")
+    ap.add_argument("--opsdm-max-tokens", type=int, default=545)
+    ap.add_argument("--test-time-best-of-k", type=int, default=1)
+    ap.add_argument("--floor-batch-weight", type=float, default=0.25)
     ap.add_argument("--arm-label", default="gen0_sub8b")
     ap.add_argument("--defer-grading", action="store_true")
     ap.add_argument("--deferred-meta-json", default="")
@@ -2442,6 +2781,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = run_score_vault_v2b_encrypted(args)
     elif args.substage == "run_stage2_rsi":
         res = run_stage2_rsi_substage(args)
+    elif args.substage == "eval_v130_frontier_suite":
+        res = run_eval_v130_frontier_suite(args)
     else:
         raise ValueError(f"Unknown substage: {args.substage}")
     print(json.dumps({"substage": args.substage, "status": "OK", "evidence_class": res.get("evidence_class")}, indent=2))

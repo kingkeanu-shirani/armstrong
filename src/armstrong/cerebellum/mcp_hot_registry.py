@@ -588,11 +588,23 @@ class McpHotToolRegistry:
       - `hipporag_query` : Personalized PageRank associative factual recall
     """
 
-    def __init__(self, hipporag: HippoRagMemory | None = None, sandbox_timeout_sec: float = 4.0) -> None:
+    def __init__(
+        self,
+        hipporag: HippoRagMemory | None = None,
+        sandbox_timeout_sec: float = 4.0,
+        *,
+        enable_open_book_tools: bool = False,
+        workspace_index: Optional["OpenBookWorkspaceIndex"] = None,
+        repo_graph: Optional["RepoAstCallGraph"] = None,
+    ) -> None:
         self.hipporag = hipporag
         self.sandbox_timeout_sec = sandbox_timeout_sec
         self._tools: Dict[str, ToolSpec] = {}
+        self.workspace_index: Optional[OpenBookWorkspaceIndex] = workspace_index
+        self.repo_graph: Optional[RepoAstCallGraph] = repo_graph
         self._register_core_offload_tools()
+        if enable_open_book_tools:
+            self.mount_open_book_v130_tools(workspace_index=workspace_index, repo_graph=repo_graph)
 
     @staticmethod
     def _eval_sympy_calc_safe(expression: str, solve_for: str | None = None) -> str:
@@ -1206,6 +1218,68 @@ class McpHotToolRegistry:
             spec.failures += 1
             raise
 
+    def mount_open_book_v130_tools(
+        self,
+        *,
+        workspace_index: Optional["OpenBookWorkspaceIndex"] = None,
+        repo_graph: Optional["RepoAstCallGraph"] = None,
+    ) -> List[str]:
+        """Mounts Wave 17C Open-Book Always-Tool Dominance FastMCP endpoints (opt-in)."""
+        if workspace_index is not None:
+            self.workspace_index = workspace_index
+        if repo_graph is not None:
+            self.repo_graph = repo_graph
+        w_idx = self.workspace_index
+        r_grp = self.repo_graph
+
+        def _search_index(query: str, top_k: int = 5) -> str:
+            if w_idx is None:
+                return "OpenBookWorkspaceIndex offline."
+            hits = w_idx.search_index(query, top_k=max(1, min(20, int(top_k))), hipporag=self.hipporag)
+            if not hits:
+                return f"No indexed documents matched '{query}'."
+            return " | ".join(f"{h['doc_id']} ({h['score']:.3f}): {h['snippet']}" for h in hits)
+
+        def _browse_doc(doc_id: str, start_char: int = 0, max_chars: int = 1600) -> str:
+            if w_idx is None:
+                return "OpenBookWorkspaceIndex offline."
+            res = w_idx.browse_doc(doc_id, start_char=int(start_char), max_chars=max(1, min(4000, int(max_chars))))
+            return res["content"] if res["ok"] else f"DOC_ERROR: {res['error']}"
+
+        def _search_entity(query: str, top_k: int = 8) -> str:
+            if r_grp is None:
+                return "RepoAstCallGraph offline."
+            hits = r_grp.search_entity(query, top_k=max(1, min(25, int(top_k))))
+            if not hits:
+                return f"No AST entities matched '{query}'."
+            return " | ".join(f"{h['entity_id']} [{h['kind']}] {h['file']}:{h['line']} ({h['score']:.3f})" for h in hits)
+
+        def _traverse_graph(entity_id: str, depth: int = 2, direction: str = "both") -> str:
+            if r_grp is None:
+                return "RepoAstCallGraph offline."
+            res = r_grp.traverse_graph(entity_id, depth=max(1, min(4, int(depth))), direction=str(direction))
+            if not res["ok"]:
+                return f"GRAPH_ERROR: {res['error']}"
+            edges = res["edges"][:32]
+            return " | ".join(f"{u} --{rel}--> {v}" for u, rel, v in edges) or f"No edges from {entity_id}."
+
+        def _retrieve_entity(entity_id: str, max_lines: int = 80) -> str:
+            if r_grp is None:
+                return "RepoAstCallGraph offline."
+            res = r_grp.retrieve_entity(entity_id, max_lines=max(1, min(200, int(max_lines))))
+            return f"{res['entity_id']} ({res['file']}:{res['line']}-{res['end_line']})\n{res['source']}" if res["ok"] else f"ENTITY_ERROR: {res['error']}"
+
+        specs = [
+            ToolSpec("search_index", "Sub-0.15s hybrid lexical BM25 + char-trigram + PPR search.", _search_index, "builtin", tags=["open_book", "search"]),
+            ToolSpec("browse_doc", "Sub-0.15s bounded document slice reader.", _browse_doc, "builtin", tags=["open_book", "reader"]),
+            ToolSpec("search_entity", "AST/call-graph repository symbol search.", _search_entity, "builtin", tags=["open_book", "repo_ast"]),
+            ToolSpec("traverse_graph", "Bounded BFS traversal over repo call/contains/import graph.", _traverse_graph, "builtin", tags=["open_book", "repo_ast"]),
+            ToolSpec("retrieve_entity", "Retrieves exact AST-bounded source snippet for an entity.", _retrieve_entity, "builtin", tags=["open_book", "repo_ast"]),
+        ]
+        for sp_obj in specs:
+            self.register(sp_obj)
+        return [sp_obj.name for sp_obj in specs]
+
 
 # ---------------------------------------------------------------------------
 # Wave 17A: Contract-Compiled FastMCP Typed-IR Schemas, Linear-Probe Pre-Gate
@@ -1417,9 +1491,9 @@ class CompiledToolContract:
         return {k for k, _ in self.required_args} | {k for k, _ in self.optional_args}
 
 
-def compile_fastmcp_contracts() -> Dict[str, CompiledToolContract]:
-    """Compiles Armstrong's 4 FastMCP organs into strict Typed-IR / grammar-checked schemas."""
-    return {
+def compile_fastmcp_contracts(*, include_open_book: bool = False) -> Dict[str, CompiledToolContract]:
+    """Compiles Armstrong's FastMCP organs into strict Typed-IR / grammar-checked schemas."""
+    contracts: Dict[str, CompiledToolContract] = {
         "sympy_calc": CompiledToolContract(
             name="sympy_calc",
             required_args=(("expression", "str"),),
@@ -1453,6 +1527,50 @@ def compile_fastmcp_contracts() -> Dict[str, CompiledToolContract]:
             description="PersonalizedPageRankTripleStore factual recall.",
         ),
     }
+    if include_open_book:
+        contracts.update({
+            "search_index": CompiledToolContract(
+                name="search_index",
+                required_args=(("query", "str"),),
+                optional_args=(("top_k", "int"),),
+                grant_scope="open_book.search",
+                max_arg_chars=1024,
+                description="Sub-0.15s hybrid lexical BM25 + char-trigram + PPR search.",
+            ),
+            "browse_doc": CompiledToolContract(
+                name="browse_doc",
+                required_args=(("doc_id", "str"),),
+                optional_args=(("start_char", "int"), ("max_chars", "int")),
+                grant_scope="open_book.read",
+                max_arg_chars=512,
+                description="Sub-0.15s bounded document slice reader.",
+            ),
+            "search_entity": CompiledToolContract(
+                name="search_entity",
+                required_args=(("query", "str"),),
+                optional_args=(("top_k", "int"),),
+                grant_scope="repo.ast_read",
+                max_arg_chars=512,
+                description="AST/call-graph repository entity search.",
+            ),
+            "traverse_graph": CompiledToolContract(
+                name="traverse_graph",
+                required_args=(("entity_id", "str"),),
+                optional_args=(("depth", "int"), ("direction", "str")),
+                grant_scope="repo.ast_read",
+                max_arg_chars=512,
+                description="Bounded BFS traversal over repo call/contains/import graph.",
+            ),
+            "retrieve_entity": CompiledToolContract(
+                name="retrieve_entity",
+                required_args=(("entity_id", "str"),),
+                optional_args=(("max_lines", "int"),),
+                grant_scope="repo.ast_read",
+                max_arg_chars=512,
+                description="Retrieves exact AST-bounded source snippet for an entity.",
+            ),
+        })
+    return contracts
 
 
 def _check_typed_ir_value(val: Any, type_tag: str, max_chars: int) -> Tuple[bool, str]:
@@ -1462,11 +1580,302 @@ def _check_typed_ir_value(val: Any, type_tag: str, max_chars: int) -> Tuple[bool
         if "\x00" in val or len(val) > max_chars:
             return False, "invalid_str_bounds_or_null"
         return True, "ok"
+    if type_tag == "int":
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > 10_000_000:
+            return False, "expected_bounded_nonneg_int"
+        return True, "ok"
     if type_tag == "list_str":
         if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
             return False, "expected_list_of_nonempty_str"
         return True, "ok"
     return False, f"unsupported_type_tag:{type_tag}"
+
+
+# ---------------------------------------------------------------------------
+# Wave 17C (v1.3.0): Open-Book Hybrid Search/Reader, AST/Call-Graph Navigator
+#                    & ~500-Token Evolving Workspace Evidence Folder
+# ---------------------------------------------------------------------------
+
+_OB_TOK_RE = re.compile(r"[a-z0-9_]+")
+
+
+def _ob_tokenize(text: str) -> List[str]:
+    return _OB_TOK_RE.findall((text or "").lower())
+
+
+def _ob_char_trigrams(text: str) -> Dict[str, int]:
+    s = f" {' '.join(_ob_tokenize(text))} "
+    out: Dict[str, int] = {}
+    if len(s) < 3:
+        if s.strip():
+            out[s] = 1
+        return out
+    for i in range(len(s) - 2):
+        tg = s[i : i + 3]
+        out[tg] = out.get(tg, 0) + 1
+    return out
+
+
+class OpenBookWorkspaceIndex:
+    """In-memory sub-0.15s hybrid BM25/TF + char-trigram (+ optional PPR) search & bounded reader."""
+
+    def __init__(self) -> None:
+        self._docs: Dict[str, str] = {}
+        self._tf: Dict[str, Dict[str, int]] = {}
+        self._len: Dict[str, int] = {}
+        self._df: Dict[str, int] = {}
+        self._trigrams: Dict[str, Dict[str, int]] = {}
+        self._trigram_norm: Dict[str, float] = {}
+
+    def add_document(self, doc_id: str, text: str) -> None:
+        did = str(doc_id or "").strip()
+        if not did or ".." in did or did.startswith("/") or "\x00" in did:
+            raise ValueError(f"Unsafe or empty doc_id: {doc_id!r}")
+        body = str(text or "")
+        if did in self._tf:
+            for tok in self._tf[did]:
+                self._df[tok] = max(0, self._df.get(tok, 1) - 1)
+        toks = _ob_tokenize(f"{did} {body}")
+        tf: Dict[str, int] = {}
+        for tok in toks:
+            tf[tok] = tf.get(tok, 0) + 1
+        for tok in tf:
+            self._df[tok] = self._df.get(tok, 0) + 1
+        tg = _ob_char_trigrams(f"{did} {body[:4000]}")
+        self._docs[did] = body
+        self._tf[did] = tf
+        self._len[did] = max(1, len(toks))
+        self._trigrams[did] = tg
+        self._trigram_norm[did] = math.sqrt(sum(v * v for v in tg.values())) or 1.0
+
+    def search_index(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        hipporag: Optional[HippoRagMemory] = None,
+    ) -> List[Dict[str, Any]]:
+        if not self._docs or not str(query or "").strip():
+            return []
+        q_toks = _ob_tokenize(query)
+        q_tg = _ob_char_trigrams(query)
+        q_tg_norm = math.sqrt(sum(v * v for v in q_tg.values())) or 1.0
+        n_docs = len(self._docs)
+        avg_dl = sum(self._len.values()) / max(n_docs, 1)
+        ppr_boost: Dict[str, float] = {}
+        if hipporag is not None:
+            try:
+                for fact, sc in hipporag.retrieve(query):
+                    low = fact.lower()
+                    for did in self._docs:
+                        if did.lower() in low:
+                            ppr_boost[did] = max(ppr_boost.get(did, 0.0), float(sc))
+            except Exception:
+                pass
+        scored: List[Tuple[float, str]] = []
+        k1, b = 1.2, 0.75
+        for did, tf in self._tf.items():
+            dl = float(self._len[did])
+            bm25 = 0.0
+            for qt in q_toks:
+                f = tf.get(qt, 0)
+                if f <= 0:
+                    continue
+                df = self._df.get(qt, 1)
+                idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+                bm25 += idf * ((f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * dl / max(avg_dl, 1.0))))
+            d_tg = self._trigrams[did]
+            dot = sum(val * d_tg[k] for k, val in q_tg.items() if k in d_tg)
+            tri_cos = dot / (q_tg_norm * self._trigram_norm[did])
+            total = bm25 + 1.5 * tri_cos + 0.5 * ppr_boost.get(did, 0.0)
+            if total > 0.0:
+                scored.append((total, did))
+        scored.sort(key=lambda pair: (-pair[0], pair[1]))
+        out: List[Dict[str, Any]] = []
+        for sc, did in scored[: max(1, int(top_k))]:
+            body = self._docs[did]
+            snippet = " ".join(body.split())[:220]
+            out.append({"doc_id": did, "score": round(sc, 4), "snippet": snippet})
+        return out
+
+    def browse_doc(self, doc_id: str, *, start_char: int = 0, max_chars: int = 1600) -> Dict[str, Any]:
+        did = str(doc_id or "").strip()
+        if not did or ".." in did or did.startswith("/") or "\x00" in did:
+            return {"ok": False, "error": "invalid_doc_id", "content": ""}
+        if did not in self._docs:
+            return {"ok": False, "error": f"doc_not_found:{did}", "content": ""}
+        body = self._docs[did]
+        s = max(0, min(int(start_char), len(body)))
+        e = min(len(body), s + max(1, min(4000, int(max_chars))))
+        return {"ok": True, "doc_id": did, "start_char": s, "end_char": e, "total_chars": len(body), "content": body[s:e]}
+
+
+class RepoAstCallGraph:
+    """Stdlib AST + call-graph repository navigator (confined to root_dir, sub-0.15s queries)."""
+
+    def __init__(self, root_dir: Path | str | None = None) -> None:
+        self.root_dir: Optional[Path] = Path(root_dir).resolve() if root_dir is not None else None
+        self._entities: Dict[str, Dict[str, Any]] = {}
+        self._edges_out: Dict[str, List[Tuple[str, str]]] = {}
+        self._edges_in: Dict[str, List[Tuple[str, str]]] = {}
+
+    def _add_edge(self, src: str, rel: str, dst: str) -> None:
+        self._edges_out.setdefault(src, []).append((rel, dst))
+        self._edges_in.setdefault(dst, []).append((rel, src))
+
+    def index_python_source(self, rel_path: str, source: str) -> int:
+        if ".." in rel_path or rel_path.startswith("/") or "\x00" in rel_path:
+            raise ValueError(f"Unsafe rel_path: {rel_path!r}")
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            return 0
+        lines = source.splitlines()
+        mod_id = rel_path.replace("/", ".").removesuffix(".py")
+        self._entities[mod_id] = {
+            "entity_id": mod_id, "kind": "module", "file": rel_path, "line": 1,
+            "end_line": max(1, len(lines)), "source": "\n".join(lines[:80]),
+        }
+        added = 1
+        for node in tree.body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                mod_name = node.module if isinstance(node, ast.ImportFrom) and node.module else ""
+                for alias in node.names:
+                    tgt = f"{mod_name}.{alias.name}" if mod_name else alias.name
+                    self._add_edge(mod_id, "imports", tgt)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                eid = f"{mod_id}.{node.name}"
+                kind = "class" if isinstance(node, ast.ClassDef) else "function"
+                ln, eln = int(node.lineno), int(getattr(node, "end_lineno", node.lineno))
+                self._entities[eid] = {
+                    "entity_id": eid, "kind": kind, "file": rel_path, "line": ln,
+                    "end_line": eln, "source": "\n".join(lines[ln - 1 : eln]),
+                }
+                self._add_edge(mod_id, "contains", eid)
+                added += 1
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call):
+                        callee = (
+                            sub.func.id if isinstance(sub.func, ast.Name)
+                            else (sub.func.attr if isinstance(sub.func, ast.Attribute) else None)
+                        )
+                        if callee:
+                            self._add_edge(eid, "calls", callee)
+                    if isinstance(node, ast.ClassDef) and isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub is not node:
+                        mid = f"{eid}.{sub.name}"
+                        mln, meln = int(sub.lineno), int(getattr(sub, "end_lineno", sub.lineno))
+                        if mid not in self._entities:
+                            self._entities[mid] = {
+                                "entity_id": mid, "kind": "method", "file": rel_path, "line": mln,
+                                "end_line": meln, "source": "\n".join(lines[mln - 1 : meln]),
+                            }
+                            self._add_edge(eid, "contains", mid)
+                            added += 1
+        return added
+
+    def index_directory(self, directory: Path | str, *, max_files: int = 200) -> int:
+        base = Path(directory).resolve()
+        self.root_dir = base
+        count = 0
+        for py_f in sorted(base.rglob("*.py"))[: max(1, int(max_files))]:
+            if "__pycache__" in py_f.parts or ".venv" in py_f.parts:
+                continue
+            rel = py_f.relative_to(base).as_posix()
+            try:
+                count += self.index_python_source(rel, py_f.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+        return count
+
+    def search_entity(self, query: str, *, top_k: int = 8) -> List[Dict[str, Any]]:
+        q_low = str(query or "").strip().lower()
+        q_toks = _ob_tokenize(q_low)
+        if not q_toks:
+            return []
+        scored: List[Tuple[float, Dict[str, Any]]] = []
+        for eid, meta in self._entities.items():
+            e_low = eid.lower()
+            short = e_low.rsplit(".", 1)[-1]
+            sc = (3.0 if q_low == short else (2.0 if q_low in short else 0.0))
+            sc += sum(1.0 for qt in q_toks if qt in e_low)
+            if sc > 0.0:
+                scored.append((sc, {"entity_id": eid, "kind": meta["kind"], "file": meta["file"], "line": meta["line"], "score": round(sc, 3)}))
+        scored.sort(key=lambda pair: (-pair[0], pair[1]["entity_id"]))
+        return [item for _s, item in scored[: max(1, int(top_k))]]
+
+    def traverse_graph(self, entity_id: str, *, depth: int = 2, direction: str = "both") -> Dict[str, Any]:
+        if entity_id not in self._entities:
+            return {"ok": False, "error": f"entity_not_found:{entity_id}", "edges": []}
+        dir_n = direction if direction in ("out", "in", "both") else "both"
+        max_d = max(1, min(4, int(depth)))
+        seen = {entity_id}
+        frontier = [(entity_id, 0)]
+        edges: List[Tuple[str, str, str]] = []
+        while frontier:
+            cur, d = frontier.pop(0)
+            if d >= max_d:
+                continue
+            if dir_n in ("out", "both"):
+                for rel, dst in self._edges_out.get(cur, [])[:16]:
+                    edges.append((cur, rel, dst))
+                    if dst in self._entities and dst not in seen:
+                        seen.add(dst)
+                        frontier.append((dst, d + 1))
+            if dir_n in ("in", "both"):
+                for rel, src in self._edges_in.get(cur, [])[:16]:
+                    edges.append((src, rel, cur))
+                    if src in self._entities and src not in seen:
+                        seen.add(src)
+                        frontier.append((src, d + 1))
+        return {"ok": True, "entity_id": entity_id, "depth": max_d, "direction": dir_n, "edges": edges}
+
+    def retrieve_entity(self, entity_id: str, *, max_lines: int = 80) -> Dict[str, Any]:
+        meta = self._entities.get(entity_id)
+        if meta is None:
+            return {"ok": False, "error": f"entity_not_found:{entity_id}", "source": ""}
+        src_lines = str(meta["source"]).splitlines()[: max(1, int(max_lines))]
+        return {
+            "ok": True, "entity_id": meta["entity_id"], "kind": meta["kind"],
+            "file": meta["file"], "line": meta["line"], "end_line": meta["end_line"],
+            "source": "\n".join(src_lines),
+        }
+
+
+def fold_workspace_evidence(
+    events: List[Dict[str, Any]],
+    *,
+    max_tokens: int = 500,
+) -> str:
+    """Folds evolving workspace tool evidence into a bounded `~500`-token `<obs>...</obs>` block.
+
+    Guarantees strict `<obs>` wrapping so `build_brain_v1_obs_mask` keeps `obs_max_abs_grad == 0.0`
+    and graders strictly ignore injected observations (`0.0` mute-model canary preserved).
+    """
+    cap = max(32, int(max_tokens))
+    seen: Set[str] = set()
+    kept: List[str] = []
+    est = 4  # `<obs>` / `</obs>` wrapper allowance
+    for ev in reversed(events):
+        tool = str(ev.get("tool") or "obs").strip()
+        ref = str(ev.get("ref") or ev.get("doc_id") or ev.get("entity_id") or "").strip()
+        body = " ".join(str(ev.get("output") or ev.get("snippet") or "").split())[:220]
+        if not body:
+            continue
+        line = f"[{tool}{(':' + ref) if ref else ''}] {body}"
+        sig = line.lower()
+        if sig in seen:
+            continue
+        tok_est = max(1, int(math.ceil(len(line.split()) * 1.35)))
+        if est + tok_est > cap:
+            rem_w = max(0, int((cap - est) / 1.35))
+            if rem_w >= 4:
+                kept.append(" ".join(line.split()[:rem_w]))
+            break
+        seen.add(sig)
+        kept.append(line)
+        est += tok_est
+    kept.reverse()
+    return f"<obs>\n" + "\n".join(kept) + "\n</obs>" if kept else "<obs></obs>"
 
 
 def validate_tool_call_contract(

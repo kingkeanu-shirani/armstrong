@@ -49,14 +49,16 @@ DEFAULT_GPU_CASCADE: Tuple[Tuple[str, float], ...] = (
     ("NVIDIA H100 80GB HBM3", 4.39),
 )
 DEFAULT_PREFERRED_DCS: Tuple[str, ...] = ("US-MD-1", "US-NE-1", "US-EAST-1", "US-KS-2", "US-MO-1", "US-WA-1", "US-GA-2")
-DEFAULT_RUNPOD_TEMPLATE_ID = "runpod-torch-v280"
-DEFAULT_RUNPOD_IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
+DEFAULT_RUNPOD_TEMPLATE_ID = ""
+DEFAULT_RUNPOD_IMAGE = "runpod/pytorch:1.0.3-cu1281-torch291-ubuntu2404"
+DEFAULT_RUNPOD_API_BASE = "https://api.runpod.io"
 DEFAULT_RUNPOD_PORTS = "22/tcp"
 DEFAULT_WAIT_TIMEOUT = "10m"
 DEFAULT_SSH_READY_TIMEOUT_SEC = 480
 DEFAULT_RUNTIME_COST_CAP_USD = 15.00
 DEFAULT_REMAINING_COST_CAP_USD = 15.00
 DEFAULT_MAX_CREATE_ATTEMPTS = 2
+DEFAULT_MAX_LOW_STOCK_ATTEMPTS = 1
 DEFAULT_MIN_CONTAINER_DISK_GB = 140
 DEFAULT_MAX_CHECKPOINT_GB = 5.50
 DEFAULT_MAX_CHECKPOINT_GB_DECIMAL = 5.50
@@ -66,7 +68,7 @@ DEFAULT_VAULT_V2_SALTED_MANIFEST = _REPO_ROOT / "artifacts/provenance/vault_v2_s
 DEFAULT_CLEAN_DATA_DIR = _REPO_ROOT / "data/clean_v110"
 DEFAULT_HF_PRIVATE_QUOTA_GB = 100.0
 DEFAULT_NVME_CACHE_DIR = "/tmp/hf_nvme"
-DEFAULT_NVME_GB = 180
+DEFAULT_NVME_GB = 150
 DEFAULT_MIN_THROUGHPUT_MB_S = 45.0
 DEFAULT_MAX_REPORT_BYTES = 5 * 1024 * 1024
 DEFAULT_TASK_ID = "TASK-20261227-PHASE6"
@@ -489,6 +491,26 @@ def build_pod_create_cmd(
     if preferred_dc:
         cmd.extend(["--data-center-ids", str(preferred_dc)])
     return cmd
+
+
+def build_graphql_pod_terminate_payload(
+    pod_id: str,
+    *,
+    api_base: str = DEFAULT_RUNPOD_API_BASE,
+) -> Dict[str, Any]:
+    """Builds RunPod GraphQL `podTerminate` watchdog payload using resolvable `api.runpod.io` (never `rest.runpod.io`)."""
+    pid = str(pod_id or "").strip()
+    if not pid:
+        raise ValueError("pod_id must be non-empty.")
+    base = str(api_base or DEFAULT_RUNPOD_API_BASE).strip().rstrip("/")
+    if "rest.runpod.io" in base.lower():
+        raise ValueError("rest.runpod.io fails DNS resolution in WSL2; use https://api.runpod.io.")
+    endpoint = base if base.endswith("/graphql") else f"{base}/graphql"
+    return {
+        "endpoint": endpoint,
+        "query": 'mutation Terminate($podId: String!) { podTerminate(input: { podId: $podId }) }',
+        "variables": {"podId": pid},
+    }
 
 
 def build_queue_continuity_plan(
@@ -1302,6 +1324,8 @@ def run_cloud_driver(
     cost_cap_usd: float = DEFAULT_RUNTIME_COST_CAP_USD,
     remaining_cost_cap_usd: float = DEFAULT_REMAINING_COST_CAP_USD,
     max_create_attempts: int = DEFAULT_MAX_CREATE_ATTEMPTS,
+    max_low_stock_attempts: int = DEFAULT_MAX_LOW_STOCK_ATTEMPTS,
+    api_base: str = DEFAULT_RUNPOD_API_BASE,
     task_id: str = DEFAULT_TASK_ID,
     next_task_id: str = DEFAULT_NEXT_TASK_ID,
     output_dir: Path = _REPO_ROOT / "artifacts/phase6_cloud_driver",
@@ -1320,6 +1344,10 @@ def run_cloud_driver(
     public_creds = {k: v for k, v in creds.items() if not k.startswith("_")}
     eff_remaining_cap = min(float(cost_cap_usd), float(remaining_cost_cap_usd))
     eff_max_attempts = max(1, int(max_create_attempts))
+    eff_max_low_attempts = max(0, int(max_low_stock_attempts))
+    if "rest.runpod.io" in str(api_base or "").lower():
+        raise ValueError("rest.runpod.io fails DNS resolution in WSL2; use https://api.runpod.io.")
+    eff_api_base = str(api_base or DEFAULT_RUNPOD_API_BASE).strip().rstrip("/")
 
     eff_cascade: List[Tuple[str, float]] = list(gpu_cascade) if gpu_cascade is not None else list(DEFAULT_GPU_CASCADE)
     if gpu_type and all(g != gpu_type for g, _r in eff_cascade):
@@ -1355,6 +1383,8 @@ def run_cloud_driver(
             "gpu_type": gpu_type,
             "gpu_cascade": [{"gpu_id": g, "secure_usd_hr": r} for g, r in eff_cascade],
             "template_id": (template_id or "").strip() or None,
+            "image": (image or DEFAULT_RUNPOD_IMAGE).strip(),
+            "api_base": eff_api_base,
             "ports": ports,
             "container_disk_gb": int(container_disk_gb),
             "wait_timeout": wait_timeout,
@@ -1362,6 +1392,7 @@ def run_cloud_driver(
             "cost_cap_usd": float(cost_cap_usd),
             "remaining_cost_cap_usd": round(eff_remaining_cap, 4),
             "max_create_attempts": eff_max_attempts,
+            "max_low_stock_attempts": eff_max_low_attempts,
             "pod_create_cmd_preview": preview_cmd,
             "credentials": public_creds,
             "pods_provisioned": 0,
@@ -1461,10 +1492,22 @@ def run_cloud_driver(
         last_create_err = ""
         attempted_gpus: set[str] = set()
         attempts_cnt = 0
+        low_stock_attempts = 0
         for cand in candidates:
             gpu_id = str(cand["gpu_id"])
             if gpu_id in attempted_gpus or attempts_cnt >= eff_max_attempts:
                 continue
+            cand_stock = str(cand.get("stock_status", "unknown"))
+            cand_dc_stock = str(cand.get("dc_stock_status", "unknown"))
+            is_low_stock = (cand_stock == "Low") or (
+                not _is_us_datacenter(cand.get("preferred_dc")) and cand_dc_stock == "Low"
+            )
+            if is_low_stock and low_stock_attempts >= eff_max_low_attempts:
+                last_create_err = (
+                    f"Low-stock pod creation cap reached ({low_stock_attempts}/{eff_max_low_attempts}); "
+                    "failing fast instead of cascading across Low-stock DCs."
+                )
+                break
             remaining_budget = max(0.0, eff_remaining_cap - est_stalled_spend_usd)
             rate = float(cand.get("secure_usd_hr") or 4.39)
             if remaining_budget < 0.25:
@@ -1484,6 +1527,8 @@ def run_cloud_driver(
             )
             attempted_gpus.add(gpu_id)
             attempts_cnt += 1
+            if is_low_stock:
+                low_stock_attempts += 1
             t_attempt = time.perf_counter()
             create_res = rp(create_cmd, env=sub_env)
             attempt_elapsed = time.perf_counter() - t_attempt
@@ -1496,6 +1541,8 @@ def run_cloud_driver(
             attempt_rec: Dict[str, Any] = {
                 "attempt_index": attempts_cnt,
                 "gpu_id": gpu_id,
+                "stock_status": cand_stock,
+                "is_low_stock": is_low_stock,
                 "rc": rc,
                 "pod_id": extracted_id or None,
                 "attempt_elapsed_sec": round(attempt_elapsed, 3),
@@ -1515,6 +1562,11 @@ def run_cloud_driver(
                         pod_deleted = False
                         raise RuntimeError(f"Stalled pod {extracted_id} deletion failed: {last_create_err}")
                     pod_deleted = True
+                    if is_low_stock and low_stock_attempts >= eff_max_low_attempts:
+                        raise RuntimeError(
+                            f"Low-stock pod {extracted_id} stalled during container init (deleted); "
+                            f"failing fast at cap {low_stock_attempts}/{eff_max_low_attempts}: {last_create_err}"
+                        )
                     if is_retryable_pod_create_failure(c_out, c_err) and attempts_cnt < eff_max_attempts:
                         pod_id = None
                         continue
@@ -1626,6 +1678,8 @@ def main() -> int:
     ap.add_argument("--cost-cap-usd", type=float, default=DEFAULT_RUNTIME_COST_CAP_USD)
     ap.add_argument("--remaining-cost-cap-usd", type=float, default=DEFAULT_REMAINING_COST_CAP_USD)
     ap.add_argument("--max-create-attempts", type=int, default=DEFAULT_MAX_CREATE_ATTEMPTS)
+    ap.add_argument("--max-low-stock-attempts", type=int, default=DEFAULT_MAX_LOW_STOCK_ATTEMPTS)
+    ap.add_argument("--api-base", default=DEFAULT_RUNPOD_API_BASE)
     ap.add_argument("--live-ssh", action="store_true")
     ap.add_argument("--output-dir", default=str(_REPO_ROOT / "artifacts/phase6_cloud_driver"))
     ap.add_argument("--dry-run", action="store_true")
@@ -1663,6 +1717,8 @@ def main() -> int:
         cost_cap_usd=args.cost_cap_usd,
         remaining_cost_cap_usd=args.remaining_cost_cap_usd,
         max_create_attempts=args.max_create_attempts,
+        max_low_stock_attempts=args.max_low_stock_attempts,
+        api_base=args.api_base,
         use_live_ssh=bool(args.live_ssh),
         output_dir=Path(args.output_dir),
         dry_run=bool(args.dry_run),
