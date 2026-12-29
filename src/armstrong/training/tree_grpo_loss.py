@@ -1091,6 +1091,7 @@ def compute_sod_af_scs_forward_kl_loss(
     ref_logits: torch.Tensor,
     obs_token_mask: torch.Tensor,
     active_token_mask: Optional[torch.Tensor] = None,
+    sign_mask: Optional[torch.Tensor] = None,
     special_token_ids: Sequence[int] = (),
     eos_token_id: Optional[int] = None,
     w_pos: float = 1.0,
@@ -1130,8 +1131,13 @@ def compute_sod_af_scs_forward_kl_loss(
         gamma=af_gamma,
     )
     comb_w = (sod_w * af_w).clamp(min=0.1, max=float(sod_clip_max) * 2.0)
+    if sign_mask is not None:
+        sm = sign_mask.to(device=student_logits.device)
+        sign_w = torch.where(sm > 0, float(w_pos), float(w_neg))
+    else:
+        sign_w = float(w_pos)
     denom = eff_mask.float().sum().clamp_min(1.0)
-    main_loss = ((comb_w * float(w_pos) * kl_teach + float(kl_beta) * kl_ref) * eff_mask.float()).sum() / denom
+    main_loss = ((comb_w * sign_w * kl_teach + float(kl_beta) * kl_ref) * eff_mask.float()).sum() / denom
     scs_loss = compute_scs_opd_category_mass_loss(student_logits, teacher_logits, special_token_ids, eff_mask=eff_mask, coef=scs_coef)
     stop_loss = (
         compute_skipstop_distill_loss(student_logits, teacher_logits, int(eos_token_id), active_mask=eff_mask, tau=skipstop_tau, lam=0.0) * 0.1

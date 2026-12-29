@@ -422,6 +422,10 @@ class CheckpointSurgicalPacker:
                 pack_group_size=self.pack_group_size,
                 pack_use_hadamard=self.pack_use_hadamard,
                 pack_hadamard_seed=self.pack_hadamard_seed,
+                eora_metadata=self.eora_metadata,
+                quilt_slot_biases=self.quilt_slot_biases,
+                light_subnet_layers=self.light_subnet_layers,
+                more_r2_pool_map=self.more_r2_pool_map,
             )
             orig_packer._last_bitpack_meta = self._last_bitpack_meta
             patched_cfg = orig_packer.patch_hf_config(raw_config)

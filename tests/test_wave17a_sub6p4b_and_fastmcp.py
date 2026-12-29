@@ -299,3 +299,12 @@ def test_scripts35_optep_and_quilt_l12_27_wiring(tmp_path: Path):
         assert f"layer_{l_idx}.quilt_pruned_ids" in ghost
     _sub, _tok, rinfo = s35.cold_reload_gen0_sub8b(gen0_dir, device=torch.device("cpu"), dtype=torch.float32)
     assert rinfo["quilt_layers_attached"] == [0, 1]
+    # Verify QuiltMlpOverlay actually injects non-zero static slot biases (mutation-sensitive for M3)
+    l0_mlp = _sub.model.model.layers[0].mlp
+    h_probe = torch.randn((1, 4, _sub.cfg.hidden_size), generator=gen)
+    out_with_bias = l0_mlp(h_probe)
+    orig_sb = l0_mlp.slot_biases.clone()
+    l0_mlp.slot_biases.zero_()
+    out_no_bias = l0_mlp(h_probe)
+    l0_mlp.slot_biases.copy_(orig_sb)
+    assert float((out_with_bias - out_no_bias).abs().max().item()) > 0.0

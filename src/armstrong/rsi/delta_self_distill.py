@@ -177,7 +177,7 @@ def compute_convex_forward_kl_loss(
     """Wave 17A unclipped convex forward KL via SOD + AF-OPD + SCS-OPD + SkipStop (zero-grad `<obs>`)."""
     return compute_sod_af_scs_forward_kl_loss(
         student_logits=student_logits, teacher_logits=teacher_logits, ref_logits=ref_logits,
-        obs_token_mask=obs_token_mask, active_token_mask=active_token_mask,
+        obs_token_mask=obs_token_mask, active_token_mask=active_token_mask, sign_mask=sign_mask,
         special_token_ids=special_token_ids, eos_token_id=eos_token_id,
         w_pos=w_pos, w_neg=w_neg, kl_beta=kl_beta,
     )
