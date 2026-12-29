@@ -96,6 +96,20 @@ def test_scripts20_wave17c_hardening_no_template_torch291_api_base_and_low_stock
     rep = json.loads((tmp_path / "out_low/cloud_driver_report.json").read_text(encoding="utf-8"))
     assert rep["pod_deleted"] is True and rep["remaining_pods_after_teardown"] == 0
 
+    # Direct pre-create Low-stock cap test (max_low_stock_attempts=0 -> 0 create calls, kills M3 pre-create break)
+    calls.clear()
+    with pytest.raises(RuntimeError, match="Low-stock pod creation cap reached"):
+        s20.run_cloud_driver(
+            vault_partition="NONE",
+            clean_data_dir=clean_d,
+            output_dir=tmp_path / "out_low0",
+            max_create_attempts=4,
+            max_low_stock_attempts=0,
+            runpod_cli=fake_rp,
+            env={"RUNPOD_API_KEY": "rpa_dummy_12345678901234567890", "HF_TOKEN": "hf_dummy_12345678901234567890"},
+        )
+    assert [c for c in calls if c[:2] == ["pod", "create"]] == []
+
 
 def test_v130_qs_qe_opsdm_and_preact_best_of_k() -> None:
     from armstrong.cortex.substrate import select_preact_best_of_k_candidates
@@ -194,8 +208,8 @@ def test_open_book_fastmcp_endpoints_latency_and_evidence_folding() -> None:
     assert "doc_alpha" in s_out and "ALPHA-9941" in b_out
     assert "pkg.mod.Engine" in e_out and "helper_x" in g_out and "def helper_x" in r_out
 
-    # Path traversal blocked on browse_doc
-    assert "DOC_ERROR" in reg.call("browse_doc", doc_id="../etc/passwd")
+    # Path traversal blocked on browse_doc (must reject with invalid_doc_id, not doc_not_found — kills M9)
+    assert "invalid_doc_id" in reg.call("browse_doc", doc_id="../etc/passwd")
 
     # Typed-IR routing works for new Open-Book contract
     routed = parse_and_route_typed_tool_call(
