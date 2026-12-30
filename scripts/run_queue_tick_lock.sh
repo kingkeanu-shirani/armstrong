@@ -5,7 +5,7 @@ set -euo pipefail
 # 15-minute Armstrong_Task_Queue ticks.
 #
 # Usage:
-#   scripts/run_queue_tick_lock.sh [--task-id ID] [--check-only] [--] [command ...]
+#   scripts/run_queue_tick_lock.sh [--task-id ID] [--check-only] [--ensure-daemons] [--] [command ...]
 #
 # Exit codes:
 #   0  - Either NOOP (lock held or active pipeline process detected) or command succeeded.
@@ -16,7 +16,11 @@ PROC_PATTERN="${ARMSTRONG_QUEUE_PROC_PATTERN:-25_run_scientific|18_run_v080|17_r
 RUNPODCTL_BIN="${ARMSTRONG_RUNPODCTL_BIN:-runpodctl}"
 TASK_ID="${ARMSTRONG_QUEUE_TASK_ID:-pending-check}"
 CHECK_ONLY=0
+ENSURE_DAEMONS=0
 LOCK_HELD=0
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PYTHON_BIN="${ARMSTRONG_PYTHON_BIN:-${REPO_ROOT}/.venv/bin/python}"
+LOG_DIR="${HOME}/.local/state/armstrong"
 
 while (($# > 0)); do
   case "$1" in
@@ -38,6 +42,10 @@ while (($# > 0)); do
       ;;
     --check-only)
       CHECK_ONLY=1
+      shift
+      ;;
+    --ensure-daemons)
+      ENSURE_DAEMONS=1
       shift
       ;;
     --)
@@ -113,6 +121,29 @@ reclaim_stale_lock_if_safe() {
   rm -f "$LOCK_FILE"
   return 0
 }
+
+if [[ "$ENSURE_DAEMONS" -eq 1 ]]; then
+  mkdir -p "$LOG_DIR"
+  if [[ -f "$LOCK_FILE" ]]; then
+    rec_pid="$(extract_lock_pid)"
+    if [[ -n "$rec_pid" ]] && ! kill -0 "$rec_pid" 2>/dev/null; then
+      reclaim_stale_lock_if_safe || true
+    fi
+  fi
+  if ! pgrep -f "26_armstrong_24x7_daemon.py" >/dev/null 2>&1; then
+    nohup "$PYTHON_BIN" "${REPO_ROOT}/scripts/26_armstrong_24x7_daemon.py" --continuous-24x7 >>"${LOG_DIR}/plane1_daemon.log" 2>&1 &
+    echo "STARTED_PLANE1_PID=$!"
+  else
+    echo "PLANE1_ALIVE"
+  fi
+  if ! pgrep -f "27_parallel_research_merge_scout.py" >/dev/null 2>&1; then
+    nohup nice -n 15 "$PYTHON_BIN" "${REPO_ROOT}/scripts/27_parallel_research_merge_scout.py" --offline --interval-sec 1800 >>"${LOG_DIR}/plane2_scout.log" 2>&1 &
+    echo "STARTED_PLANE2_PID=$!"
+  else
+    echo "PLANE2_ALIVE"
+  fi
+  exit 0
+fi
 
 # Check for a stale lockfile whose recorded PID is dead even before acquiring flock.
 # Open in append mode so we do NOT truncate an active holder's metadata before flock.

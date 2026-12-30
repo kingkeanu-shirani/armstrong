@@ -589,7 +589,31 @@ def build_explicit_queue_drain_plan(
         "cumulative_cap_usd": float(cumulative_cap_usd),
         "total_allocated_cap_usd": total_cap,
         "auto_pause_after_task": waves[-1][0] if (pause_after_final and waves) else None,
-        "note": "Reuses scripts/20 queue continuity planner (scripts/26 and scripts/27 were removed in f522cda; zero bloat modules restored).",
+        "note": "Reuses scripts/20 queue continuity planner; Plane-1/Plane-2 daemons run continuously via scripts/26 and scripts/27.",
+    }
+
+
+def build_open_book_persistence_policy(
+    *,
+    s4_fired: bool,
+    hf_repo_id: str = "beyblado5/armstrong-qwen3.6-sub8b",
+    max_private_hf_bytes_decimal: int = 100_000_000_000,
+    min_local_free_bytes_decimal: int = 15_000_000_000,
+    local_backup_dir: str = "~/armstrong_recovery/checkpoints/armstrong-qwen3.6-sub8b",
+) -> Dict[str, Any]:
+    """Policy guaranteeing Open-Book continuity without breaking sealed VAULT_V2-B pre-registration."""
+    s4_tag = "S4_FIRED_CLOSED_BOOK_TRIVIA_EXCISED" if s4_fired else "S4_PASSED"
+    return {
+        "schema": "armstrong_open_book_persistence_policy_v1",
+        "s4_fired": bool(s4_fired),
+        "s4_tag": s4_tag,
+        "vault_v2b_open_allowed": not bool(s4_fired),
+        "push_hf_private_allowed": True,
+        "hf_repo_id": str(hf_repo_id),
+        "hf_overwrite_superseded_files": True,
+        "max_private_hf_bytes_decimal": int(max_private_hf_bytes_decimal),
+        "local_backup_dir": str(local_backup_dir),
+        "min_local_free_bytes_decimal": int(min_local_free_bytes_decimal),
     }
 
 

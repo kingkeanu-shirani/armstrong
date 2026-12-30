@@ -1,37 +1,29 @@
-"""Project Armstrong — Multi-Generation (Gen-0 v2 -> Gen-1 -> Gen-2) Zero-Teacher Delta RSI (Wave 16B)."""
+"""Project Armstrong — Multi-Gen Zero-Teacher Delta RSI (Wave 19A: OG-OPSD + Temporal Snapshots)."""
 from __future__ import annotations
-
 from collections import Counter
 from datetime import datetime, timezone
 import gc, hashlib, json, math, os, re, shutil, time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
-
 from safetensors.torch import save_file
 from scipy.stats import binomtest
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-from armstrong.cortex.shlora_recovery import extract_shlora_delta_state_dict
+import torch, torch.nn as nn, torch.nn.functional as F
+from armstrong.cortex.shlora_recovery import extract_shlora_delta_state_dict, resolve_decision_entry_token_ids
 from armstrong.cortex.substrate import build_fp32_recurrent_cache, select_preact_best_of_k_candidates
 from armstrong.cerebellum.mcp_hot_registry import run_ast_rlimit_python_worker
 from armstrong.rsi.ring0_evaluator import grade_vault_item, run_in_bwrap_sandbox
 from armstrong.training.tree_grpo_loss import (
-    build_brain_v1_obs_mask, build_compact_episodic_memory_summary, build_qs_qe_selective_memory_batch,
-    build_turn_sliced_recovery_mask, compute_cf_moe_credit_weights, compute_opsdm_distill_loss,
-    compute_sod_af_scs_forward_kl_loss, configure_qwen35_moe_checkpointing, enforce_delta_only_rsi_training_guard,
+    TemporalDeltaSnapshotScheduler, build_brain_v1_obs_mask, build_compact_episodic_memory_summary,
+    build_qs_qe_selective_memory_batch, build_turn_sliced_recovery_mask, compute_cf_moe_credit_weights,
+    compute_og_opsd_outcome_switched_loss, compute_opsdm_distill_loss, compute_sod_af_scs_forward_kl_loss,
+    configure_qwen35_moe_checkpointing, enforce_delta_only_rsi_training_guard,
 )
-
 _FINAL_ANS_RE = re.compile(r"FINAL_ANSWER:\s*([^\n]+)", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:python)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _LABEL_KEYS = frozenset({"target", "aliases", "target_entities", "answer", "reference", "gold", "ground_truth"})
-
-
 def _clear_cuda() -> None:
     gc.collect()
     if torch.cuda.is_available(): torch.cuda.empty_cache()
-
 def _utc_iso() -> str: return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -39,11 +31,8 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""): h.update(chunk)
     return h.hexdigest()
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
-    return path
+    path.parent.mkdir(parents=True, exist_ok=True); tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"); os.replace(tmp, path); return path
 def _collect_frozen_shards(ckpt: Path) -> List[Path]:
     shards, ghost = sorted(ckpt.glob("model-base-*.safetensors")), ckpt / "ghost_receptors.safetensors"
     return shards + ([ghost] if ghost.is_file() else [])
@@ -322,6 +311,12 @@ def run_multi_gen_delta_rsi(
     _clear_cuda()
     incumbent_backup, promoted_gen = output_dir / "incumbent_deltas_backup.safetensors", "Gen-0 v2"
     shutil.copy2(delta_path, incumbent_backup)
+    snap0_path = output_dir / "snapshot_gen0_deltas.safetensors"
+    shutil.copy2(delta_path, snap0_path)
+    scheduler = TemporalDeltaSnapshotScheduler()
+    select_tids = [str(it.get("task_id") or it.get("orig_id") or f"sel_{i}") for i, it in enumerate(select_items)]
+    scheduler.record_snapshot(gen_index=0, delta_path=str(snap0_path), task_outcomes=dict(zip(select_tids, inc_correct)), h_select_ppl=gen0_hsel_ppl)
+    snap_schedule = scheduler.build_schedule()
 
     for g_idx in range(1, max(2, int(num_generations)) + 1):
         if stop_at_unix is not None and (float(stop_at_unix) - time.time()) < float(reserve_seconds):
@@ -336,19 +331,22 @@ def run_multi_gen_delta_rsi(
             raise RuntimeError(f"Delta-only RSI guard failed before Gen-{g_idx}: {guard_pre}")
 
         wake_sig = _collect_wake_signals(sub_tr.model, tok_tr, wake_rows, device=device, batch_size=bsz_eval, max_seq_len=max_seq_len, is_mini_smoke=is_mini_smoke)
-        # Build non-degenerate self-distillation batch from U-OPSD consensus winners + ROSD bwrap repairs (or EpiC c_+ fallback)
-        s_texts, t_texts, prefix_lens = [], [], []
+        # Build outcome-switched OG-OPSD batch: verified passes (FKL) + failed rollouts (entropy-reliability RKL) + exclusive-all-fail AF-OPD
+        s_texts, t_texts, prefix_lens, pass_flags, eaf_flags = [], [], [], [], []
         for up in wake_sig["uopsd_pairs"][:16]:
             st = f"Question: {up['prompt']}\nAnswer: {up['winner']['text']}"
-            s_texts.append(st)
-            t_texts.append(f"Verified consensus answer: {up['consensus_answer']}.\n{st}")
+            s_texts.append(st); t_texts.append(f"Verified consensus answer: {up['consensus_answer']}.\n{st}")
             p_len = int(tok_tr([f"Question: {up['prompt']}\nAnswer:"], return_tensors="pt", truncation=True, max_length=max_seq_len)["input_ids"].shape[1])
-            prefix_lens.append(p_len + int(up["disagreeing_start_idx"]))
+            prefix_lens.append(p_len + int(up["disagreeing_start_idx"])); pass_flags.append(True); eaf_flags.append(False)
+            if up.get("loser") and str(up["loser"].get("text", "")) != str(up["winner"].get("text", "")):
+                lst = f"Question: {up['prompt']}\nAnswer: {up['loser']['text']}"
+                s_texts.append(lst); t_texts.append(f"Correct consensus: {up['consensus_answer']}.\n{st}")
+                prefix_lens.append(p_len + int(up["disagreeing_start_idx"])); pass_flags.append(False); eaf_flags.append(False)
         for rp in wake_sig["rosd_repairs"][:8]:
-            s_texts.append(rp["student_text"]); t_texts.append(rp["teacher_text"]); prefix_lens.append(int(rp["prefix_len"]))
+            s_texts.append(rp["student_text"]); t_texts.append(rp["teacher_text"]); prefix_lens.append(int(rp["prefix_len"])); pass_flags.append(True); eaf_flags.append(False)
         if use_qs_qe_memory:
             for qr in build_qs_qe_selective_memory_batch(num_samples=10, qs_ratio=0.30, distractor_chars=256 if is_mini_smoke else 1600, seed=1969)[:4]:
-                s_texts.append(qr["text"]); t_texts.append(f"Attend selectively to target.\n{qr['text']}"); prefix_lens.append(0)
+                s_texts.append(qr["text"]); t_texts.append(f"Attend selectively to target.\n{qr['text']}"); prefix_lens.append(0); pass_flags.append(True); eaf_flags.append(False)
         opsdm_mem = build_compact_episodic_memory_summary([{"tag": "uopsd", "verified": True, "summary": str(up.get("consensus_answer", ""))} for up in wake_sig["uopsd_pairs"][:8]], max_tokens=545)["memory_text"] if use_opsdm_memory else ""
         if s_texts:
             t_in = [f"{opsdm_mem}\n{tx}" if opsdm_mem else tx for tx in t_texts]
@@ -366,43 +364,42 @@ def run_multi_gen_delta_rsi(
             st_ids, st_am = ref_ids, ref_am
             enc_t = tok_tr([f"{opsdm_mem + chr(10) if opsdm_mem else ''}Verify every step.\n{p}" for p in train_prompts], return_tensors="pt", padding=True, truncation=True, max_length=max_seq_len)
             obs_m, act_m = st_am.clone(), st_am.clone()
+            pass_flags, eaf_flags = [False] * int(st_ids.shape[0]), [True] * int(st_ids.shape[0])
             with torch.no_grad():
                 t_full = torch.cat([sub_tr.model(input_ids=enc_t["input_ids"][i : i + kl_mb].to(device), attention_mask=enc_t["attention_mask"][i : i + kl_mb].to(device), use_cache=False).logits.detach().to(torch.bfloat16).cpu() for i in range(0, int(st_ids.shape[0]), kl_mb)], dim=0)
                 r_full = ref_logits_cpu
         t_len, n_rows = min(int(st_ids.shape[1]), int(t_full.shape[1])), int(st_ids.shape[0])
         t_lg, r_lg, obs_m, act_m = t_full[:, -t_len:, :], r_full[:, -t_len:, :], obs_m[:, -t_len:], act_m[:, -t_len:]
+        pass_t, eaf_t = torch.tensor(pass_flags, dtype=torch.bool), torch.tensor(eaf_flags, dtype=torch.bool)
         act_m = build_turn_sliced_recovery_mask(act_m, st_ids[:, -t_len:], loop_ngram=4)
-        if obs_m.shape[1] >= 4:
-            obs_m[:, 1:2] = 0
+        if obs_m.shape[1] >= 4: obs_m[:, 1:2] = 0
         cf_scales = compute_cf_moe_credit_weights(list(delta_params.keys()))
-        sp_tok_ids = [int(x) for x in (getattr(tok_tr, "eos_token_id", None),) if x is not None]
-        opt, last_kl, obs_max_grad, n_mb = torch.optim.AdamW(list(delta_params.values()), lr=float(lr), weight_decay=0.0), 0.0, 0.0, max(1, math.ceil(n_rows / float(kl_mb)))
+        sp_tok_ids = resolve_decision_entry_token_ids(tok_tr)
+        opt, last_kl, last_og, obs_max_grad, n_mb = torch.optim.AdamW(list(delta_params.values()), lr=float(lr), weight_decay=0.0), 0.0, {}, 0.0, max(1, math.ceil(n_rows / float(kl_mb)))
         sub_tr.model.train()
         for _ in range(max(1, int(steps_per_gen))):
-            opt.zero_grad(set_to_none=True)
-            kl_acc = 0.0
+            opt.zero_grad(set_to_none=True); kl_acc = 0.0
             for m0 in range(0, n_rows, kl_mb):
                 m1 = min(n_rows, m0 + kl_mb)
                 s_out = sub_tr.model(input_ids=st_ids[m0:m1].to(device), attention_mask=st_am[m0:m1].to(device), use_cache=False).logits[:, -t_len:, :]
-                s_out.retain_grad()
-                ob_mb = obs_m[m0:m1].to(device)
-                loss, m_step = compute_convex_forward_kl_loss(
-                    student_logits=s_out, teacher_logits=t_lg[m0:m1].to(device), ref_logits=r_lg[m0:m1].to(device),
-                    obs_token_mask=ob_mb, active_token_mask=act_m[m0:m1].to(device), special_token_ids=sp_tok_ids, eos_token_id=getattr(tok_tr, "eos_token_id", None),
+                s_out.retain_grad(); ob_mb = obs_m[m0:m1].to(device)
+                loss, m_step = compute_og_opsd_outcome_switched_loss(
+                    student_logits=s_out, teacher_logits=t_lg[m0:m1].to(device), ref_logits=r_lg[m0:m1].to(device), obs_token_mask=ob_mb,
+                    verified_pass_mask=pass_t[m0:m1].to(device), active_token_mask=act_m[m0:m1].to(device), exclusive_all_fail_mask=eaf_t[m0:m1].to(device),
+                    special_token_ids=sp_tok_ids, eos_token_id=getattr(tok_tr, "eos_token_id", None),
                 )
                 if use_opsdm_memory: loss = loss + compute_opsdm_distill_loss(s_out, t_lg[m0:m1].to(device), ob_mb, active_token_mask=act_m[m0:m1].to(device), coef=0.15)[0]
                 (loss / float(n_mb)).backward()
                 if s_out.grad is not None and bool((ob_mb == 0).any().item()):
                     obs_max_grad = max(obs_max_grad, float(s_out.grad[ob_mb == 0].abs().max().item()))
-                    if obs_max_grad != 0.0:
-                        raise RuntimeError(f"<obs> zero-grad invariant violated: obs_max_abs_grad={obs_max_grad}")
-                kl_acc += float(m_step["approx_kl"])
+                    if obs_max_grad != 0.0: raise RuntimeError(f"<obs> zero-grad invariant violated: obs_max_abs_grad={obs_max_grad}")
+                kl_acc += float(m_step["approx_kl"]); last_og = dict(m_step)
             for p_name, p_obj in delta_params.items():
                 if p_obj.grad is not None: p_obj.grad.mul_(cf_scales.get(p_name, 1.0))
             torch.nn.utils.clip_grad_norm_(list(delta_params.values()), float(max_grad_norm))
-            opt.step()
-            last_kl = kl_acc / float(n_mb)
+            opt.step(); last_kl = kl_acc / float(n_mb)
         save_file(extract_shlora_delta_state_dict(delta_params), str(delta_path))
+        snap_g_path = output_dir / f"snapshot_gen{g_idx}_deltas.safetensors"; shutil.copy2(delta_path, snap_g_path)
         del opt, delta_params, sub_tr, t_full, r_full, t_lg, r_lg
         _clear_cuda()
         sub_ev, tok_ev, _ = cold_reload_fn(gen0_dir, device=device, dtype=dtype, trainable_deltas=False)
@@ -417,6 +414,8 @@ def run_multi_gen_delta_rsi(
         cand_correct, c_trunc = _evaluate_disjoint_select_cold(sub_ev.model, tok_ev, select_items, device=device, batch_size=bsz_eval, max_new_tokens=16 if is_mini_smoke else max_new_tokens, best_of_k=test_time_best_of_k)
         c_tool = eval_tool_math_fn(sub_ev.model, tok_ev, n=6 if is_mini_smoke else 56, batch_size=bsz_eval, max_new_tokens=16 if is_mini_smoke else max_new_tokens, out_jsonl=output_dir / f"rsi_gen{g_idx}_tool_math.jsonl")
         mcnemar = compute_paired_mcnemar(inc_correct, cand_correct)
+        scheduler.record_snapshot(gen_index=g_idx, delta_path=str(snap_g_path), task_outcomes=dict(zip(select_tids, cand_correct)), h_select_ppl=float(cand_hsel["perplexity"]))
+        snap_schedule = scheduler.build_schedule()
         if mcnemar["promote"]:
             shutil.copy2(delta_path, incumbent_backup)
             inc_correct, promoted_gen = cand_correct, f"Gen-{g_idx}"
@@ -426,19 +425,19 @@ def run_multi_gen_delta_rsi(
             "generation": f"Gen-{g_idx}", "h_select_ppl": float(cand_hsel["perplexity"]), "h_test_ppl": float(cand_htest["perplexity"]),
             "approx_kl": last_kl, "obs_max_abs_grad": obs_max_grad, "uopsd_pairs": len(wake_sig["uopsd_pairs"]),
             "rosd_bwrap_passed": int(wake_sig["rosd_bwrap_passed"]), "rosd_bwrap_available": bool(wake_sig.get("rosd_bwrap_available", True)), "select_n": len(cand_correct), "select_accuracy": mcnemar["candidate_acc"],
-            "select_truncations": int(c_trunc), "tool_math_accuracy": float(c_tool["accuracy"]), "mcnemar": mcnemar, "promoted": bool(mcnemar["promote"]), "rolled_back": False,
+            "select_truncations": int(c_trunc), "tool_math_accuracy": float(c_tool["accuracy"]), "og_opsd_metrics": last_og,
+            "mcnemar": mcnemar, "promoted": bool(mcnemar["promote"]), "rolled_back": False,
         })
         del sub_ev
         _clear_cuda()
 
-    if incumbent_backup.is_file():
-        incumbent_backup.unlink()
+    if incumbent_backup.is_file(): incumbent_backup.unlink()
     post_inv = verify_post_rsi_base_shard_invariance(gen0_dir, airgap["pre_rsi_shard_sha256"])
     scoreboard = {
         "schema": "armstrong_rsi_proof_scoreboard_v1", "timestamp_utc": _utc_iso(), "airgap_proof": airgap,
         "epic_preflight": epic, "promoted_generation": promoted_gen, "generations": generations,
+        "temporal_snapshot_schedule": snap_schedule, "og_opsd_enabled": True,
         "base_shards_zero_bytes_changed": bool(post_inv["zero_bytes_changed"]),
         "post_rsi_shard_sha256": post_inv["post_rsi_shard_sha256"], "final_delta_sha256": _sha256_file(delta_path),
     }
-    _atomic_write_json(output_dir / "rsi_proof_scoreboard.json", scoreboard)
-    return scoreboard
+    _atomic_write_json(output_dir / "rsi_proof_scoreboard.json", scoreboard); return scoreboard

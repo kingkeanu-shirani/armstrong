@@ -594,7 +594,7 @@ def test_scripts20_to_scripts35_stub_pod_e2e_v112b(tmp_path: Path, monkeypatch: 
     if dirty:
         tmp_repo = tmp_path / "working_tree_repo"
         subprocess.run(["git", "clone", "--quiet", str(REPO_ROOT), str(tmp_repo)], check=True)
-        for rel in ("scripts/34_run_phase6_audit_pod.py", "scripts/35_phase6b_sub8b_gen0.py", "src/armstrong/cortex/substrate.py", "src/armstrong/cortex/eora_compensation.py", "src/armstrong/cortex/shlora_recovery.py", "src/armstrong/cortex/sub8b_merger.py", "src/armstrong/rsi/delta_self_distill.py"):
+        for rel in ("scripts/34_run_phase6_audit_pod.py", "scripts/35_phase6b_sub8b_gen0.py", "src/armstrong/cortex/substrate.py", "src/armstrong/cortex/eora_compensation.py", "src/armstrong/cortex/shlora_recovery.py", "src/armstrong/cortex/sub8b_merger.py", "src/armstrong/rsi/delta_self_distill.py", "src/armstrong/training/tree_grpo_loss.py"):
             src_f = REPO_ROOT / rel
             if src_f.is_file():
                 dst_f = tmp_repo / rel

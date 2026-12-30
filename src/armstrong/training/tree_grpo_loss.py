@@ -32,6 +32,9 @@ __all__ = [
     "build_compact_episodic_memory_summary",
     "compute_opsdm_distill_loss",
     "compute_sod_af_scs_forward_kl_loss",
+    "compute_symmetric_topk_tail_bidir_kl_loss",
+    "compute_og_opsd_outcome_switched_loss",
+    "TemporalDeltaSnapshotScheduler",
 ]
 
 _EXCLUDED_PATH_SEGMENTS = frozenset(
@@ -1311,3 +1314,283 @@ def compute_opsdm_distill_loss(
         "coef": float(coef),
         "zero_inference_overhead": True,
     }
+
+
+# ---------------------------------------------------------------------------
+# Wave 19A: Symmetric Top-K+Tail Bidirectional KL, Outcome-Switched OG-OPSD,
+#           and Agentic-OPD Temporal Delta-Snapshot Scheduler (HCN + LAD)
+# ---------------------------------------------------------------------------
+
+
+def _build_union_topk_support_mask(
+    log_pt: torch.Tensor,
+    top_k: int,
+    decision_token_ids: Sequence[int],
+) -> torch.Tensor:
+    vocab = int(log_pt.shape[-1])
+    k_eff = max(1, min(int(top_k), vocab))
+    _, top_idx = torch.topk(log_pt.detach(), k=k_eff, dim=-1)
+    sup = torch.zeros_like(log_pt, dtype=torch.bool)
+    sup.scatter_(-1, top_idx, True)
+    valid_dec = [int(i) for i in decision_token_ids if 0 <= int(i) < vocab]
+    if valid_dec:
+        idx_t = torch.tensor(valid_dec, dtype=torch.long, device=log_pt.device)
+        sup.index_fill_(-1, idx_t, True)
+    return sup
+
+
+def compute_symmetric_topk_tail_bidir_kl_loss(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    obs_token_mask: torch.Tensor,
+    *,
+    active_token_mask: Optional[torch.Tensor] = None,
+    top_k: int = 64,
+    decision_token_ids: Sequence[int] = (),
+    alpha_fkl: float = 0.5,
+    exclusive_all_fail_mask: Optional[torch.Tensor] = None,
+    all_fail_boost: float = 1.5,
+) -> Tuple[torch.Tensor, Dict[str, Any]]:
+    """Symmetric top-K+decision+tail bidirectional KL with exclusive-all-fail AF-OPD boost.
+
+    Strictly masks `<obs>` logits BEFORE `log_softmax` so masked positions produce exact `0.0`
+    gradients even when masked logits contain `NaN`/`inf`.
+    """
+    eff_mask = obs_token_mask.to(device=student_logits.device) > 0
+    if active_token_mask is not None:
+        eff_mask = eff_mask & (active_token_mask.to(device=student_logits.device) > 0)
+    mask_3d = eff_mask.unsqueeze(-1)
+    safe_s = torch.where(mask_3d, student_logits.float(), torch.zeros((), device=student_logits.device, dtype=torch.float32))
+    safe_t = torch.where(mask_3d, teacher_logits.detach().float(), torch.zeros((), device=student_logits.device, dtype=torch.float32))
+    log_ps = F.log_softmax(safe_s, dim=-1)
+    log_pt = F.log_softmax(safe_t, dim=-1)
+    ps = log_ps.exp()
+    pt = log_pt.exp()
+
+    sup = _build_union_topk_support_mask(log_pt, top_k=top_k, decision_token_ids=decision_token_ids)
+    tail_t = torch.where(~sup, pt, torch.zeros_like(pt)).sum(dim=-1).clamp(1e-12, 1.0)
+    tail_s = torch.where(~sup, ps, torch.zeros_like(ps)).sum(dim=-1).clamp(1e-12, 1.0)
+
+    fkl_in = torch.where(sup, pt * (log_pt - log_ps), torch.zeros_like(pt)).sum(dim=-1)
+    fkl_tail = tail_t * (tail_t.log() - tail_s.log())
+    fkl_tok = (fkl_in + fkl_tail).clamp_min(0.0)
+
+    rkl_in = torch.where(sup, ps * (log_ps - log_pt), torch.zeros_like(ps)).sum(dim=-1)
+    rkl_tail = tail_s * (tail_s.log() - tail_t.log())
+    rkl_tok = (rkl_in + rkl_tail).clamp_min(0.0)
+
+    a_base = max(0.0, min(1.0, float(alpha_fkl)))
+    row_w = torch.ones((student_logits.shape[0], 1), device=student_logits.device, dtype=torch.float32)
+    a_row = torch.full((student_logits.shape[0], 1), a_base, device=student_logits.device, dtype=torch.float32)
+    n_all_fail = 0
+    if exclusive_all_fail_mask is not None:
+        eaf = exclusive_all_fail_mask.to(device=student_logits.device, dtype=torch.bool).reshape(student_logits.shape[0], 1)
+        n_all_fail = int(eaf.sum().item())
+        row_w = torch.where(eaf, torch.full_like(row_w, float(all_fail_boost)), row_w)
+        # Exclusive-all-fail groups shift weight toward mode-covering FKL
+        a_row = torch.where(eaf, torch.clamp(a_row + 0.25, max=0.90), a_row)
+
+    bidir_tok = row_w * (a_row * fkl_tok + (1.0 - a_row) * rkl_tok)
+    denom = eff_mask.float().sum().clamp_min(1.0)
+    loss = (bidir_tok * eff_mask.float()).sum() / denom
+    with torch.no_grad():
+        mean_tail_t = float((tail_t * eff_mask.float()).sum().item() / float(denom.item()))
+        mean_tail_drift = float(((tail_s - tail_t).abs() * eff_mask.float()).sum().item() / float(denom.item()))
+        mean_fkl = float((fkl_tok * eff_mask.float()).sum().item() / float(denom.item()))
+        mean_rkl = float((rkl_tok * eff_mask.float()).sum().item() / float(denom.item()))
+    return loss, {
+        "bidir_fkl": round(mean_fkl, 6),
+        "bidir_rkl": round(mean_rkl, 6),
+        "outside_topk_mass_mean": round(mean_tail_t, 6),
+        "outside_topk_mass_drift": round(mean_tail_drift, 6),
+        "exclusive_all_fail_rows": n_all_fail,
+    }
+
+
+def compute_og_opsd_outcome_switched_loss(
+    *,
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    ref_logits: torch.Tensor,
+    obs_token_mask: torch.Tensor,
+    verified_pass_mask: torch.Tensor,
+    active_token_mask: Optional[torch.Tensor] = None,
+    exclusive_all_fail_mask: Optional[torch.Tensor] = None,
+    special_token_ids: Sequence[int] = (),
+    eos_token_id: Optional[int] = None,
+    top_k: int = 64,
+    entropy_reliability_temp: float = 1.0,
+    bidir_coef: float = 0.25,
+    kl_beta: float = 0.1,
+    sod_clip_max: float = 3.0,
+    af_gamma: float = 1.0,
+    scs_coef: float = 0.25,
+    skipstop_tau: float = 2.5,
+) -> Tuple[torch.Tensor, Dict[str, Any]]:
+    """Outcome-switched OG-OPSD + SOD + exclusive-all-fail AF-OPD symmetric top-K+tail KL.
+
+    - Verified passing rows (``verified_pass_mask[b] == True``): full-trajectory forward KL
+      ``D_KL(P_t || P_s)`` weighted by SOD * AF-OPD.
+    - Failed rows (``verified_pass_mask[b] == False``): teacher-entropy-reliability-prefix
+      reverse KL ``D_KL(P_s || P_t)`` (monotone ``cummin`` reliability envelope so high-entropy
+      teacher tails after divergence are damped).
+    - Always pairs with unclamped ``ref_logits`` KL anchor, SCS-OPD category-mass guard,
+      SkipStop EOS margin loss, and strict zero-grad ``<obs>`` sanitization.
+    """
+    eff_mask = obs_token_mask.to(device=student_logits.device) > 0
+    if active_token_mask is not None:
+        eff_mask = eff_mask & (active_token_mask.to(device=student_logits.device) > 0)
+    mask_3d = eff_mask.unsqueeze(-1)
+    safe_s = torch.where(mask_3d, student_logits.float(), torch.zeros((), device=student_logits.device, dtype=torch.float32))
+    safe_t = torch.where(mask_3d, teacher_logits.detach().float(), torch.zeros((), device=student_logits.device, dtype=torch.float32))
+    safe_r = torch.where(mask_3d, ref_logits.detach().float(), torch.zeros((), device=student_logits.device, dtype=torch.float32))
+    log_ps = F.log_softmax(safe_s, dim=-1)
+    log_pt = F.log_softmax(safe_t, dim=-1)
+    log_pr = F.log_softmax(safe_r, dim=-1)
+    ps, pt, pr = log_ps.exp(), log_pt.exp(), log_pr.exp()
+
+    kl_teach_f = (pt * (log_pt - log_ps)).sum(dim=-1).clamp_min(0.0)
+    kl_teach_r = (ps * (log_ps - log_pt)).sum(dim=-1).clamp_min(0.0)
+    kl_ref = (pr * (log_pr - log_ps)).sum(dim=-1).clamp_min(0.0)
+
+    top_idx = log_pt.argmax(dim=-1, keepdim=True)
+    sod_w = compute_sod_stepwise_weights(
+        log_ps.gather(-1, top_idx).squeeze(-1),
+        log_pr.gather(-1, top_idx).squeeze(-1),
+        clip_max=sod_clip_max,
+    )
+    af_w = compute_af_opd_focal_weights(
+        log_pt.gather(-1, top_idx).squeeze(-1),
+        log_ps.gather(-1, top_idx).squeeze(-1),
+        gamma=af_gamma,
+    )
+    comb_w = (sod_w * af_w).clamp(min=0.1, max=float(sod_clip_max) * 2.0)
+
+    with torch.no_grad():
+        h_t = -(pt * log_pt).sum(dim=-1)
+        rel_raw = torch.exp(-h_t / max(1e-3, float(entropy_reliability_temp))).clamp(min=0.05, max=1.0)
+        # Keep reliability prefix monotone non-increasing across active positions only
+        rel_input = torch.where(eff_mask, rel_raw, torch.ones_like(rel_raw))
+        rel_prefix = torch.cummin(rel_input, dim=-1).values
+
+    pass_b = verified_pass_mask.to(device=student_logits.device, dtype=torch.bool).reshape(student_logits.shape[0], 1)
+    og_tok = torch.where(pass_b, comb_w * kl_teach_f, rel_prefix * kl_teach_r)
+    denom = eff_mask.float().sum().clamp_min(1.0)
+    main_loss = ((og_tok + float(kl_beta) * kl_ref) * eff_mask.float()).sum() / denom
+
+    bidir_loss, bidir_m = compute_symmetric_topk_tail_bidir_kl_loss(
+        student_logits,
+        teacher_logits,
+        obs_token_mask,
+        active_token_mask=active_token_mask,
+        top_k=top_k,
+        decision_token_ids=special_token_ids,
+        exclusive_all_fail_mask=exclusive_all_fail_mask,
+    )
+    scs_loss = compute_scs_opd_category_mass_loss(
+        safe_s, safe_t, special_token_ids, eff_mask=eff_mask, coef=scs_coef
+    )
+    stop_loss = (
+        compute_skipstop_distill_loss(safe_s, safe_t, int(eos_token_id), active_mask=eff_mask, tau=skipstop_tau, lam=0.0) * 0.1
+        if eos_token_id is not None
+        else torch.zeros((), device=student_logits.device, dtype=torch.float32)
+    )
+    total_loss = main_loss + float(bidir_coef) * bidir_loss + scs_loss + stop_loss
+    with torch.no_grad():
+        approx_kl = float(((kl_ref.detach() * eff_mask.float()).sum() / denom).item())
+        pass_m = (pass_b & eff_mask).float()
+        fail_m = ((~pass_b) & eff_mask).float()
+        mean_fkl_pass = float((kl_teach_f * pass_m).sum().item() / max(float(pass_m.sum().item()), 1.0))
+        mean_rkl_fail = float((kl_teach_r * fail_m).sum().item() / max(float(fail_m.sum().item()), 1.0))
+        mean_rel_fail = float((rel_prefix * fail_m).sum().item() / max(float(fail_m.sum().item()), 1.0))
+    return total_loss, {
+        "approx_kl": round(approx_kl, 6),
+        "active_tokens": int(eff_mask.sum().item()),
+        "pass_rows": int(pass_b.sum().item()),
+        "fail_rows": int((~pass_b).sum().item()),
+        "mean_fkl_pass": round(mean_fkl_pass, 6),
+        "mean_rkl_fail": round(mean_rkl_fail, 6),
+        "mean_rel_weight_fail": round(mean_rel_fail, 6),
+        "scs_loss": round(float(scs_loss.detach().item()), 6),
+        "skipstop_loss": round(float(stop_loss.detach().item()), 6),
+        **bidir_m,
+    }
+
+
+class TemporalDeltaSnapshotScheduler:
+    """Agentic-OPD temporal delta-snapshot failure-coverage scheduler (HCN + LAD).
+
+    Maintains Gen-0..Gen-k delta snapshot paths and per-task binary outcome history:
+      - HCN (Historical Coverage Normalization): assigns highest anti-forgetting weight to
+        tasks solved by earlier snapshots that regressed, then inverse-coverage ``1/c(t)``.
+      - LAD (Latest-Anchor Decay): picks the newest snapshot that solved each task as its
+        anti-forgetting anchor teacher and decays replay weight over stagnant snapshots.
+    """
+
+    def __init__(self, *, decay: float = 0.85, regression_boost: float = 2.0) -> None:
+        self.decay = max(0.1, min(1.0, float(decay)))
+        self.regression_boost = max(1.0, float(regression_boost))
+        self.snapshots: List[Dict[str, Any]] = []
+        self.task_history: Dict[str, Dict[int, bool]] = {}
+
+    def record_snapshot(
+        self,
+        *,
+        gen_index: int,
+        delta_path: str,
+        task_outcomes: Mapping[str, bool],
+        h_select_ppl: float,
+    ) -> None:
+        gi = int(gen_index)
+        self.snapshots.append({"gen_index": gi, "delta_path": str(delta_path), "h_select_ppl": float(h_select_ppl)})
+        for tid, ok in task_outcomes.items():
+            self.task_history.setdefault(str(tid), {})[gi] = bool(ok)
+
+    def build_schedule(self, *, top_k_replay: int = 16) -> Dict[str, Any]:
+        if not self.snapshots or not self.task_history:
+            return {"num_snapshots": len(self.snapshots), "num_tasks": 0, "regressed_tasks": [], "replay_items": []}
+        latest_gen = max(s["gen_index"] for s in self.snapshots)
+        snap_by_gen = {s["gen_index"]: s for s in self.snapshots}
+        scored: List[Dict[str, Any]] = []
+        regressed: List[str] = []
+        for tid, hist in sorted(self.task_history.items()):
+            solved_gens = sorted(g for g, ok in hist.items() if ok)
+            c_t = len(solved_gens)
+            latest_ok = bool(hist.get(latest_gen, False))
+            if c_t > 0 and not latest_ok:
+                regressed.append(tid)
+                anchor_gen = solved_gens[-1]
+                age = max(0, latest_gen - anchor_gen)
+                # HCN inverse coverage * regression boost * LAD recency decay
+                weight = (1.0 / float(c_t)) * self.regression_boost * (self.decay ** age)
+                reason = "anti_forgetting_regression"
+            elif c_t > 0:
+                anchor_gen = solved_gens[-1]
+                weight = (1.0 / float(c_t)) * 0.25
+                reason = "retained_low_weight"
+            else:
+                # Never solved: anchor to lowest H_select PPL historical snapshot
+                anchor_gen = min(self.snapshots, key=lambda s: float(s["h_select_ppl"]))["gen_index"]
+                weight = 1.0
+                reason = "unsolved_exploration"
+            scored.append({
+                "task_id": tid,
+                "solved_count": c_t,
+                "latest_solved": latest_ok,
+                "anchor_gen": int(anchor_gen),
+                "anchor_delta_path": snap_by_gen[anchor_gen]["delta_path"],
+                "hcn_lad_weight": round(float(weight), 6),
+                "reason": reason,
+            })
+        scored.sort(key=lambda r: (-float(r["hcn_lad_weight"]), r["task_id"]))
+        tot_w = sum(r["hcn_lad_weight"] for r in scored) or 1.0
+        for r in scored:
+            r["replay_prob"] = round(r["hcn_lad_weight"] / tot_w, 6)
+        return {
+            "num_snapshots": len(self.snapshots),
+            "latest_gen": int(latest_gen),
+            "num_tasks": len(scored),
+            "regressed_count": len(regressed),
+            "regressed_tasks": regressed[:32],
+            "replay_items": scored[: max(1, int(top_k_replay))],
+        }

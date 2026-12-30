@@ -50,15 +50,23 @@ if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
 from armstrong.cortex.eora_compensation import build_template_disjoint_tool_call_eval
 from armstrong.cortex.shlora_recovery import (
     QuiltMlpOverlay,
+    ShLoRAExpertsOverlay,
     accumulate_quilt_slot_bias_stats,
     allocate_laminar_singletons,
+    apply_prop2_shrinkage_to_shlora_deltas,
     attach_shlora_deltas_to_model,
+    build_decision_aware_topk_teacher_slice,
     collect_mixer_linear_specs,
+    collect_rmsnorm_specs,
     compute_exact_layer_reap_saliency,
+    compute_token_repetition_rate,
+    compute_topk_teacher_kl_with_support_metrics,
     extract_shlora_delta_state_dict,
+    fit_ridge_router_warmstart_delta,
     fit_shared_expert_ridge_down_delta,
     init_shlora_delta_bank,
     partition_experts_routing_balanced,
+    resolve_decision_entry_token_ids,
 )
 from armstrong.cortex.sub8b_merger import verify_exported_checkpoint_physical_budget
 from armstrong.cortex.substrate import CorticalSubstrate, SubstrateConfig
@@ -1070,9 +1078,13 @@ def evaluate_template_disjoint_closed_book_math(
     results = solver.solve_batch(items)
     correct = 0
     tool_calls_invoked = 0
+    rep_rates: List[float] = []
     with out_jsonl.open("w", encoding="utf-8") as fh:
         for item, res in zip(items, results):
             decoded = str(res["decoded_text"])
+            gen_ids = list(res.get("generated_ids") or [])
+            rep_r = compute_token_repetition_rate(gen_ids, ngram=4)
+            rep_rates.append(rep_r)
             if "<tool_call>" in decoded and "</tool_call>" in decoded:
                 tool_calls_invoked += 1
                 obs_val = execute_whitelisted_tool_call(decoded)
@@ -1092,7 +1104,8 @@ def evaluate_template_disjoint_closed_book_math(
                         "template_id": item["template_id"],
                         "target": item["target"],
                         "correct": ok,
-                        "emitted_tokens": len(res.get("generated_ids") or []),
+                        "emitted_tokens": len(gen_ids),
+                        "repetition_rate_4gram": rep_r,
                         "decoded_text": decoded,
                     },
                     ensure_ascii=False,
@@ -1106,11 +1119,133 @@ def evaluate_template_disjoint_closed_book_math(
         "correct": int(correct),
         "accuracy": round(correct / max(len(items), 1), 6),
         "tool_calls_invoked": int(tool_calls_invoked),
+        "mean_decode_repetition_rate": round(sum(rep_rates) / max(len(rep_rates), 1), 6),
         "warm_batched_tok_per_sec": round(warm_tps, 3),
         "total_emitted_tokens": int(solver.total_emitted),
         "gen_batch_size": int(batch_size),
         "max_new_tokens": int(max_new_tokens),
     }
+
+
+def persist_best_sub8b_checkpoint_dual_backup(
+    *,
+    gen0_dir: Path,
+    s4_fired: bool,
+    promoted_generation: str,
+    push_hf_private: bool,
+    hf_repo_id: str,
+    hf_token_file: str,
+    local_backup_dir: str = "~/armstrong_recovery/checkpoints/armstrong-qwen3.6-sub8b",
+    max_private_hf_bytes_decimal: int = 100_000_000_000,
+    min_local_free_bytes_decimal: int = 15_000_000_000,
+    expected_base_sha256: Optional[Mapping[str, str]] = None,
+    hf_api_override: Any = None,
+    is_smoke: bool = False,
+) -> Dict[str, Any]:
+    """Unconditionally persists verified `<8.0B` checkpoint for v1.3.0 Open-Book continuity.
+
+    - Whether S4 passes or logs ``S4_FIRED_CLOSED_BOOK_TRIVIA_EXCISED``, validates header budget
+      (``< 8.0B`` params, ``<= 5.50 GB`` decimal) and 0-byte base/ghost shard drift.
+    - Private HF upload overwrites superseded files inside ``hf_repo_id`` so total ``beyblado5``
+      private storage stays strictly ``< 100.0 GB`` decimal.
+    - Mirrors a local backup via ``rsync`` (or atomic tree copy) when local free disk >= 15 GB decimal.
+    """
+    import subprocess as _sp
+
+    ckpt = Path(gen0_dir)
+    s4_tag = "S4_FIRED_CLOSED_BOOK_TRIVIA_EXCISED" if s4_fired else "S4_PASSED"
+    phys = verify_exported_checkpoint_physical_budget(ckpt)
+    total_dir_bytes = sum(int(p.stat().st_size) for p in ckpt.rglob("*") if p.is_file())
+    if not phys["passed"] or total_dir_bytes > 5_500_000_000:
+        raise RuntimeError(f"Open-Book persistence refused (budget failed): params={phys.get('total_logical_params_b')}B dir={total_dir_bytes/1e9:.4f}GB")
+    if expected_base_sha256 is not None:
+        cur_hashes = _hash_frozen_shards(ckpt)
+        if dict(cur_hashes) != dict(expected_base_sha256):
+            raise RuntimeError("Open-Book persistence refused: base/ghost shard SHA-256 drift detected.")
+
+    res: Dict[str, Any] = {
+        "schema": "armstrong_open_book_persistence_v1",
+        "s4_tag": s4_tag,
+        "promoted_generation": str(promoted_generation),
+        "total_dir_bytes_decimal": int(total_dir_bytes),
+        "actual_param_count": int(phys["total_logical_params"]),
+        "uploaded": False,
+        "local_backup": {"status": "skipped"},
+    }
+
+    if push_hf_private and not is_smoke:
+        if hf_api_override is None:
+            from huggingface_hub import HfApi
+
+            spec07 = importlib.util.spec_from_file_location("armstrong_s07", str(_REPO_ROOT / "scripts/07_push_hf_checkpoint.py"))
+            assert spec07 is not None and spec07.loader is not None
+            s07_mod = importlib.util.module_from_spec(spec07)
+            spec07.loader.exec_module(s07_mod)
+            s07_mod.validate_checkpoint_dir(ckpt)
+            s07_mod.verify_health_report_for_publish(ckpt)
+            hf_tok = Path(hf_token_file).read_text(encoding="utf-8").strip()
+            api = HfApi(token=hf_tok)
+        else:
+            api = hf_api_override
+
+        used_bytes = 0
+        existing_repo_bytes = 0
+        for m_info in api.list_models(author="beyblado5", full=True):
+            if getattr(m_info, "private", False):
+                try:
+                    info_full = api.model_info(m_info.id, files_metadata=True)
+                    sz = sum(int(getattr(s, "size", 0) or 0) for s in (info_full.siblings or []))
+                except Exception:
+                    sz = 0
+                used_bytes += sz
+                if str(m_info.id) == str(hf_repo_id):
+                    existing_repo_bytes = sz
+        projected_bytes = (used_bytes - existing_repo_bytes) + total_dir_bytes
+        if projected_bytes >= int(max_private_hf_bytes_decimal):
+            raise RuntimeError(
+                f"HF private storage quota exceeded: projected={projected_bytes/1e9:.4f}GB >= {max_private_hf_bytes_decimal/1e9:.1f}GB"
+            )
+        api.create_repo(repo_id=str(hf_repo_id), repo_type="model", private=True, exist_ok=True)
+        info_check = api.model_info(str(hf_repo_id))
+        if not bool(getattr(info_check, "private", False)):
+            raise RuntimeError(f"Refusing upload to non-private repo {hf_repo_id}")
+        commit_info = api.upload_folder(
+            folder_path=str(ckpt),
+            repo_id=str(hf_repo_id),
+            repo_type="model",
+            delete_patterns="*",
+            commit_message=f"v1.2.0d Open-Book continuity ({s4_tag}, promoted={promoted_generation}, <8.0B verified)",
+        )
+        res.update({
+            "uploaded": True,
+            "repo_id": str(hf_repo_id),
+            "private": True,
+            "used_bytes_before": int(used_bytes),
+            "existing_repo_bytes_replaced": int(existing_repo_bytes),
+            "projected_total_private_gb_decimal": round(projected_bytes / 1e9, 4),
+            "commit_url": str(getattr(commit_info, "commit_url", "")),
+        })
+
+    if local_backup_dir and not is_smoke:
+        b_dst = Path(local_backup_dir).expanduser()
+        probe_parent = b_dst.parent
+        while not probe_parent.exists() and probe_parent != probe_parent.parent:
+            probe_parent = probe_parent.parent
+        free_b = int(shutil.disk_usage(probe_parent).free)
+        if free_b >= int(min_local_free_bytes_decimal):
+            b_dst.mkdir(parents=True, exist_ok=True)
+            if shutil.which("rsync") is not None:
+                proc = _sp.run(["rsync", "-a", "--delete", f"{ckpt}/", f"{b_dst}/"], capture_output=True, text=True, check=False, timeout=600)
+                if proc.returncode != 0:
+                    res["local_backup"] = {"status": "failed", "returncode": proc.returncode, "stderr": proc.stderr[:200]}
+                else:
+                    res["local_backup"] = {"status": "ok_rsync", "path": str(b_dst), "free_bytes_before": free_b}
+            else:
+                shutil.copytree(ckpt, b_dst, dirs_exist_ok=True)
+                res["local_backup"] = {"status": "ok_copytree", "path": str(b_dst), "free_bytes_before": free_b}
+        else:
+            res["local_backup"] = {"status": "skipped_low_disk", "path": str(b_dst), "free_bytes": free_b, "required_bytes": int(min_local_free_bytes_decimal)}
+    return res
 
 
 evaluate_unseen_template_tool_call_math = evaluate_template_disjoint_closed_book_math
@@ -1322,6 +1457,8 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     layer_num_experts: Dict[str, int] = {}
     shlora_group_assignments: Dict[int, torch.Tensor] = {}
     ridge_stats: Dict[str, Any] = {}
+    router_warmstart_deltas: Dict[int, torch.Tensor] = {}
+    router_warmstart_stats: Dict[str, Any] = {}
     singleton_int4_cache: Dict[int, Dict[str, Any]] = {}
     quilt_layers_meta: Dict[str, List[int]] = {}
 
@@ -1378,6 +1515,18 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 se.down_proj.weight.data.add_(d_se.to(device=se.down_proj.weight.device, dtype=se.down_proj.weight.dtype))
                 ridge_stats[str(l_idx)] = r_info
+
+        # Step-0 closed-form FP64 ridge warm-start for pruned router gates (stored in model-deltas-*, zero base drift!)
+        if bool(args.step0_joint_recovery) and calib_x_chunks[l_idx]:
+            x_rt = torch.cat(calib_x_chunks[l_idx], dim=0).to(device=device, dtype=dtype)
+            d_rt, rt_info = fit_ridge_router_warmstart_delta(
+                x_in=x_rt,
+                full_gate_w=ghost_bank[f"layer_{l_idx}.full_router_weight"].to(device=device, dtype=dtype),
+                surviving_ids=surv_orig,
+                base_gate_w=layer.mlp.gate.weight.data[torch.tensor(top_local, dtype=torch.long, device=layer.mlp.gate.weight.device)],
+            )
+            router_warmstart_deltas[l_idx] = d_rt.cpu()
+            router_warmstart_stats[str(l_idx)] = rt_info
 
         # Slice layer to untouched singletons (zero destructive merging!)
         idx_loc = torch.tensor(top_local, dtype=torch.long, device=layer.mlp.gate.weight.device)
@@ -1499,6 +1648,9 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
     print(f"[6b] step4_packed_no_deltas H_select PPL={step4_res['perplexity']} KL={step4_res['mean_kl_vs_parent']}", flush=True)
 
     mixer_specs = collect_mixer_linear_specs(layers)
+    rmsnorm_specs = collect_rmsnorm_specs(layers)
+    use_joint_step0 = bool(args.step0_joint_recovery)
+    quilt_layer_ids_sorted = sorted(int(k) for k in quilt_layers_meta.keys())
     delta_sd = init_shlora_delta_bank(
         num_layers=num_layers,
         layer_expert_counts={int(k): int(v) for k, v in layer_num_experts.items()},
@@ -1507,11 +1659,22 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         moe_intermediate=moe_inter,
         shared_intermediate=shared_inter,
         rung=1,
-        shlora_rank=2 if is_smoke else 64,
+        shlora_rank=(4 if is_smoke else 128) if use_joint_step0 else (2 if is_smoke else 64),
         shared_rank=2 if is_smoke else 128,
         router_rank=2 if is_smoke else 64,
+        mixer_specs=mixer_specs if use_joint_step0 else None,
+        mixer_rank=(2 if is_smoke else 128) if use_joint_step0 else 0,
+        joint_step0=use_joint_step0,
+        rmsnorm_specs=rmsnorm_specs if use_joint_step0 else None,
+        quilt_layer_ids=quilt_layer_ids_sorted if use_joint_step0 else None,
+        tilted_rank=2 if is_smoke else 4,
         seed=1969,
     )
+    if use_joint_step0:
+        for l_idx, d_rt in router_warmstart_deltas.items():
+            rk = f"layers.{l_idx}.router.row_kd_delta_a"
+            if rk in delta_sd and tuple(delta_sd[rk].shape) == tuple(d_rt.shape):
+                delta_sd[rk] = d_rt.to(dtype=torch.bfloat16).cpu().contiguous()
     hselect_steps["step5_packed_with_bf16_deltas"] = dict(step4_res)
 
     del parent_h_list, singleton_int4_cache
@@ -1626,6 +1789,8 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         "active_rung": 1,
         "mtp_retained_experts": int(args.mtp_retained_experts),
         "shared_expert_ridge_stats": ridge_stats,
+        "router_warmstart_stats": router_warmstart_stats,
+        "step0_joint_recovery": bool(use_joint_step0),
         "quilt_layers": quilt_layers_meta,
         "use_optep_saliency": bool(use_optep),
         "use_quilt_bias": bool(use_quilt),
@@ -1706,6 +1871,14 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         eos_id = getattr(tok_r, "eos_token_id", None)
         eos_id_outer = eos_id
         floor_batch = build_floor_crossing_tool_sft_batch(num_tool_traces=20, abstention_ratio=float(args.abstention_ratio), seed=1969)
+        wake_sft_rows: List[Dict[str, Any]] = []
+        if not is_smoke and (_REPO_ROOT / "data/clean_v110/wake.jsonl").is_file():
+            for wr in s34.load_jsonl(_REPO_ROOT / "data/clean_v110/wake.jsonl")[:24]:
+                wt = str(wr.get("prompt") or wr.get("raw_text") or "").strip()
+                if wt:
+                    wake_sft_rows.append({"kind": "wake_calib", "tools_used": [], "prompt": wt, "text": wt})
+        elif is_smoke:
+            wake_sft_rows = [{"kind": "wake_calib", "tools_used": [], "prompt": f"Wake {i}", "text": f"Wake calibration {i}."} for i in range(4)]
         qs_qe_batch = (
             build_qs_qe_selective_memory_batch(
                 num_samples=20, qs_ratio=float(args.qs_ratio), distractor_chars=256 if is_smoke else 1600, seed=1969
@@ -1721,7 +1894,11 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
             if bool(args.use_opsdm_memory)
             else ""
         )
-        mix_pool = list(floor_batch) + list(qs_qe_batch)
+        mix_pool = list(floor_batch) + list(wake_sft_rows) + list(qs_qe_batch)
+        decision_ids = resolve_decision_entry_token_ids(tok_r)
+        for mod in sub_r.model.modules():
+            if isinstance(mod, ShLoRAExpertsOverlay):
+                mod.reset_group_token_counts()
         sub_r.model.train()
         losses: List[float] = []
         chunk_sz = max(16, int(args.lm_head_chunk_size))
@@ -1730,6 +1907,9 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         floor_gpu_steps = 0
         floor_w = max(0.0, float(args.floor_batch_weight))
         floor_obs_max_grad = 0.0
+        topk_outside_masses: List[float] = []
+        topk_mass_drifts: List[float] = []
+        dec_appended_total = 0
         for step_i in range(max(1, int(n_steps))):
             opt.zero_grad(set_to_none=True)
             f_start = (step_i * f_stride) % len(mix_pool)
@@ -1749,10 +1929,15 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
                     s_lg = F.linear(sh_s[k0:k1].to(lm_w.dtype), lm_w).float()
                     with torch.no_grad():
                         p_lg = F.linear(sh_p[k0:k1], p_lm_dev).float()
-                        p_prob = F.softmax(p_lg, dim=-1).clamp_min(1e-12)
-                        p_logp = F.log_softmax(p_lg, dim=-1)
+                        t_slice = build_decision_aware_topk_teacher_slice(
+                            p_lg, top_k=int(args.teacher_topk_k), decision_token_ids=decision_ids
+                        )
                     ce_c = F.cross_entropy(s_lg, sh_y[k0:k1], reduction="sum")
-                    kl_c = (p_prob * (p_logp - F.log_softmax(s_lg, dim=-1))).sum()
+                    kl_mean_c, tk_m = compute_topk_teacher_kl_with_support_metrics(s_lg, t_slice)
+                    topk_outside_masses.append(tk_m["outside_topk_support_mass_mean"])
+                    topk_mass_drifts.append(tk_m["outside_topk_mass_drift"])
+                    dec_appended_total += int(tk_m["decision_tokens_appended"])
+                    kl_c = kl_mean_c * float(k1 - k0)
                     c_term = (0.7 * kl_c + 0.3 * ce_c) / float(max(n_tok, 1))
                     if eos_id is not None:
                         am_c = torch.ones((s_lg.shape[0],), dtype=torch.bool, device=device)
@@ -1792,11 +1977,28 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
             torch.nn.utils.clip_grad_norm_(list(d_params.values()), 1.0)
             opt.step()
             losses.append(float(loss.item()))
+        layer_grp_counts: Dict[int, List[float]] = {}
+        for l_idx_c, layer_c in enumerate(sub_r.model.model.layers if hasattr(sub_r.model, "model") and hasattr(sub_r.model.model, "layers") else _s34()._get_text_backbone_and_layers(sub_r.model)[1]):
+            ex_m = getattr(layer_c.mlp, "experts", None)
+            if isinstance(ex_m, ShLoRAExpertsOverlay):
+                layer_grp_counts[l_idx_c] = ex_m.group_token_counts.detach().cpu().tolist()
+        shrink_applied = (
+            apply_prop2_shrinkage_to_shlora_deltas(d_params, layer_grp_counts, kappa=float(args.shlora_shrinkage_kappa))
+            if (use_joint_step0 and layer_grp_counts)
+            else {}
+        )
         stage1b_report["floor_batch_gpu_steps"] = int(stage1b_report.get("floor_batch_gpu_steps", 0)) + floor_gpu_steps
         stage1b_report["floor_batch_rows"] = len(floor_batch)
+        stage1b_report["wake_calib_rows"] = len(wake_sft_rows)
         stage1b_report["qs_qe_memory_rows"] = len(qs_qe_batch)
         stage1b_report["opsdm_enabled"] = bool(args.use_opsdm_memory)
         stage1b_report["floor_batch_obs_max_abs_grad"] = float(floor_obs_max_grad)
+        stage1b_report["step0_joint_recovery"] = bool(use_joint_step0)
+        stage1b_report["decision_entry_token_ids_count"] = len(decision_ids)
+        stage1b_report["decision_tokens_appended_total"] = int(dec_appended_total)
+        stage1b_report["outside_topk_support_mass_mean"] = round(sum(topk_outside_masses) / max(len(topk_outside_masses), 1), 6) if topk_outside_masses else 0.0
+        stage1b_report["outside_topk_mass_drift"] = round(sum(topk_mass_drifts) / max(len(topk_mass_drifts), 1), 6) if topk_mass_drifts else 0.0
+        stage1b_report["prop2_shrinkage_layers"] = len(shrink_applied)
         save_file(extract_shlora_delta_state_dict(d_params), str(gen0_dir / delta_sname))
         sub_r.model.eval()
         hs_res, _, _ = evaluate_model_ppl_and_kl_gpu(
@@ -1961,51 +2163,21 @@ def run_build_and_verify_gen0(args: argparse.Namespace) -> Dict[str, Any]:
         )
         _write_checkpoint_health_report(gen0_dir, initial_loss=s1b_init_loss, final_loss=s1b_final_loss)
 
-    # Optional private HF upload gated strictly on S4 passing + scripts/07 publish gate + < 100.0 GB decimal quota
-    hf_upload_res: Dict[str, Any] = {"uploaded": False}
-    if bool(args.push_hf_private) and not is_smoke and not s4_fired:
-        from huggingface_hub import HfApi
-
-        spec07 = importlib.util.spec_from_file_location("armstrong_s07", str(_REPO_ROOT / "scripts/07_push_hf_checkpoint.py"))
-        assert spec07 is not None and spec07.loader is not None
-        s07_mod = importlib.util.module_from_spec(spec07)
-        spec07.loader.exec_module(s07_mod)
-        s07_mod.validate_checkpoint_dir(gen0_dir)
-        s07_mod.verify_health_report_for_publish(gen0_dir)
-
-        hf_tok = Path(args.hf_token_file).read_text(encoding="utf-8").strip()
-        api = HfApi(token=hf_tok)
-        used_bytes = 0
-        for m_info in api.list_models(author="beyblado5", full=True):
-            if getattr(m_info, "private", False):
-                try:
-                    info_full = api.model_info(m_info.id, files_metadata=True)
-                    used_bytes += sum(int(getattr(s, "size", 0) or 0) for s in (info_full.siblings or []))
-                except Exception:
-                    pass
-        if used_bytes + total_dir_bytes >= 100_000_000_000:
-            raise RuntimeError(
-                f"HF private storage quota exceeded: used={used_bytes/1e9:.4f}GB + gen0={total_dir_bytes/1e9:.4f}GB >= 100.0 GB"
-            )
-        repo_id = str(args.hf_repo_id)
-        api.create_repo(repo_id=repo_id, repo_type="model", private=True, exist_ok=True)
-        info_check = api.model_info(repo_id)
-        assert bool(getattr(info_check, "private", False)), f"Refusing upload to non-private repo {repo_id}"
-        commit_info = api.upload_folder(
-            folder_path=str(gen0_dir),
-            repo_id=repo_id,
-            repo_type="model",
-            commit_message="v1.1.2b: Gen-0 v2 <8.0B untouched-singleton INT4 + 2-rung ShLoRA checkpoint",
-        )
-        hf_upload_res = {
-            "uploaded": True,
-            "repo_id": repo_id,
-            "private": True,
-            "used_bytes_before": int(used_bytes),
-            "gen0_bytes": int(total_dir_bytes),
-            "projected_total_private_gb_decimal": round((used_bytes + total_dir_bytes) / 1e9, 4),
-            "commit_url": str(getattr(commit_info, "commit_url", "")),
-        }
+    # Open-Book continuity persistence: whether S4 passes OR fires S4_FIRED_CLOSED_BOOK_TRIVIA_EXCISED,
+    # persist the best cold-reloaded <8.0B checkpoint privately (overwriting superseded files < 100.0 GB decimal)
+    # + local rsync backup (>= 15 GB free disk). Sealed VAULT_V2-B remains strictly locked when s4_fired=True!
+    promoted_lbl = str((stage2_rsi_scoreboard or {}).get("promoted_generation") or "Gen-0 v3")
+    hf_upload_res: Dict[str, Any] = persist_best_sub8b_checkpoint_dual_backup(
+        gen0_dir=gen0_dir,
+        s4_fired=s4_fired,
+        promoted_generation=promoted_lbl,
+        push_hf_private=bool(args.push_hf_private),
+        hf_repo_id=str(args.hf_repo_id),
+        hf_token_file=str(args.hf_token_file),
+        local_backup_dir=str(args.local_backup_dir),
+        expected_base_sha256=pre_st1b_hashes,
+        is_smoke=is_smoke,
+    )
 
     summary = {
         "schema": "armstrong_phase6b_gen0_build_v2",
@@ -2758,6 +2930,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--use-more-r2", action="store_true")
     ap.add_argument("--routed-bits", type=int, choices=(3, 4), default=4)
     ap.add_argument("--shlora-shrinkage-kappa", type=float, default=32.0)
+    ap.add_argument("--step0-joint-recovery", action="store_true", default=False)
+    ap.add_argument("--teacher-topk-k", type=int, default=64)
+    ap.add_argument("--local-backup-dir", default="~/armstrong_recovery/checkpoints/armstrong-qwen3.6-sub8b")
     ap.add_argument("--enable-thinking", action="store_true", default=False)
     ap.add_argument("--purge-parent-cache", action="store_true")
     ap.add_argument("--push-hf-private", action="store_true")

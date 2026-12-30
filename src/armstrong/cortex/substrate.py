@@ -267,12 +267,19 @@ def select_preact_best_of_k_candidates(
             probe_safety = 1.0 - risk_prob
         else:
             probe_safety = 0.5
-        # Total score strictly prioritizes non-empty valid syntax then lower probe risk
-        total_score = (1.0 if syntax_ok else 0.0) + probe_safety
+        # Total score strictly prioritizes non-empty valid syntax then lower probe risk minus repetition loop penalty
+        g_ids = cand.get("g_ids")
+        rep_pen = 0.0
+        if isinstance(g_ids, (list, tuple)) and len(g_ids) >= 5:
+            from armstrong.cortex.shlora_recovery import compute_token_repetition_rate
+
+            rep_pen = 0.5 * compute_token_repetition_rate([int(x) for x in g_ids], ngram=4)
+        total_score = (1.0 if syntax_ok else 0.0) + probe_safety - rep_pen
         scored.append({
             "index": idx,
             "syntax_ok": syntax_ok,
             "probe_safety": round(probe_safety, 6),
+            "repetition_penalty": round(rep_pen, 6),
             "total_score": round(total_score, 6),
         })
 
