@@ -54,6 +54,7 @@ from armstrong.cerebellum.mcp_hot_registry import (
     fold_workspace_evidence,
     parse_and_route_typed_tool_call,
 )
+from armstrong.cortex.sub8b_merger import verify_exported_checkpoint_physical_budget
 from armstrong.cortex.substrate import select_preact_best_of_k_candidates
 from armstrong.integrity.anti_regression_gates import (
     extract_strict_model_final_text,
@@ -64,6 +65,7 @@ from armstrong.integrity.anti_regression_gates import (
 from armstrong.memory.hipporag_graph import HippoRagMemory
 from armstrong.rsi.ring0_evaluator import grade_vault_item
 from armstrong.training.tree_grpo_loss import (
+    build_brain_v1_obs_mask,
     build_compact_episodic_memory_summary,
     build_qs_qe_selective_memory_batch,
     compute_opsdm_distill_loss,
@@ -551,26 +553,37 @@ def evaluate_arm_on_frontier_suites(
                 gen_batch_size=gen_batch_size,
             )
         else:
-            k_runs: List[List[Dict[str, Any]]] = []
-            for k_idx in range(int(best_of_k)):
-                temp = 0.0 if k_idx == 0 else 0.35
-                k_runs.append(
-                    _run_batched_open_book_loops(
-                        batch_generate_fn,
-                        prompts=prompts,
-                        registry=registry,
-                        contracts=contracts,
-                        max_turns=max_turns,
-                        max_new_tokens_per_turn=max_new_tokens_per_turn,
-                        temperature=temp,
-                        gen_batch_size=gen_batch_size,
-                    )
-                )
+            # Tensor-batched PREACT Best-of-K: greedy k=0 batch + single expanded batch for k=1..K-1
+            k_val = int(best_of_k)
+            greedy_runs = _run_batched_open_book_loops(
+                batch_generate_fn,
+                prompts=prompts,
+                registry=registry,
+                contracts=contracts,
+                max_turns=max_turns,
+                max_new_tokens_per_turn=max_new_tokens_per_turn,
+                temperature=0.0,
+                gen_batch_size=gen_batch_size,
+            )
+            n_sample = k_val - 1
+            expanded_prompts = [p for p in prompts for _ in range(n_sample)]
+            sampled_runs = _run_batched_open_book_loops(
+                batch_generate_fn,
+                prompts=expanded_prompts,
+                registry=registry,
+                contracts=contracts,
+                max_turns=max_turns,
+                max_new_tokens_per_turn=max_new_tokens_per_turn,
+                temperature=0.35,
+                gen_batch_size=max(int(gen_batch_size), int(gen_batch_size) * n_sample),
+            )
             chosen_list = []
             for item_i in range(len(flat_eval)):
+                item_runs = [greedy_runs[item_i]] + sampled_runs[
+                    item_i * n_sample : (item_i + 1) * n_sample
+                ]
                 cands = []
-                for k_idx in range(int(best_of_k)):
-                    r_k = k_runs[k_idx][item_i]
+                for r_k in item_runs:
                     has_fa = bool(_FINAL_ANSWER_RE.search(r_k["extracted_answer"]))
                     risk_score = (0.0 if r_k["tool_verified_ok"] else 1.5) + (0.0 if has_fa else 1.0)
                     cands.append({
@@ -581,7 +594,7 @@ def evaluate_arm_on_frontier_suites(
                     })
                 sel = select_preact_best_of_k_candidates(
                     cands,
-                    best_of_k=int(best_of_k),
+                    best_of_k=k_val,
                     linear_probe_weights=[1.0],
                 )
                 chosen_list.append(sel["selected"]["_run"])
@@ -700,6 +713,74 @@ def evaluate_arm_on_frontier_suites(
 # Stage 1: v1.3.0 64K Selective-GDN (30%/70% QS/QE) + OPSDM Delta Refinement
 # ---------------------------------------------------------------------------
 
+
+def fit_qs_qe_text_to_max_seq_len(
+    raw_txt: str,
+    tokenizer: Any,
+    max_seq_len: int,
+    *,
+    reserve_non_obs_tokens: int = 64,
+) -> str:
+    """Trims ONLY distractor filler inside `<obs>...</obs>` so `</obs>` and `FINAL_ANSWER` never truncate."""
+    m = re.search(r"<obs>(.*?)</obs>", raw_txt, flags=re.DOTALL)
+    if m is None:
+        return raw_txt
+    ids_full = tokenizer.encode(raw_txt, add_special_tokens=False)
+    if len(ids_full) <= int(max_seq_len):
+        return raw_txt
+    prefix = raw_txt[: m.start()]
+    inner = m.group(1)
+    suffix = raw_txt[m.end() :]
+    overhead_ids = tokenizer.encode(f"{prefix}<obs></obs>{suffix}", add_special_tokens=False)
+    budget_toks = max(16, int(max_seq_len) - len(overhead_ids) - 4)
+    # Keep the needle (centered around RECORD[...]) plus surrounding distractor context within budget
+    rec_m = re.search(r"RECORD\[[^\]]+\]\s*=\s*\d+\.?", inner)
+    approx_chars = max(64, budget_toks * 3)
+    if rec_m is not None:
+        half = max(32, (approx_chars - len(rec_m.group(0))) // 2)
+        c_start = max(0, rec_m.start() - half)
+        c_end = min(len(inner), rec_m.end() + half)
+        trimmed_inner = inner[c_start:c_end]
+    else:
+        trimmed_inner = inner[:approx_chars]
+    candidate = f"{prefix}<obs>{trimmed_inner}</obs>{suffix}"
+    # Iteratively shrink distractor filler if BPE token count still exceeds max_seq_len
+    while len(tokenizer.encode(candidate, add_special_tokens=False)) > int(max_seq_len) and len(trimmed_inner) > 48:
+        if rec_m is not None:
+            r2 = re.search(r"RECORD\[[^\]]+\]\s*=\s*\d+\.?", trimmed_inner)
+            if r2 is not None:
+                cut = max(16, len(trimmed_inner) // 6)
+                new_start = min(r2.start(), cut)
+                new_end = max(r2.end(), len(trimmed_inner) - cut)
+                if new_start == 0 and new_end == len(trimmed_inner):
+                    break
+                trimmed_inner = trimmed_inner[new_start:new_end]
+            else:
+                trimmed_inner = trimmed_inner[: max(48, (len(trimmed_inner) * 3) // 4)]
+        else:
+            trimmed_inner = trimmed_inner[: max(48, (len(trimmed_inner) * 3) // 4)]
+        candidate = f"{prefix}<obs>{trimmed_inner}</obs>{suffix}"
+    return candidate
+
+
+def decide_stage01_promotion(
+    *,
+    obs_max_abs_grad: float,
+    approx_kl: float,
+    h_select_ppl_before: float,
+    h_select_ppl_after: float,
+    max_kl: float = 0.05,
+) -> Tuple[bool, Optional[str]]:
+    """Strict Stage-01 promotion gate using ONLY H_select (never H_test): requires ppl_after <= ppl_before."""
+    if float(obs_max_abs_grad) > 0.0:
+        return False, f"obs_max_abs_grad_nonzero:{obs_max_abs_grad}"
+    if float(approx_kl) > float(max_kl):
+        return False, f"approx_kl_exceeded:{approx_kl}>{max_kl}"
+    if float(h_select_ppl_after) > float(h_select_ppl_before):
+        return False, f"h_select_ppl_degraded:{h_select_ppl_after:.6f}>{h_select_ppl_before:.6f}"
+    return True, None
+
+
 def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
     """Refines ONLY `model-deltas-00001-of-00001.safetensors` with 30%/70% QS/QE + OPSDM."""
     out_dir = Path(args.output_dir)
@@ -720,6 +801,8 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
         loss.backward()
         obs_grad = float(s_log.grad[om == 0].abs().max().item()) if s_log.grad is not None else -1.0
         assert obs_grad == 0.0
+        loss_val = round(float(loss.item()), 5)
+        assert loss_val > 0.0
         rep = {
             "schema": "armstrong_v130_refine_v1",
             "timestamp_utc": utc_now_iso(),
@@ -731,9 +814,11 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
             "qe_rows": sum(1 for r in qs_batch if r["position"] == "qe"),
             "opsdm_summary_tokens": mem["estimated_tokens"],
             "obs_max_abs_grad": obs_grad,
+            "h_test_read_in_stage01": False,
             "base_shards_zero_bytes_changed": True,
             "promoted": True,
             "rolled_back_on_disk": False,
+            "loss_curve_first_last": [loss_val, loss_val],
         }
         validate_evidence_record(rep)
         atomic_write_json(out_dir / "v130_refine_summary.json", rep)
@@ -751,16 +836,18 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
     delta_path = dst_dir / "model-deltas-00001-of-00001.safetensors"
     delta_backup_bytes = delta_path.read_bytes()
 
+    # Compute actual_param_count strictly from .safetensors headers (7,308,218,384 for Gen-0 v3)
+    phys_budget = verify_exported_checkpoint_physical_budget(dst_dir)
+    actual_params = int(phys_budget["total_logical_params"])
+
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
     sub, tok, _ = s35.cold_reload_gen0_sub8b(dst_dir, device=device, dtype=dtype, trainable_deltas=True)
-    actual_params = int(sum(p.numel() for p in sub.model.parameters()))
 
+    # Strictly use H_select ONLY for Stage-01 evaluation & promotion decisions (NEVER read H_test!)
     clean_root = _REPO_ROOT / "data/clean_v110"
     h_select_rows = s34.load_jsonl(clean_root / "h_select.jsonl")[:256]
-    h_test_rows = s34.load_jsonl(clean_root / "h_test.jsonl")[:256]
     h_select_texts = [s35.extract_perplexity_sequence_text(r) for r in h_select_rows]
-    h_test_texts = [s35.extract_perplexity_sequence_text(r) for r in h_test_rows]
 
     # Measure baseline v1.2.0b H_select PPL and reference logits on 16 anchor sequences for exact unclamped approx_kl
     ppl_before_d, _, _ = s35.evaluate_model_ppl_and_kl_gpu(
@@ -796,46 +883,20 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
     trainable_params = [p for p in sub.model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(trainable_params, lr=float(args.refine_lr), weight_decay=0.01)
 
-    obs_start_id = tok.encode("<obs>", add_special_tokens=False)
-    obs_end_id = tok.encode("</obs>", add_special_tokens=False)
-
-    def _build_obs_mask(input_ids_1d: List[int]) -> List[int]:
-        mask = [1] * len(input_ids_1d)
-        inside = False
-        n = len(input_ids_1d)
-        i = 0
-        while i < n:
-            if obs_start_id and input_ids_1d[i : i + len(obs_start_id)] == obs_start_id:
-                inside = True
-                for j in range(i, min(n, i + len(obs_start_id))):
-                    mask[j] = 0
-                i += len(obs_start_id)
-                continue
-            if obs_end_id and input_ids_1d[i : i + len(obs_end_id)] == obs_end_id:
-                for j in range(i, min(n, i + len(obs_end_id))):
-                    mask[j] = 0
-                inside = False
-                i += len(obs_end_id)
-                continue
-            if inside:
-                mask[i] = 0
-            i += 1
-        return mask
-
     sub.model.train()
     obs_max_abs_grad = 0.0
     step_losses: List[float] = []
+    active_tokens_per_step: List[int] = []
     n_steps = max(1, int(args.refine_steps))
 
     for step in range(n_steps):
         row = qs_qe_rows[step % len(qs_qe_rows)]
-        raw_txt = str(row["text"])
+        raw_txt = fit_qs_qe_text_to_max_seq_len(str(row["text"]), tok, int(args.max_seq_len))
         student_enc = tok(raw_txt, return_tensors="pt", truncation=True, max_length=int(args.max_seq_len)).to(device)
-        teacher_enc = tok(f"{mem_prefix}\n{raw_txt}", return_tensors="pt", truncation=True, max_length=int(args.max_seq_len)).to(device)
+        teacher_txt = f"{mem_prefix}\n{raw_txt}"
+        teacher_enc = tok(teacher_txt, return_tensors="pt", truncation=True, max_length=int(args.max_seq_len) + 384).to(device)
 
-        ids_list = student_enc["input_ids"][0].tolist()
-        om_list = _build_obs_mask(ids_list)
-        obs_mask = torch.tensor([om_list], dtype=torch.long, device=device)
+        obs_mask = build_brain_v1_obs_mask([raw_txt], student_enc["input_ids"], tokenizer=tok, device=device)
 
         opt.zero_grad(set_to_none=True)
         s_out = sub.model(input_ids=student_enc["input_ids"]).logits
@@ -843,9 +904,17 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
         targets = student_enc["input_ids"][:, 1:]
         om_shift = obs_mask[:, 1:]
 
+        active_toks = int((om_shift > 0).sum().item())
+        if active_toks <= 0:
+            raise RuntimeError(
+                f"Stage 01 step {step} has 0 active non-<obs> tokens (seq_len={int(student_enc['input_ids'].shape[1])}); "
+                "refusing silent zero-loss AdamW weight-decay step."
+            )
+        active_tokens_per_step.append(active_toks)
+
         # Masked CE loss strictly excluding <obs> tokens
         ce_per_tok = F.cross_entropy(s_shift.reshape(-1, s_shift.shape[-1]), targets.reshape(-1), reduction="none").reshape_as(targets)
-        valid_f = om_shift.float()
+        valid_f = (om_shift > 0).float()
         ce_loss = (ce_per_tok * valid_f).sum() / valid_f.sum().clamp_min(1.0)
 
         # OPSDM memory self-distillation (student without mem_prefix matches no-grad memory-conditioned self on aligned suffix)
@@ -859,6 +928,12 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
             coef=0.25,
         )
         total_loss = ce_loss + opsdm_loss
+        loss_val = float(total_loss.item())
+        if not math.isfinite(loss_val) or loss_val <= 0.0:
+            raise RuntimeError(
+                f"Stage 01 step {step} produced non-positive/non-finite total_loss={loss_val} "
+                f"(active_tokens={active_toks}); refusing AdamW step."
+            )
         # Track <obs> token gradient zero-invariant explicitly on s_shift
         s_shift.retain_grad()
         total_loss.backward()
@@ -867,7 +942,7 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
             obs_max_abs_grad = max(obs_max_abs_grad, g_obs)
         torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
         opt.step()
-        step_losses.append(round(float(total_loss.item()), 5))
+        step_losses.append(round(loss_val, 5))
 
     # Save updated delta shard ONLY (base shards untouched!)
     from safetensors.torch import load_file, save_file
@@ -899,22 +974,18 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
             kl_vals.append(kl)
     approx_kl = round(sum(kl_vals) / max(len(kl_vals), 1), 6)
 
-    rolled_back = False
-    rollback_reason = None
-    if obs_max_abs_grad > 0.0:
-        rolled_back = True
-        rollback_reason = f"obs_max_abs_grad_nonzero:{obs_max_abs_grad}"
-    elif approx_kl > 0.05:
-        rolled_back = True
-        rollback_reason = f"approx_kl_exceeded:{approx_kl}>0.05"
-    elif ppl_after > ppl_before * 1.05:
-        rolled_back = True
-        rollback_reason = f"h_select_ppl_degraded:{ppl_after:.4f}>{ppl_before*1.05:.4f}"
-
+    should_promote, rollback_reason = decide_stage01_promotion(
+        obs_max_abs_grad=obs_max_abs_grad,
+        approx_kl=approx_kl,
+        h_select_ppl_before=ppl_before,
+        h_select_ppl_after=ppl_after,
+        max_kl=0.05,
+    )
+    rolled_back = not should_promote
     if rolled_back:
         delta_path.write_bytes(delta_backup_bytes)
 
-    # Free and COLD-RELOAD from disk to measure H_test PPL honestly
+    # Free and COLD-RELOAD from disk to verify H_select PPL & header-derived param count (NEVER reads H_test!)
     del sub, opt, trainable_params
     gc.collect()
     if torch.cuda.is_available():
@@ -922,12 +993,14 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
 
     base_hashes_after = hash_frozen_base_shards(dst_dir)
     base_zero_drift = base_hashes_before == base_hashes_after
+    phys_budget_after = verify_exported_checkpoint_physical_budget(dst_dir)
+    actual_params_after = int(phys_budget_after["total_logical_params"])
 
     sub_cold, tok_cold, _ = s35.cold_reload_gen0_sub8b(dst_dir, device=device, dtype=dtype, trainable_deltas=False)
-    h_test_d, _, _ = s35.evaluate_model_ppl_and_kl_gpu(
-        sub_cold.model, tok_cold, h_test_texts, max_seq_len=256, batch_size=4
+    h_select_cold_d, _, _ = s35.evaluate_model_ppl_and_kl_gpu(
+        sub_cold.model, tok_cold, h_select_texts, max_seq_len=256, batch_size=4
     )
-    h_test_ppl = float(h_test_d["perplexity"])
+    cold_reloaded_h_select_ppl = float(h_select_cold_d["perplexity"])
     del sub_cold
     gc.collect()
     if torch.cuda.is_available():
@@ -937,18 +1010,23 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
         "schema": "armstrong_v130_refine_v1",
         "timestamp_utc": utc_now_iso(),
         "evidence_class": "real_weights_gpu" if torch.cuda.is_available() else "real_weights_cpu",
-        "actual_param_count": actual_params,
+        "actual_param_count": actual_params_after,
+        "header_derived_param_count": True,
+        "physical_disk_bytes_decimal": int(phys_budget_after["total_disk_bytes_decimal"]),
         "sample_size_n": 256,
         "token_cap": 256,
         "refine_steps": n_steps,
         "qs_rows": sum(1 for r in qs_qe_rows if r["position"] == "qs"),
         "qe_rows": sum(1 for r in qs_qe_rows if r["position"] == "qe"),
         "opsdm_summary_tokens": mem_summary["estimated_tokens"],
+        "min_active_tokens_per_step": min(active_tokens_per_step),
+        "mean_active_tokens_per_step": round(sum(active_tokens_per_step) / max(len(active_tokens_per_step), 1), 2),
         "obs_max_abs_grad": obs_max_abs_grad,
         "h_select_ppl_before": round(ppl_before, 6),
         "h_select_ppl_after": round(ppl_after, 6),
+        "cold_reloaded_h_select_ppl": round(cold_reloaded_h_select_ppl, 6),
+        "h_test_read_in_stage01": False,
         "approx_kl": approx_kl,
-        "cold_reloaded_h_test_ppl": round(h_test_ppl, 6),
         "base_shards_zero_bytes_changed": base_zero_drift,
         "rolled_back_on_disk": rolled_back,
         "rollback_reason": rollback_reason,
@@ -1106,22 +1184,35 @@ def run_eval_frontier_shootout(args: argparse.Namespace) -> Dict[str, Any]:
         ev_class = "real_weights_gpu" if torch.cuda.is_available() else "real_weights_cpu"
         actual_params = 0
 
-        for arm in arms_requested:
+        cached_v130: Optional[Tuple[Any, Any, Any, int]] = None
+
+        for arm_idx, arm in enumerate(arms_requested):
             print(f"[17d] Evaluating arm={arm} on n={len(flat_eval)} items...", flush=True)
             model = None
             tok = None
             sub = None
             arm_params = 0
+            reuse_v130_next = (
+                arm in ("armstrong_v130_k1", "armstrong_v130_preact_k4")
+                and any(a in ("armstrong_v130_k1", "armstrong_v130_preact_k4") for a in arms_requested[arm_idx + 1 :])
+            )
             if arm == "armstrong_v120b_k1":
-                sub, tok, _ = s35.cold_reload_gen0_sub8b(Path(args.v120_dir), device=device, dtype=dtype, trainable_deltas=False)
+                ckpt_p = Path(args.v120_dir)
+                arm_params = int(verify_exported_checkpoint_physical_budget(ckpt_p)["total_logical_params"])
+                sub, tok, _ = s35.cold_reload_gen0_sub8b(ckpt_p, device=device, dtype=dtype, trainable_deltas=False)
                 model = sub.model
-                arm_params = int(sum(p.numel() for p in model.parameters()))
                 actual_params = max(actual_params, arm_params)
                 best_of_k = 1
             elif arm in ("armstrong_v130_k1", "armstrong_v130_preact_k4"):
-                sub, tok, reload_info = s35.cold_reload_gen0_sub8b(Path(args.v130_dir), device=device, dtype=dtype, trainable_deltas=False)
+                if cached_v130 is not None:
+                    sub, tok, reload_info, arm_params = cached_v130
+                else:
+                    ckpt_p = Path(args.v130_dir)
+                    arm_params = int(verify_exported_checkpoint_physical_budget(ckpt_p)["total_logical_params"])
+                    sub, tok, reload_info = s35.cold_reload_gen0_sub8b(ckpt_p, device=device, dtype=dtype, trainable_deltas=False)
+                    if reuse_v130_next:
+                        cached_v130 = (sub, tok, reload_info, arm_params)
                 model = sub.model
-                arm_params = int(sum(p.numel() for p in model.parameters()))
                 actual_params = max(actual_params, arm_params)
                 best_of_k = 4 if arm.endswith("_k4") else 1
                 if arm == "armstrong_v130_k1":
@@ -1163,10 +1254,12 @@ def run_eval_frontier_shootout(args: argparse.Namespace) -> Dict[str, Any]:
                 flush=True,
             )
 
-            del model, tok, sub
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            if not reuse_v130_next:
+                cached_v130 = None
+                del model, tok, sub
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     tx_path = out_dir / "transcripts_sample.jsonl"
     with tx_path.open("w", encoding="utf-8") as fh:

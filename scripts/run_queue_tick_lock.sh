@@ -12,7 +12,7 @@ set -euo pipefail
 #   >0 - Wrapped command exited non-zero (or invalid arguments).
 
 LOCK_FILE="${ARMSTRONG_QUEUE_LOCK:-/tmp/armstrong_task_queue.lock}"
-PROC_PATTERN="${ARMSTRONG_QUEUE_PROC_PATTERN:-25_run_scientific|18_run_v080|17_run_compression|16_launch_cloud|15_run_real|12_run_omega|pytest|runpodctl}"
+PROC_PATTERN="${ARMSTRONG_QUEUE_PROC_PATTERN:-25_run_scientific|20_runpod_|18_run_v080|17_run_compression|16_launch_cloud|15_run_real|12_run_omega|run_wave.*cloud|pytest|runpodctl}"
 RUNPODCTL_BIN="${ARMSTRONG_RUNPODCTL_BIN:-runpodctl}"
 TASK_ID="${ARMSTRONG_QUEUE_TASK_ID:-pending-check}"
 CHECK_ONLY=0

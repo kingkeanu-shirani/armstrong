@@ -50,7 +50,22 @@ DEFAULT_GPU_CASCADE: Tuple[Tuple[str, float], ...] = (
     ("NVIDIA H100 PCIe", 2.89),
     ("NVIDIA H100 80GB HBM3", 4.39),
 )
-DEFAULT_PREFERRED_DCS: Tuple[str, ...] = ("US-MD-1", "US-NE-1", "US-EAST-1", "US-KS-2", "US-MO-1", "US-WA-1", "US-GA-2")
+DEFAULT_WAVE17DR_GPU_CASCADE: Tuple[Tuple[str, float], ...] = (
+    ("NVIDIA A100 80GB PCIe", 2.09),
+    ("NVIDIA A100-SXM4-80GB", 2.19),
+    ("NVIDIA H100 PCIe", 2.89),
+)
+DEFAULT_WAVE17DR_MAX_USD_HR = 2.95
+DEFAULT_WAVE17DR_COST_CAP_USD = 12.00
+DEFAULT_WAVE17DR_WATCHDOG_CAP_USD = 11.00
+DEFAULT_WAVE17DR_ALLOWED_DC_PREFIXES: Tuple[str, ...] = ("US-", "CA-")
+DEFAULT_WAVE17DR_STAGE02_SUBSTAGES: Tuple[Tuple[str, str, int], ...] = (
+    ("02a_v130_k1_k4", "armstrong_v130_k1,armstrong_v130_preact_k4", 14),
+    ("02b_v120b", "armstrong_v120b_k1", 14),
+    ("02c_qwen35_4b_9b", "qwen35_4b_nf4,qwen35_9b_nf4", 14),
+    ("02d_qwen36_35b", "qwen36_35b_a3b", 7),
+)
+DEFAULT_PREFERRED_DCS: Tuple[str, ...] = ("US-MD-1", "US-NE-1", "US-EAST-1", "US-KS-2", "US-MO-1", "US-WA-1", "US-GA-2", "CA-MTL-1", "CA-MTL-2", "CA-MTL-3")
 DEFAULT_RUNPOD_TEMPLATE_ID = ""
 DEFAULT_RUNPOD_IMAGE = "runpod/pytorch:1.0.3-cu1281-torch291-ubuntu2404"
 DEFAULT_RUNPOD_API_BASE = "https://api.runpod.io"
@@ -79,6 +94,7 @@ DEFAULT_NEXT_TASK_ID = "TASK-20261227-NEXT"
 VALID_RUNNER_SCRIPTS: Tuple[str, ...] = (
     "scripts/34_run_phase6_audit_pod.py",
     "scripts/35_phase6b_sub8b_gen0.py",
+    "scripts/37_run_wave17d_v130_cloud.py",
 )
 
 _GIB = float(1024 ** 3)
@@ -658,6 +674,11 @@ def diagnose_container_init_readiness(
     }
 
 
+def _dc_matches_prefixes(dc_id: Optional[str], prefixes: Sequence[str]) -> bool:
+    dc_up = str(dc_id or "").strip().upper()
+    return any(dc_up.startswith(str(p).strip().upper()) for p in prefixes)
+
+
 def select_gpu_cascade_candidates(
     runpod_cli: Callable[..., Any],
     env: Optional[Mapping[str, str]],
@@ -666,6 +687,10 @@ def select_gpu_cascade_candidates(
     preferred_dcs: Sequence[str] = DEFAULT_PREFERRED_DCS,
     cost_cap_usd: float = DEFAULT_RUNTIME_COST_CAP_USD,
     remaining_cost_cap_usd: float = DEFAULT_REMAINING_COST_CAP_USD,
+    max_secure_usd_hr: Optional[float] = None,
+    allowed_dc_prefixes: Optional[Sequence[str]] = None,
+    min_stock_rank: int = 1,
+    sort_by_lowest_price: bool = False,
 ) -> List[Dict[str, Any]]:
     res = runpod_cli(["gpu", "list", "-o", "json"], env=env)
     rc = int(getattr(res, "returncode", 1))
@@ -681,20 +706,27 @@ def select_gpu_cascade_candidates(
     by_id = {str(item.get("gpuId", "")): item for item in catalog if isinstance(item, dict) and item.get("gpuId")}
     pref_rank = {dc: idx for idx, dc in enumerate(preferred_dcs)}
     eff_cap_usd = min(float(cost_cap_usd), float(remaining_cost_cap_usd))
-    selected_with_key: List[Tuple[Tuple[int, int, int, int, int], Dict[str, Any]]] = []
+    min_rank = max(1, int(min_stock_rank))
+    selected_with_key: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
     for cascade_idx, (gpu_id, fallback_rate) in enumerate(gpu_cascade):
         entry = by_id.get(gpu_id)
         if entry is None or not bool(entry.get("available", False)) or not bool(entry.get("secureCloud", False)):
             continue
         stock = str(entry.get("stockStatus", ""))
         global_rank = _STOCK_RANK.get(stock, 0)
-        if global_rank <= 0:
+        if global_rank < min_rank:
             continue
         rate = float(entry.get("securePricePerHr") or fallback_rate)
+        if max_secure_usd_hr is not None and rate > float(max_secure_usd_hr) + 1e-9:
+            continue
         dcs = [
             d for d in (entry.get("dataCenterAvailability") or [])
-            if isinstance(d, dict) and _STOCK_RANK.get(str(d.get("stockStatus", "")), 0) > 0
+            if isinstance(d, dict) and _STOCK_RANK.get(str(d.get("stockStatus", "")), 0) >= min_rank
         ]
+        if allowed_dc_prefixes is not None:
+            dcs = [d for d in dcs if _dc_matches_prefixes(d.get("dataCenterId"), allowed_dc_prefixes)]
+            if not dcs:
+                continue
         chosen_dc: Optional[str] = None
         chosen_dc_stock = "unknown"
         dc_rank = 0
@@ -726,7 +758,11 @@ def select_gpu_cascade_candidates(
             "cost_cap_usd": float(cost_cap_usd),
             "remaining_cost_cap_usd": round(eff_cap_usd, 4),
         }
-        selected_with_key.append(((-global_rank, is_us_hm, -dc_rank, cascade_idx, dc_pref), cand_obj))
+        if sort_by_lowest_price:
+            sort_key: Tuple[Any, ...] = (round(rate, 4), -global_rank, -dc_rank, cascade_idx, dc_pref)
+        else:
+            sort_key = (-global_rank, is_us_hm, -dc_rank, cascade_idx, dc_pref)
+        selected_with_key.append((sort_key, cand_obj))
     selected_with_key.sort(key=lambda pair: pair[0])
     return [obj for _k, obj in selected_with_key]
 
@@ -933,6 +969,88 @@ def compute_pod_deadline_hours(
 # ---------------------------------------------------------------------------
 # Remote Python Helpers (executed as .py file commands, NEVER `python3 -c`!)
 # ---------------------------------------------------------------------------
+
+
+def remote_helper_verify_fla_kernels(*, require_cuda: bool = True) -> Dict[str, Any]:
+    """Hard-fails Stage 00 in <60s if `fla` `chunk_gated_delta_rule` or `causal_conv1d` falls back to reference PyTorch."""
+    import importlib
+    import torch
+
+    if require_cuda and not torch.cuda.is_available():
+        raise RuntimeError(f"CUDA unavailable for FLA kernel verification (torch={torch.__version__})")
+
+    try:
+        fla_mod = importlib.import_module("fla")
+        gdr_mod = importlib.import_module("fla.ops.gated_delta_rule")
+        fla_chunk_gdr = getattr(gdr_mod, "chunk_gated_delta_rule", None)
+    except Exception as exc:
+        raise RuntimeError(f"flash-linear-attention (`fla`) chunk_gated_delta_rule import failed: {exc}") from exc
+    if fla_chunk_gdr is None:
+        raise RuntimeError("fla.ops.gated_delta_rule.chunk_gated_delta_rule is None")
+
+    try:
+        cc1d_mod = importlib.import_module("causal_conv1d")
+        cc1d_fn = getattr(cc1d_mod, "causal_conv1d_fn", None)
+    except Exception as exc:
+        raise RuntimeError(f"causal-conv1d (`causal_conv1d_fn`) import failed: {exc}") from exc
+    if cc1d_fn is None:
+        raise RuntimeError("causal_conv1d.causal_conv1d_fn is None")
+
+    # Verify transformers Qwen3.5/3.6 MoE module does NOT fall back to reference PyTorch
+    tf_binding_ok = True
+    tf_bound_mod = None
+    for mod_name in (
+        "transformers.models.qwen3_5_moe.modeling_qwen3_5_moe",
+        "transformers.models.qwen3_5.modeling_qwen3_5",
+    ):
+        try:
+            m = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        bound_gdr = getattr(m, "chunk_gated_delta_rule", None)
+        bound_cc1d = getattr(m, "causal_conv1d_fn", None)
+        if bound_gdr is None:
+            raise RuntimeError(
+                f"{mod_name}.chunk_gated_delta_rule is None — transformers fell back to reference PyTorch!"
+            )
+        if "torch_chunk_gated_delta_rule" in getattr(bound_gdr, "__name__", ""):
+            raise RuntimeError(
+                f"{mod_name}.chunk_gated_delta_rule bound to reference PyTorch fallback ({bound_gdr.__name__})!"
+            )
+        if bound_cc1d is None:
+            raise RuntimeError(
+                f"{mod_name}.causal_conv1d_fn is None — transformers fell back to reference PyTorch!"
+            )
+        tf_bound_mod = mod_name
+        break
+
+    cuda_smoke_ok = False
+    if require_cuda:
+        dev = torch.device("cuda:0")
+        q = torch.randn((1, 16, 2, 32), device=dev, dtype=torch.bfloat16)
+        k = torch.randn((1, 16, 2, 32), device=dev, dtype=torch.bfloat16)
+        v = torch.randn((1, 16, 2, 32), device=dev, dtype=torch.bfloat16)
+        g = -torch.rand((1, 16, 2), device=dev, dtype=torch.float32)
+        beta = torch.sigmoid(torch.randn((1, 16, 2), device=dev, dtype=torch.float32))
+        out, _ = fla_chunk_gdr(q, k, v, g=g, beta=beta)
+        if not torch.isfinite(out).all():
+            raise RuntimeError("fla chunk_gated_delta_rule CUDA smoke test returned non-finite values")
+        x = torch.randn((1, 16, 32), device=dev, dtype=torch.bfloat16)
+        w = torch.randn((16, 4), device=dev, dtype=torch.bfloat16)
+        b = torch.zeros((16,), device=dev, dtype=torch.bfloat16)
+        y = cc1d_fn(x, w, b, activation="silu")
+        if not torch.isfinite(y).all():
+            raise RuntimeError("causal_conv1d_fn CUDA smoke test returned non-finite values")
+        cuda_smoke_ok = True
+
+    return {
+        "fla_version": getattr(fla_mod, "__version__", "unknown"),
+        "causal_conv1d_version": getattr(cc1d_mod, "__version__", "unknown"),
+        "transformers_checked_module": tf_bound_mod,
+        "transformers_binding_ok": tf_binding_ok,
+        "cuda_smoke_ok": cuda_smoke_ok,
+        "pytorch_fallback_blocked": True,
+    }
 
 
 def remote_helper_verify_env(*, require_cuda: bool = True, min_throughput_mb_s: float = 0.0, probe_dir: str = "/tmp") -> Dict[str, Any]:
@@ -1810,9 +1928,499 @@ def run_cloud_driver(
     return final_report
 
 
+def build_wave17dr_stage00_cmd(
+    *,
+    source_ckpt_repo: str = DEFAULT_TARGET_REPO,
+    v120_dir: str = "/tmp/armstrong_v120b",
+    nvme_cache_dir: str = DEFAULT_NVME_CACHE_DIR,
+    remote_repo_dir: str = "/workspace/armstrong",
+) -> str:
+    """Builds Stage 00 setup for Wave 17DR: installs FLA (>=0.5.2) + causal-conv1d on torch291+cu128
+    and hard-fails in <60s if `fla` `chunk_gated_delta_rule` falls back to reference PyTorch."""
+    return "\n".join(
+        [
+            "set -euo pipefail",
+            "export HF_TOKEN=\"$(cat /root/.config/armstrong/hf_token)\"",
+            f"export HF_HOME={shlex.quote(nvme_cache_dir)}",
+            "export HF_XET_HIGH_PERFORMANCE=1",
+            f"cd {shlex.quote(remote_repo_dir)}",
+            "export PYTHONPATH=\"${PWD}/src:${PYTHONPATH:-}\"",
+            f"python3 scripts/20_runpod_v080_edge_cloud_driver.py --remote-helper verify_env --helper-min-mb-s 45 --helper-probe-dir {shlex.quote(nvme_cache_dir)}",
+            "pip install -q --break-system-packages ninja numpy scipy pillow einops transformers accelerate safetensors bitsandbytes sympy z3-solver sentencepiece protobuf huggingface_hub hf_xet",
+            "pip install -q --break-system-packages --no-deps \"flash-linear-attention>=0.5.2\"",
+            "pip install -q --break-system-packages --no-build-isolation causal-conv1d",
+            f"python3 scripts/20_runpod_v080_edge_cloud_driver.py --remote-helper verify_env --helper-min-mb-s 0 --helper-probe-dir {shlex.quote(nvme_cache_dir)}",
+            "python3 scripts/20_runpod_v080_edge_cloud_driver.py --remote-helper verify_fla_kernels",
+            f"hf download {shlex.quote(source_ckpt_repo)} --local-dir {shlex.quote(v120_dir)} --token \"$HF_TOKEN\"",
+            f"ls -lh {shlex.quote(v120_dir)}",
+        ]
+    )
+
+
+def _query_runpod_balance(api_key: str, *, api_base: str = DEFAULT_RUNPOD_API_BASE) -> Tuple[float, float]:
+    base = str(api_base or DEFAULT_RUNPOD_API_BASE).strip().rstrip("/")
+    endpoint = base if base.endswith("/graphql") else f"{base}/graphql"
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps({"query": "{ myself { clientBalance currentSpendPerHr } }"}).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "armstrong-w17dr/1.3",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            d = json.loads(resp.read().decode("utf-8"))["data"]["myself"]
+            return float(d.get("clientBalance") or 0.0), float(d.get("currentSpendPerHr") or 0.0)
+    except Exception:
+        return -1.0, -1.0
+
+
+def run_wave17dr_cloud_orchestrator(
+    *,
+    task_id: str = "TASK-20261231-17DR",
+    next_task_id: str = "TASK-20261229-17E",
+    output_dir: Path = _REPO_ROOT / "artifacts/v130_frontier_agentic_eval",
+    cost_cap_usd: float = DEFAULT_WAVE17DR_COST_CAP_USD,
+    watchdog_cap_usd: float = DEFAULT_WAVE17DR_WATCHDOG_CAP_USD,
+    max_secure_usd_hr: float = DEFAULT_WAVE17DR_MAX_USD_HR,
+    gpu_cascade: Sequence[Tuple[str, float]] = DEFAULT_WAVE17DR_GPU_CASCADE,
+    allowed_dc_prefixes: Sequence[str] = DEFAULT_WAVE17DR_ALLOWED_DC_PREFIXES,
+    stage02_substages: Sequence[Tuple[str, str, int]] = DEFAULT_WAVE17DR_STAGE02_SUBSTAGES,
+    container_disk_gb: int = DEFAULT_NVME_GB,
+    image: str = DEFAULT_RUNPOD_IMAGE,
+    api_base: str = DEFAULT_RUNPOD_API_BASE,
+    dry_run: bool = False,
+    runpod_cli: Optional[Callable[..., Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    home_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Committed Wave 17DR cloud orchestrator inside `scripts/20` (zero scratch scripts!).
+
+    Enforces:
+      - US/CA High/Medium 80 GB GPUs ONLY, sorted by lowest $/hr first, `secure_usd_hr <= 2.95`
+        (blocks $4.39+ H100 SXM / $5.29 H200).
+      - Hard `<= $12.00` `stopAt` + detached `setsid` in-pod self-delete watchdog + `finally` pod teardown.
+      - Stage 00 FLA + causal-conv1d install & `<60s` hard assertion (zero reference PyTorch fallback).
+      - Stage 01 fixed QS/QE+OPSDM delta refinement (strict `h_select_ppl_after <= h_select_ppl_before`, no H_test read).
+      - Stage 02 split into 4 incremental substages (`02a_v130_k1_k4`, `02b_v120b`, `02c_qwen35_4b_9b`, `02d_qwen36_35b`)
+        with tensor-batched `PREACT K=4` and immediate per-substage SHA-256 receipt pulls.
+    """
+    if float(cost_cap_usd) > DEFAULT_WAVE17DR_COST_CAP_USD + 1e-9:
+        raise ValueError(f"Wave 17DR cost_cap_usd=${cost_cap_usd:.2f} exceeds hard cap ${DEFAULT_WAVE17DR_COST_CAP_USD:.2f}")
+    if float(max_secure_usd_hr) > DEFAULT_WAVE17DR_MAX_USD_HR + 1e-9:
+        raise ValueError(f"Wave 17DR max_secure_usd_hr=${max_secure_usd_hr:.2f} exceeds ${DEFAULT_WAVE17DR_MAX_USD_HR:.2f}")
+
+    t0 = time.perf_counter()
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    log_file = out_root / "wave17dr_driver.log"
+    receipt_file = out_root / "wave17dr_driver_receipt.json"
+
+    def _log(msg: str) -> None:
+        line = f"[w17dr {utc_now_iso()}] {msg}"
+        print(line, flush=True)
+        with log_file.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+    creds = resolve_cloud_credentials(env=env, home_dir=home_dir, include_secret_values=True)
+    secrets_to_scrub = [creds.get("_runpod_api_key", ""), creds.get("_hf_token", "")]
+    eff_watchdog_cap = min(float(cost_cap_usd), float(watchdog_cap_usd))
+    stage00_cmd = build_wave17dr_stage00_cmd()
+
+    if dry_run:
+        plan = {
+            "schema": "armstrong_wave17dr_driver_receipt_v1",
+            "mode": "dry_run",
+            "task_id": task_id,
+            "next_task_id": next_task_id,
+            "timestamp_utc": utc_now_iso(),
+            "hard_cap_usd": float(cost_cap_usd),
+            "watchdog_cap_usd": eff_watchdog_cap,
+            "max_secure_usd_hr": float(max_secure_usd_hr),
+            "allowed_dc_prefixes": list(allowed_dc_prefixes),
+            "min_stock_rank": 2,
+            "sort_by_lowest_price": True,
+            "gpu_cascade": [{"gpu_id": g, "secure_usd_hr": r} for g, r in gpu_cascade],
+            "stage00_cmd": stage00_cmd,
+            "stage02_substages": [
+                {"substage": s_name, "arms": arms_csv, "gen_batch_size": gbs}
+                for s_name, arms_csv, gbs in stage02_substages
+            ],
+            "pod_deleted": True,
+            "remaining_pods": 0,
+        }
+        findings = scan_text_for_secrets(json.dumps(plan), extra_secrets=secrets_to_scrub)
+        plan["secret_scan_clean"] = len(findings) == 0
+        plan["secret_scan_findings"] = findings
+        atomic_write_json(receipt_file, plan)
+        return plan
+
+    if not creds["both_configured"]:
+        raise RuntimeError("Missing RUNPOD_API_KEY or HF_TOKEN for live Wave 17DR execution.")
+    rp_key = creds["_runpod_api_key"]
+    hf_tok = creds["_hf_token"]
+    sub_env = dict(os.environ if env is None else env)
+    sub_env["RUNPOD_API_KEY"] = rp_key
+    sub_env["HF_TOKEN"] = hf_tok
+    rp = _default_runpod_cli if runpod_cli is None else runpod_cli
+
+    head_sha = subprocess.check_output(["git", "-C", str(_REPO_ROOT), "rev-parse", "HEAD"], text=True).strip()
+    existing = _list_all_pods(rp, sub_env)
+    if existing:
+        raise RuntimeError(f"Hard <=1 pod guard blocked start: {len(existing)} active pod(s)")
+
+    bal_before, spend_hr = _query_runpod_balance(rp_key, api_base=api_base)
+    _log(f"Preflight OK: HEAD={head_sha[:12]}, existing_pods=0, balance=${bal_before:.4f}, spend/hr={spend_hr}")
+
+    candidates = select_gpu_cascade_candidates(
+        rp,
+        sub_env,
+        gpu_cascade=gpu_cascade,
+        cost_cap_usd=float(cost_cap_usd),
+        remaining_cost_cap_usd=eff_watchdog_cap,
+        max_secure_usd_hr=float(max_secure_usd_hr),
+        allowed_dc_prefixes=allowed_dc_prefixes,
+        min_stock_rank=2,
+        sort_by_lowest_price=True,
+    )
+    _log(f"Eligible US/CA High/Medium <=${max_secure_usd_hr:.2f}/hr GPU candidates: {json.dumps(candidates)}")
+    if not candidates:
+        raise RuntimeError(
+            f"No eligible US/CA High/Medium 80GB GPUs with secure_usd_hr <= ${max_secure_usd_hr:.2f} in stock."
+        )
+
+    pod_id = ""
+    selected: Optional[Dict[str, Any]] = None
+    ssh_info: Optional[Dict[str, Any]] = None
+    status = "FAILED_CLOUD_HALT"
+    error_msg: Optional[str] = None
+    stages_completed: List[str] = []
+    pod_deleted = True
+    remaining_pods = 0
+
+    def _force_delete_pod(target_pid: str) -> Tuple[bool, int]:
+        for attempt in range(1, 6):
+            res = rp(["pod", "delete", target_pid], env=sub_env, timeout=60)
+            _log(f"pod delete attempt {attempt} for {target_pid}: rc={getattr(res, 'returncode', 1)}")
+            try:
+                pl = build_graphql_pod_terminate_payload(target_pid, api_base=api_base)
+                req = urllib.request.Request(
+                    pl["endpoint"],
+                    data=json.dumps({"query": pl["query"], "variables": pl["variables"]}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {rp_key}",
+                        "User-Agent": "armstrong-w17dr/1.3",
+                    },
+                    method="POST",
+                )
+                urllib.request.urlopen(req, timeout=15).read()
+            except Exception:
+                pass
+            time.sleep(2)
+            rem = _list_all_pods(rp, sub_env)
+            if len(rem) == 0:
+                _log(f"Pod {target_pid} deleted cleanly (remaining_pods=0, attempt={attempt})")
+                return True, 0
+        rem = _list_all_pods(rp, sub_env)
+        return len(rem) == 0, len(rem)
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sigint = signal.getsignal(signal.SIGINT)
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        if pod_id:
+            _force_delete_pod(pod_id)
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    try:
+        for cand in candidates:
+            _log(
+                f"Creating pod: {cand['gpu_id']} dc={cand.get('preferred_dc')} "
+                f"stock={cand['stock_status']}/{cand['dc_stock_status']} rate=${cand['secure_usd_hr']}/hr"
+            )
+            create_cmd = build_pod_create_cmd(
+                gpu_id=str(cand["gpu_id"]),
+                template_id="",
+                image=image,
+                ports=DEFAULT_RUNPOD_PORTS,
+                container_disk_gb=int(container_disk_gb),
+                wait_timeout="5m",
+                preferred_dc=cand.get("preferred_dc"),
+                pod_name="armstrong-wave17dr-v130",
+            )
+            c_res = rp(create_cmd, env=sub_env, timeout=360)
+            extracted = extract_pod_id_from_payload(str(getattr(c_res, "stdout", "") or ""), str(getattr(c_res, "stderr", "") or ""))
+            if int(getattr(c_res, "returncode", 1)) == 0 and extracted:
+                pod_id = extracted
+                selected = cand
+                pod_deleted = False
+                _log(f"Pod created: {pod_id} ({cand['gpu_id']} @ {cand.get('preferred_dc')}), max_sec={cand['max_runtime_sec']}s")
+                break
+            if extracted:
+                _force_delete_pod(extracted)
+            _log(f"Pod create failed for {cand['gpu_id']} (rc={getattr(c_res, 'returncode', 1)})")
+
+        if not pod_id or selected is None:
+            raise RuntimeError("Failed to provision any eligible US/CA <=$2.95/hr 80GB pod.")
+
+        ssh_info = resolve_pod_ssh_info(
+            pod_id,
+            runpod_cli=rp,
+            sub_env=sub_env,
+            api_base=api_base,
+            ssh_ready_timeout_sec=300,
+            ssh_poll_interval_sec=5.0,
+        )
+        _log(f"SSH resolved ({ssh_info.get('source', 'cli')}): {ssh_info['user']}@{ssh_info['host']}:{ssh_info['port']}")
+
+        for _ in range(18):
+            chk = subprocess.run(build_ssh_command(ssh_info, "echo SSH_OK"), capture_output=True, text=True, timeout=30)
+            if chk.returncode == 0 and "SSH_OK" in chk.stdout:
+                break
+            time.sleep(5)
+        else:
+            raise RuntimeError("SSH port opened but sshd did not accept connection within 90s")
+
+        # Arm detached in-pod self-delete watchdog BEFORE weight download (separate key pipe from setsid!)
+        wd_sec = max(300, int(selected["max_runtime_sec"]) - 120)
+        key_cmd = (
+            "mkdir -p /root/.config/armstrong /workspace/armstrong_w17dr_out /tmp/hf_nvme && "
+            "umask 077 && cat > /root/.config/armstrong/rp_key && chmod 600 /root/.config/armstrong/rp_key"
+        )
+        k_res = subprocess.run(build_ssh_command(ssh_info, key_cmd), input=f"{rp_key}\n", capture_output=True, text=True, timeout=60)
+        if k_res.returncode != 0:
+            raise RuntimeError(f"Watchdog key upload failed: {k_res.stderr[:200]}")
+
+        wd_cmd = (
+            "cat <<'WD_EOF' > /workspace/armstrong_w17dr_out/self_delete_watchdog.sh\n"
+            "#!/usr/bin/env bash\n"
+            f"sleep {wd_sec}\n"
+            "if [ -f /root/.config/armstrong/rp_key ]; then\n"
+            "  RK=\"$(cat /root/.config/armstrong/rp_key)\"\n"
+            f"  curl -sS -X POST {api_base.rstrip('/')}/graphql -H 'Content-Type: application/json' "
+            f"-H \"Authorization: Bearer $RK\" -d '{{\"query\":\"mutation {{ podTerminate(input: {{ podId: \\\"{pod_id}\\\" }}) }}\"}}' >/tmp/wd_term.log 2>&1 || true\n"
+            "fi\n"
+            "WD_EOF\n"
+            "chmod 700 /workspace/armstrong_w17dr_out/self_delete_watchdog.sh\n"
+            "setsid -f bash /workspace/armstrong_w17dr_out/self_delete_watchdog.sh >/tmp/wd.log 2>&1 < /dev/null\n"
+            "echo WATCHDOG_ARMED_OK"
+        )
+        wd_res = subprocess.run(build_ssh_command(ssh_info, wd_cmd), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        if wd_res.returncode != 0:
+            raise RuntimeError(f"Watchdog arming failed: {wd_res.stderr[:200]}")
+        _log(f"In-pod api.runpod.io self-delete watchdog armed for {wd_sec}s: {wd_res.stdout.strip()}")
+
+        # Stage committed HEAD bundle + data/clean_v110 + HF_TOKEN (VAULT_V2-B strictly sealed!)
+        with tempfile.TemporaryDirectory(prefix="armstrong_w17dr_stage_") as td:
+            td_p = Path(td)
+            bundle = td_p / "armstrong.bundle"
+            subprocess.run(["git", "-C", str(_REPO_ROOT), "bundle", "create", str(bundle), "HEAD"], check=True, capture_output=True)
+            data_tar = td_p / "clean_v110.tar.gz"
+            with tarfile.open(data_tar, "w:gz") as tf:
+                for df in sorted((_REPO_ROOT / "data/clean_v110").rglob("*.jsonl")):
+                    tf.add(df, arcname=df.relative_to(_REPO_ROOT / "data/clean_v110").as_posix())
+            remote_target = f"{ssh_info['user']}@{ssh_info['host']}"
+            for lf, rf in (
+                (bundle, "/workspace/armstrong_w17dr_out/armstrong.bundle"),
+                (data_tar, "/workspace/armstrong_w17dr_out/clean_v110.tar.gz"),
+            ):
+                u = subprocess.run(build_scp_command(ssh_info, str(lf), f"{remote_target}:{rf}"), capture_output=True, text=True, timeout=300)
+                if u.returncode != 0:
+                    raise RuntimeError(f"scp failed for {lf.name}: {u.stderr[:200]}")
+
+        boot_cmd = (
+            "umask 077 && cat > /root/.config/armstrong/hf_token && chmod 600 /root/.config/armstrong/hf_token && "
+            "rm -rf /workspace/armstrong && git clone /workspace/armstrong_w17dr_out/armstrong.bundle /workspace/armstrong && "
+            "mkdir -p /workspace/armstrong/data/clean_v110 && "
+            "tar -xzf /workspace/armstrong_w17dr_out/clean_v110.tar.gz -C /workspace/armstrong/data/clean_v110 && "
+            "rm -f /workspace/armstrong_w17dr_out/armstrong.bundle /workspace/armstrong_w17dr_out/clean_v110.tar.gz"
+        )
+        b_res = subprocess.run(build_ssh_command(ssh_info, boot_cmd), input=f"{hf_tok}\n", capture_output=True, text=True, timeout=180)
+        if b_res.returncode != 0:
+            raise RuntimeError(f"Remote repo bootstrap failed: {b_res.stderr[:200]}")
+        _log(f"Staged signed HEAD {head_sha[:12]} + data/clean_v110 + HF_TOKEN (VAULT_V2-B sealed).")
+
+        dl_root = out_root / "phase_downloads_17dr"
+
+        # Stage 00: FLA + causal-conv1d install + hard assertion + pull Gen-0 v3
+        r00 = run_detached_resumable_substage(
+            ssh_info=ssh_info,
+            substage_name="00_env_and_pull_v120b",
+            remote_cmd=stage00_cmd,
+            remote_work_root="/workspace/armstrong_w17dr_out",
+            local_output_root=dl_root,
+            poll_interval_sec=15.0,
+            max_wait_sec=1800,
+        )
+        stages_completed.append("00_env_and_pull_v120b")
+        _log(f"Stage 00_env_and_pull_v120b DONE: {len(r00['download']['verified_files'])} files downloaded")
+
+        # Stage 01: Fixed QS/QE + OPSDM delta refinement (strict H_select <= before, no H_test read)
+        cmd_01 = "\n".join(
+            [
+                "export HF_TOKEN=\"$(cat /root/.config/armstrong/hf_token)\"",
+                "export HF_HOME=/tmp/hf_nvme",
+                "export PYTORCH_ALLOC_CONF=expandable_segments:True",
+                "cd /workspace/armstrong",
+                "export PYTHONPATH=\"${PWD}/src:${PYTHONPATH:-}\"",
+                "python3 -u scripts/37_run_wave17d_v130_cloud.py "
+                "--substage refine_v130_deltas "
+                "--v120-dir /tmp/armstrong_v120b "
+                "--v130-dir /tmp/armstrong_v130 "
+                "--refine-steps 40 --refine-lr 1.5e-5 --qs-qe-samples 40 --distractor-chars 1200 --max-seq-len 768 "
+                "--output-dir /workspace/armstrong_w17dr_out/01_refine_v130_deltas",
+            ]
+        )
+        r01 = run_detached_resumable_substage(
+            ssh_info=ssh_info,
+            substage_name="01_refine_v130_deltas",
+            remote_cmd=cmd_01,
+            remote_work_root="/workspace/armstrong_w17dr_out",
+            local_output_root=dl_root,
+            poll_interval_sec=20.0,
+            max_wait_sec=3600,
+        )
+        stages_completed.append("01_refine_v130_deltas")
+        _log(f"Stage 01_refine_v130_deltas DONE: {len(r01['download']['verified_files'])} files downloaded")
+
+        # Stage 02: 4 per-arm incremental substages with immediate receipt pulls
+        merged_arms: Dict[str, Any] = {}
+        merged_diagnostics: Dict[str, Any] = {}
+        for st_name, arms_csv, gbs in stage02_substages:
+            cmd_st = "\n".join(
+                [
+                    "export HF_TOKEN=\"$(cat /root/.config/armstrong/hf_token)\"",
+                    "export HF_HOME=/tmp/hf_nvme",
+                    "export HF_XET_HIGH_PERFORMANCE=1",
+                    "export PYTORCH_ALLOC_CONF=expandable_segments:True",
+                    "cd /workspace/armstrong",
+                    "export PYTHONPATH=\"${PWD}/src:${PYTHONPATH:-}\"",
+                    f"python3 -u scripts/37_run_wave17d_v130_cloud.py "
+                    f"--substage eval_frontier_shootout "
+                    f"--v120-dir /tmp/armstrong_v120b "
+                    f"--v130-dir /tmp/armstrong_v130 "
+                    f"--arms {shlex.quote(arms_csv)} "
+                    f"--max-turns 3 --max-new-tokens-per-turn 128 --gen-batch-size {int(gbs)} "
+                    f"--output-dir /workspace/armstrong_w17dr_out/{st_name}",
+                ]
+            )
+            r_st = run_detached_resumable_substage(
+                ssh_info=ssh_info,
+                substage_name=st_name,
+                remote_cmd=cmd_st,
+                remote_work_root="/workspace/armstrong_w17dr_out",
+                local_output_root=dl_root,
+                poll_interval_sec=15.0,
+                max_wait_sec=2400,
+            )
+            stages_completed.append(st_name)
+            rep_st = json.loads((dl_root / st_name / "v130_frontier_shootout_report.json").read_text(encoding="utf-8"))
+            merged_arms.update(rep_st.get("arms", {}))
+            if rep_st.get("v130_diagnostics"):
+                merged_diagnostics = rep_st["v130_diagnostics"]
+            _log(f"Stage {st_name} DONE: arms={list(rep_st.get('arms', {}).keys())}, files={len(r_st['download']['verified_files'])}")
+
+        merged_report = {
+            "schema": "armstrong_v130_frontier_shootout_merged_v1",
+            "timestamp_utc": utc_now_iso(),
+            "signed_commit_sha": head_sha,
+            "evidence_class": "real_weights_gpu",
+            "headline_metric": "tool_enabled_open_book_accuracy",
+            "mute_model_canary_accuracy": 0.0,
+            "arms": merged_arms,
+            "v130_diagnostics": merged_diagnostics,
+        }
+        atomic_write_json(out_root / "v130_frontier_shootout_merged.json", merged_report)
+
+        # Conditional Stage 03: delta-only in-place HF update ONLY if promoted AND non-regressed vs v1.2.0b
+        ref_sum = json.loads((dl_root / "01_refine_v130_deltas" / "v130_refine_summary.json").read_text(encoding="utf-8"))
+        v120_acc = float(merged_arms.get("armstrong_v120b_k1", {}).get("tool_enabled_open_book_accuracy", 0.0))
+        v130_acc = float(merged_arms.get("armstrong_v130_k1", {}).get("tool_enabled_open_book_accuracy", 0.0))
+        v130_k4_acc = float(merged_arms.get("armstrong_v130_preact_k4", {}).get("tool_enabled_open_book_accuracy", 0.0))
+        if ref_sum.get("promoted") and max(v130_acc, v130_k4_acc) >= v120_acc:
+            _log("v1.3.0 promoted & non-regressed; pushing delta-only shard in-place to private HF...")
+            cmd_03 = "\n".join(
+                [
+                    "export HF_TOKEN=\"$(cat /root/.config/armstrong/hf_token)\"",
+                    "hf upload beyblado5/armstrong-qwen3.6-sub8b /tmp/armstrong_v130/model-deltas-00001-of-00001.safetensors model-deltas-00001-of-00001.safetensors --token \"$HF_TOKEN\" --commit-message \"v1.3.0 Wave 17DR QS/QE+OPSDM delta shard\"",
+                ]
+            )
+            run_detached_resumable_substage(
+                ssh_info=ssh_info,
+                substage_name="03_push_v130_hf",
+                remote_cmd=cmd_03,
+                remote_work_root="/workspace/armstrong_w17dr_out",
+                local_output_root=dl_root,
+                poll_interval_sec=10.0,
+                max_wait_sec=600,
+            )
+            stages_completed.append("03_push_v130_hf")
+        else:
+            _log(
+                f"v1.3.0 NOT pushed to HF (promoted={ref_sum.get('promoted')}, v130_k1={v130_acc:.4f}, "
+                f"k4={v130_k4_acc:.4f}, v120b_k1={v120_acc:.4f}); v1.2.0b retained on HF."
+            )
+
+        status = "COMPLETED"
+    except BaseException as exc:
+        error_msg = f"{type(exc).__name__}: {exc}"
+        _log(f"ERROR: {error_msg}")
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
+        if ssh_info is not None:
+            try:
+                subprocess.run(
+                    build_ssh_command(ssh_info, "rm -f /root/.config/armstrong/hf_token /root/.config/armstrong/rp_key"),
+                    capture_output=True, text=True, timeout=20,
+                )
+            except Exception:
+                pass
+        if pod_id:
+            pod_deleted, remaining_pods = _force_delete_pod(pod_id)
+        bal_after, spend_hr_after = _query_runpod_balance(rp_key, api_base=api_base)
+        actual_spend = round(max(0.0, bal_before - bal_after), 4) if (bal_before >= 0 and bal_after >= 0) else None
+        receipt: Dict[str, Any] = {
+            "schema": "armstrong_wave17dr_driver_receipt_v1",
+            "task_id": task_id,
+            "signed_commit_sha": head_sha,
+            "timestamp_utc": utc_now_iso(),
+            "status": status,
+            "error": error_msg,
+            "pod_id": pod_id or None,
+            "selected_gpu": selected,
+            "pod_deleted": bool(pod_deleted),
+            "remaining_pods": int(remaining_pods),
+            "balance_before_usd": bal_before,
+            "balance_after_usd": bal_after,
+            "actual_spend_usd": actual_spend,
+            "current_spend_per_hr": spend_hr_after,
+            "hard_cap_usd": float(cost_cap_usd),
+            "watchdog_cap_usd": eff_watchdog_cap,
+            "max_secure_usd_hr": float(max_secure_usd_hr),
+            "stages_completed": stages_completed,
+            "elapsed_total_sec": round(time.perf_counter() - t0, 2),
+        }
+        findings = scan_text_for_secrets(json.dumps(receipt), extra_secrets=secrets_to_scrub)
+        receipt["secret_scan_clean"] = len(findings) == 0
+        receipt["secret_scan_findings"] = findings
+        atomic_write_json(receipt_file, receipt)
+        _log(f"Receipt saved: status={status} spend=${actual_spend} pod_deleted={pod_deleted} rem_pods={remaining_pods}")
+
+    return receipt
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Project Armstrong RunPod v3.2 Cloud Driver for scripts/34 & scripts/35")
-    ap.add_argument("--remote-helper", choices=("verify_env", "verify_vault", "write_substage_manifest"), default=None)
+    ap = argparse.ArgumentParser(description="Project Armstrong RunPod v3.2 Cloud Driver for scripts/34, scripts/35 & scripts/37")
+    ap.add_argument("--remote-helper", choices=("verify_env", "verify_fla_kernels", "verify_vault", "write_substage_manifest"), default=None)
     ap.add_argument("--helper-allow-cpu", action="store_true")
     ap.add_argument("--helper-min-mb-s", type=float, default=0.0)
     ap.add_argument("--helper-probe-dir", default="/tmp")
@@ -1842,6 +2450,7 @@ def main() -> int:
     ap.add_argument("--live-ssh", action="store_true")
     ap.add_argument("--output-dir", default=str(_REPO_ROOT / "artifacts/phase6_cloud_driver"))
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--wave17dr", action="store_true", help="Run committed Wave 17DR multi-stage cloud orchestrator (US/CA <=$2.95/hr, <=$12 cap).")
     ap.add_argument("--drain-explicit-queue", action="store_true", help="Emit zero-idle 17A->17B->17C->17D sequential handoff plan and exit.")
     args = ap.parse_args()
 
@@ -1849,8 +2458,24 @@ def main() -> int:
         print(json.dumps(build_explicit_queue_drain_plan(), indent=2))
         return 0
 
+    if args.wave17dr:
+        rep_w = run_wave17dr_cloud_orchestrator(
+            output_dir=Path(args.output_dir) if args.output_dir != str(_REPO_ROOT / "artifacts/phase6_cloud_driver") else (_REPO_ROOT / "artifacts/v130_frontier_agentic_eval"),
+            cost_cap_usd=min(float(args.cost_cap_usd), DEFAULT_WAVE17DR_COST_CAP_USD),
+            watchdog_cap_usd=min(float(args.remaining_cost_cap_usd), DEFAULT_WAVE17DR_WATCHDOG_CAP_USD),
+            container_disk_gb=int(args.container_disk_gb),
+            image=args.image,
+            api_base=args.api_base,
+            dry_run=bool(args.dry_run),
+        )
+        print(json.dumps({"mode": rep_w.get("mode", "live_cloud"), "status": rep_w.get("status", "DRY_RUN_OK"), "secret_scan_clean": rep_w.get("secret_scan_clean", False)}, indent=2))
+        return 0 if rep_w.get("secret_scan_clean", False) else 1
+
     if args.remote_helper == "verify_env":
         print(json.dumps(remote_helper_verify_env(require_cuda=not bool(args.helper_allow_cpu), min_throughput_mb_s=args.helper_min_mb_s, probe_dir=args.helper_probe_dir)))
+        return 0
+    if args.remote_helper == "verify_fla_kernels":
+        print(json.dumps(remote_helper_verify_fla_kernels(require_cuda=not bool(args.helper_allow_cpu))))
         return 0
     if args.remote_helper == "verify_vault":
         print(json.dumps(remote_helper_verify_vault_partition(vault_dir=Path(args.helper_vault_dir), manifest_path=Path(args.helper_vault_manifest), partition=args.helper_vault_partition)))
