@@ -1220,12 +1220,15 @@ def run_eval_frontier_shootout(args: argparse.Namespace) -> Dict[str, Any]:
                     v130_diagnostics = _measure_64k_gdn_and_vit_diagnostics(sub, tok, reload_info, diag_seqs, device)
             elif arm == "qwen35_4b_nf4":
                 model, tok, arm_params = _load_hf_baseline_model(args.qwen4b_repo_id, load_in_4bit=True, device=device, hf_token=hf_token)
+                actual_params = max(actual_params, arm_params)
                 best_of_k = 1
             elif arm == "qwen35_9b_nf4":
                 model, tok, arm_params = _load_hf_baseline_model(args.qwen9b_repo_id, load_in_4bit=True, device=device, hf_token=hf_token)
+                actual_params = max(actual_params, arm_params)
                 best_of_k = 1
             elif arm == "qwen36_35b_a3b":
                 model, tok, arm_params = _load_hf_baseline_model(args.parent_repo_id, load_in_4bit=False, device=device, hf_token=hf_token)
+                actual_params = max(actual_params, arm_params)
                 best_of_k = 1
             else:
                 raise ValueError(f"Unknown arm: {arm}")
