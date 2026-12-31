@@ -33,6 +33,8 @@ import tarfile
 import tempfile
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+import urllib.error
+import urllib.request
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC_DIR = _REPO_ROOT / "src"
@@ -752,6 +754,150 @@ def parse_ssh_info_payload(payload_text: str) -> Dict[str, Any]:
     return {"host": host, "port": port, "user": user, "key_path": key_path}
 
 
+def parse_graphql_pod_ssh_ports(
+    payload: Mapping[str, Any],
+    *,
+    key_path: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Extracts public SSH host/port from RunPod GraphQL `pod.runtime.ports`."""
+    pod = payload.get("data", {}).get("pod") if isinstance(payload.get("data"), Mapping) else payload.get("pod", payload)
+    if not isinstance(pod, Mapping):
+        return None
+    runtime = pod.get("runtime")
+    if not isinstance(runtime, Mapping):
+        return None
+    ports = runtime.get("ports")
+    if not isinstance(ports, list):
+        return None
+    for entry in ports:
+        if not isinstance(entry, Mapping):
+            continue
+        try:
+            private_port = int(entry.get("privatePort") or 0)
+            public_port = int(entry.get("publicPort") or 0)
+        except (TypeError, ValueError):
+            continue
+        ip = str(entry.get("ip") or "").strip()
+        is_public = entry.get("isIpPublic") is True
+        port_type = str(entry.get("type") or "tcp").strip().lower()
+        if private_port == 22 and is_public and ip and public_port > 0 and port_type in ("", "tcp"):
+            try:
+                uptime_sec = int(runtime.get("uptimeInSeconds") or 0)
+            except (TypeError, ValueError):
+                uptime_sec = 0
+            return {
+                "host": ip,
+                "port": public_port,
+                "user": "root",
+                "key_path": str(key_path or "").strip(),
+                "source": "graphql_runtime_ports",
+                "uptime_sec": uptime_sec,
+            }
+    return None
+
+
+def query_graphql_pod_ssh_info(
+    pod_id: str,
+    *,
+    api_key: str,
+    api_base: str = DEFAULT_RUNPOD_API_BASE,
+    timeout_sec: float = 15.0,
+    key_path: str = "",
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> Optional[Dict[str, Any]]:
+    """Primary SSH discovery via RunPod GraphQL `pod.runtime.ports` (bypasses `runpodctl ssh info` false negatives)."""
+    pid = str(pod_id or "").strip()
+    key = str(api_key or "").strip()
+    if not pid or not key:
+        return None
+    base = str(api_base or DEFAULT_RUNPOD_API_BASE).strip().rstrip("/")
+    if "rest.runpod.io" in base.lower():
+        raise ValueError("rest.runpod.io fails DNS resolution in WSL2; use https://api.runpod.io.")
+    endpoint = base if base.endswith("/graphql") else f"{base}/graphql"
+    body = json.dumps(
+        {
+            "query": (
+                "query PodRuntime($podId: String!) { "
+                "pod(input: { podId: $podId }) { "
+                "id desiredStatus runtime { uptimeInSeconds ports { ip isIpPublic privatePort publicPort type } } "
+                "} }"
+            ),
+            "variables": {"podId": pid},
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {key}",
+            "User-Agent": "armstrong-cloud-driver/1.2",
+        },
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=float(timeout_sec)) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        if not isinstance(parsed, Mapping):
+            return None
+        return parse_graphql_pod_ssh_ports(parsed, key_path=key_path)
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def resolve_pod_ssh_info(
+    pod_id: str,
+    *,
+    runpod_cli: Callable[..., Any],
+    sub_env: Mapping[str, str],
+    api_base: str = DEFAULT_RUNPOD_API_BASE,
+    ssh_ready_timeout_sec: int = DEFAULT_SSH_READY_TIMEOUT_SEC,
+    ssh_poll_interval_sec: float = 5.0,
+    graphql_ssh_fetcher: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+) -> Dict[str, Any]:
+    """Resolves live pod SSH endpoint using GraphQL `pod.runtime.ports` first, falling back to `runpodctl ssh info`."""
+    eff_fetcher = graphql_ssh_fetcher
+    if eff_fetcher is None and runpod_cli is _default_runpod_cli:
+        api_key = str(sub_env.get("RUNPOD_API_KEY") or "").strip()
+        if api_key:
+            eff_fetcher = lambda pid: query_graphql_pod_ssh_info(pid, api_key=api_key, api_base=api_base)
+
+    deadline = time.monotonic() + max(10, int(ssh_ready_timeout_sec))
+    last_info_blob = ""
+    poll_start = time.monotonic()
+    poll_count = 0
+    while True:
+        poll_count += 1
+        if eff_fetcher is not None:
+            gql_info = eff_fetcher(pod_id)
+            if isinstance(gql_info, Mapping) and str(gql_info.get("host") or "").strip():
+                return dict(gql_info)
+
+        info_res = runpod_cli(["ssh", "info", pod_id, "-o", "json"], env=sub_env)
+        info_rc = int(getattr(info_res, "returncode", 1))
+        info_out = str(getattr(info_res, "stdout", "") or "")
+        info_err = str(getattr(info_res, "stderr", "") or "")
+        last_info_blob = (info_out + "\n" + info_err).strip()
+        diag = diagnose_container_init_readiness(
+            info_out, info_err, elapsed_sec=time.monotonic() - poll_start, poll_count=poll_count
+        )
+        if info_rc == 0:
+            try:
+                return parse_ssh_info_payload(info_out or "{}")
+            except ValueError:
+                pass
+        should_abort = (
+            diag["phase"] in ("auth_or_api_error", "pod_terminal_error")
+            or (eff_fetcher is None and not diag["is_transient"])
+        )
+        if should_abort or time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"Pod SSH endpoint not ready for {pod_id} (rc={info_rc}, phase={diag['phase']}): {last_info_blob[:240]}"
+            )
+        time.sleep(max(0.05, float(ssh_poll_interval_sec)))
+
+
 def build_ssh_command(ssh_info: Mapping[str, Any], remote_cmd: str) -> List[str]:
     cmd = ["ssh", *_SSH_BASE_OPTS, "-p", str(int(ssh_info.get("port", 22)))]
     key_path = str(ssh_info.get("key_path") or "").strip()
@@ -1015,6 +1161,11 @@ def run_detached_resumable_substage(
         f"--remote-helper write_substage_manifest --helper-substage-dir {shlex.quote(rdir)}"
     )
 
+    wrapper_cmd = (
+        f"rc=0; bash {shlex.quote(rdir + '/run_substage.sh')} > {shlex.quote(log_file)} 2>&1 || rc=$?; "
+        f"{manifest_cmd} >/dev/null 2>&1 || true; "
+        f"echo \"$rc\" > {shlex.quote(rc_file)}; touch {shlex.quote(done_file)}"
+    )
     launch_script = "\n".join(
         [
             "set -euo pipefail",
@@ -1025,10 +1176,9 @@ def run_detached_resumable_substage(
             "#!/usr/bin/env bash",
             "set -euo pipefail",
             remote_cmd,
-            manifest_cmd,
             "ARMSTRONG_SUBSTAGE_EOF",
             f"chmod +x {shlex.quote(rdir + '/run_substage.sh')}",
-            f"nohup bash -c 'rc=0; bash {shlex.quote(rdir + '/run_substage.sh')} || rc=$?; echo \"$rc\" > {shlex.quote(rc_file)}; touch {shlex.quote(done_file)}' > {shlex.quote(log_file)} 2>&1 < /dev/null &",
+            f"nohup bash -c {shlex.quote(wrapper_cmd)} >/dev/null 2>&1 < /dev/null &",
             f"echo $! > {shlex.quote(pid_file)}",
             f"echo \"LAUNCHED_PID=$(cat {shlex.quote(pid_file)})\"",
         ]
@@ -1165,6 +1315,8 @@ def build_live_ssh_remote_runner(
     remote_vault_key_file: str = "/root/.config/armstrong/vault_v2_key",
     ssh_ready_timeout_sec: int = DEFAULT_SSH_READY_TIMEOUT_SEC,
     ssh_poll_interval_sec: float = 5.0,
+    api_base: str = DEFAULT_RUNPOD_API_BASE,
+    graphql_ssh_fetcher: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
     subprocess_run: Callable[..., Any] = subprocess.run,
     repo_root: Path = _REPO_ROOT,
 ) -> Callable[[str, str], Dict[str, Any]]:
@@ -1184,33 +1336,15 @@ def build_live_ssh_remote_runner(
     )
 
     def _run(pod_id: str, remote_script: str) -> Dict[str, Any]:
-        deadline = time.monotonic() + max(10, int(ssh_ready_timeout_sec))
-        ssh_info: Optional[Dict[str, Any]] = None
-        last_info_blob = ""
-        poll_start = time.monotonic()
-        poll_count = 0
-        while True:
-            poll_count += 1
-            info_res = runpod_cli(["ssh", "info", pod_id, "-o", "json"], env=sub_env)
-            info_rc = int(getattr(info_res, "returncode", 1))
-            info_out = str(getattr(info_res, "stdout", "") or "")
-            info_err = str(getattr(info_res, "stderr", "") or "")
-            last_info_blob = (info_out + "\n" + info_err).strip()
-            diag = diagnose_container_init_readiness(
-                info_out, info_err, elapsed_sec=time.monotonic() - poll_start, poll_count=poll_count
-            )
-            if info_rc == 0:
-                try:
-                    ssh_info = parse_ssh_info_payload(info_out or "{}")
-                    break
-                except ValueError:
-                    pass
-            if (not diag["is_transient"]) or time.monotonic() >= deadline:
-                raise RuntimeError(
-                    f"runpodctl ssh info not ready for {pod_id} (rc={info_rc}, phase={diag['phase']}): {last_info_blob[:240]}"
-                )
-            time.sleep(max(0.05, float(ssh_poll_interval_sec)))
-        assert ssh_info is not None
+        ssh_info = resolve_pod_ssh_info(
+            pod_id,
+            runpod_cli=runpod_cli,
+            sub_env=sub_env,
+            api_base=api_base,
+            ssh_ready_timeout_sec=ssh_ready_timeout_sec,
+            ssh_poll_interval_sec=ssh_poll_interval_sec,
+            graphql_ssh_fetcher=graphql_ssh_fetcher,
+        )
         remote_target = f"{ssh_info['user']}@{ssh_info['host']}"
 
         with tempfile.TemporaryDirectory(prefix="armstrong_stage_") as td:
@@ -1624,6 +1758,7 @@ def run_cloud_driver(
                 vault_manifest_path=vault_manifest_path,
                 allow_vault_v2b_upload=allow_vault_v2b_upload,
                 ssh_ready_timeout_sec=max(int(ssh_ready_timeout_sec), wait_timeout_sec),
+                api_base=eff_api_base,
             )
         if remote_runner is None:
             raise RuntimeError("No remote_runner configured. Pass remote_runner, --live-ssh, or --dry-run.")
