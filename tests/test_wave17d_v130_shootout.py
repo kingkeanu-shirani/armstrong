@@ -49,6 +49,27 @@ def test_wave17d_live_open_book_tool_loop_and_mute_canary() -> None:
     # Mute-model canary MUST fail even when <obs> contains the exact answer
     assert s37.grade_frontier_item_strict({"domain": "math", "target": "796"}, "<obs>796</obs><think>796</think>") is False
 
+    # Batched multi-turn Open-Book loop executes tools in batch and resolves exact answers
+    def batch_gen_fn(ctxs, _max_tok, _temp):
+        out_b = []
+        for c in ctxs:
+            if "<obs>796</obs>" in c:
+                out_b.append(("FINAL_ANSWER: 796", [10, 11]))
+            else:
+                out_b.append(('<tool_call>{"name": "calc", "expr": "gcd(18822, 20238) + 790"}</tool_call>', [1, 2]))
+        return out_b
+
+    b_out = s37._run_batched_open_book_loops(
+        batch_gen_fn,
+        prompts=["p1", "p2"],
+        registry=reg,
+        contracts=contracts,
+        max_turns=3,
+        gen_batch_size=2,
+    )
+    assert len(b_out) == 2
+    assert all(r["tool_verified_ok"] and s37.grade_frontier_item_strict({"domain": "math", "target": "796"}, r["decoded_text"]) for r in b_out)
+
 
 def test_wave17d_refine_and_shootout_mini_smoke(tmp_path: Path) -> None:
     s37 = _load_s37()
