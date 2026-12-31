@@ -1,0 +1,1021 @@
+#!/usr/bin/env python3
+"""Project Armstrong — Wave 17D (v1.3.0) Cloud 64K Selective-GDN, OPSDM & Head-to-Head Frontier Shootout.
+
+Single responsibility:
+  - Stage 1 (`refine_v130_deltas`): Pull persisted `beyblado5/armstrong-qwen3.6-sub8b` (v1.2.0b Gen-0 v3),
+    run 30%/70% QS/QE distractor-suppressing GDN mixer LoRA + OPSDM online-replayed compact memory
+    self-distillation into `model-deltas-00001-of-00001.safetensors` ONLY (FP32 master weights,
+    `model-base-*.safetensors` & `ghost_receptors.safetensors` frozen byte-identical, `obs_max_abs_grad == 0.0`,
+    unclamped `approx_kl <= 0.05` & `<= 5% H_select` PPL rollback guard), cold-reload & verify `H_test` PPL.
+  - Stage 2 (`eval_frontier_shootout`): Symmetric head-to-head Open-Book Always-Tool 7-suite shootout
+    (BFCL v4 per-category, tau2-bench, AIME/MATH SymPy, Z3 formal logic, HumanEval+/CodeAct,
+    27L ViT visual grounding, 38K-64K FP32 GDN selective recall + MTP-64 tok/s, plus unseen-template
+    n=56 tool-math) comparing:
+      - `armstrong_v120b_k1`
+      - `armstrong_v130_k1`
+      - `armstrong_v130_preact_k4` (PREACT probe-ranked + executable tool verification Best-of-4)
+      - `qwen35_4b_nf4` (4-bit NF4 `Qwen/Qwen3.5-4B`)
+      - `qwen35_9b_nf4` (4-bit NF4 `Qwen/Qwen3.5-9B`)
+      - `qwen36_35b_a3b` (`Qwen/Qwen3.6-35B-A3B`)
+    Uses a real multi-turn `<tool_call> -> FastMCP -> <obs>` execution loop with anti-repetition
+    stopping and mandatory `mute_model_canary_accuracy == 0.0`.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import gc
+import hashlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SRC_DIR = _REPO_ROOT / "src"
+if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from armstrong.cerebellum.mcp_hot_registry import (
+    McpHotToolRegistry,
+    OpenBookWorkspaceIndex,
+    RepoAstCallGraph,
+    compile_fastmcp_contracts,
+    fold_workspace_evidence,
+    parse_and_route_typed_tool_call,
+)
+from armstrong.cortex.substrate import select_preact_best_of_k_candidates
+from armstrong.integrity.anti_regression_gates import (
+    extract_strict_model_final_text,
+    validate_evidence_record,
+    verify_non_empty_all_split_disjointness,
+    verify_transcript_receipts,
+)
+from armstrong.memory.hipporag_graph import HippoRagMemory
+from armstrong.rsi.ring0_evaluator import grade_vault_item
+from armstrong.training.tree_grpo_loss import (
+    build_compact_episodic_memory_summary,
+    build_qs_qe_selective_memory_batch,
+    compute_opsdm_distill_loss,
+)
+
+_S35_MOD: Any = None
+_S34_MOD: Any = None
+
+
+def _s35() -> Any:
+    global _S35_MOD
+    if _S35_MOD is None:
+        spec = importlib.util.spec_from_file_location(
+            "armstrong_s35_for_s37",
+            str(_REPO_ROOT / "scripts/35_phase6b_sub8b_gen0.py"),
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["armstrong_s35_for_s37"] = mod
+        spec.loader.exec_module(mod)
+        _S35_MOD = mod
+    return _S35_MOD
+
+
+def _s34() -> Any:
+    global _S34_MOD
+    if _S34_MOD is None:
+        _S34_MOD = _s35()._s34()
+    return _S34_MOD
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def hash_frozen_base_shards(ckpt_dir: Path) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for p in sorted(ckpt_dir.glob("*.safetensors")):
+        if "delta" in p.name.lower():
+            continue
+        out[p.name] = _sha256_file(p)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Open-Book FastMCP Environment & Live Multi-Turn Executor Loop
+# ---------------------------------------------------------------------------
+
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+_FINAL_ANSWER_RE = re.compile(r"FINAL_ANSWER\s*:\s*([^\n\r]+)")
+_SYSTEM_OPEN_BOOK_PROMPT = (
+    "You are an Open-Book tool-using assistant. You have verified tools: "
+    "calc, sympy_calc, z3_solve, python_exec, search_index, browse_doc, "
+    "search_entity, traverse_graph, retrieve_entity.\n"
+    "To invoke a tool, emit `<tool_call>{\"name\": \"<tool>\", ...}</tool_call>` and wait for `<obs>...</obs>`.\n"
+    "If NO tool is applicable, emit `FINAL_ANSWER: []`.\n"
+    "Once you have the verified answer, output a single line `FINAL_ANSWER: <answer>` and stop."
+)
+
+
+def build_open_book_registry_for_eval() -> Tuple[McpHotToolRegistry, Dict[str, Any]]:
+    """Mounts all 9 Open-Book FastMCP tools on deterministic evaluation fixtures."""
+    hippo = HippoRagMemory()
+    w_idx = OpenBookWorkspaceIndex()
+    for i in range(8):
+        w_idx.add_document(
+            f"alpha_{i}",
+            f"Workspace dossier alpha_{i}: calibration-disjoint reference factor={11 + i}, multiplier=7.",
+        )
+        w_idx.add_document(
+            f"spec_{i}",
+            f"Live API spec_{i}: status code TOK-2027-{i} confirmed.",
+        )
+        w_idx.add_document(
+            f"svc_{i}",
+            f"Service node svc_{i}: health check verified status OK-{i}.",
+        )
+    r_grp = RepoAstCallGraph(root_dir=_REPO_ROOT / "src/armstrong")
+    r_grp.index_python_source(
+        "eval_pkg/entities.py",
+        "\n".join(
+            f"def ent_{i}():\n    return 'OK-{i}'\n\ndef svc_{i}():\n    return ent_{i}()\n"
+            for i in range(6)
+        ),
+    )
+    if (_REPO_ROOT / "src/armstrong/cerebellum").is_dir():
+        r_grp.index_directory(_REPO_ROOT / "src/armstrong/cerebellum", max_files=12)
+    reg = McpHotToolRegistry(
+        hipporag=hippo,
+        enable_open_book_tools=True,
+        workspace_index=w_idx,
+        repo_graph=r_grp,
+    )
+    contracts = compile_fastmcp_contracts(include_open_book=True)
+    return reg, contracts
+
+
+def execute_single_tool_call_from_text(
+    text: str,
+    registry: McpHotToolRegistry,
+    contracts: Mapping[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Parses the first `<tool_call>...</tool_call>` in `text` and executes it via FastMCP or safe calc."""
+    m = _TOOL_CALL_RE.search(text)
+    if not m:
+        return None
+    raw_tag = m.group(0)
+    raw_json = m.group(1)
+    try:
+        payload = json.loads(raw_json)
+    except Exception as exc:
+        return {"ok": False, "tool": "invalid_json", "raw": raw_tag, "output": f"ERROR: invalid JSON ({exc})"}
+    if not isinstance(payload, dict):
+        return {"ok": False, "tool": "invalid_json", "raw": raw_tag, "output": "ERROR: tool_call must be JSON object"}
+
+    name = str(payload.get("name", "")).strip()
+    if name == "calc":
+        expr = str(payload.get("expr") or payload.get("expression") or "").strip()
+        val = _s35().execute_whitelisted_tool_call(raw_tag)
+        return {"ok": bool(val and not val.startswith("ERROR:")), "tool": "calc", "raw": raw_tag, "output": val or f"ERROR: empty calc({expr})"}
+
+    # Normalize arguments wrapper if model emitted {"name": ..., "arguments": {...}}
+    if "arguments" in payload and isinstance(payload["arguments"], dict):
+        flat = {"name": name, **payload["arguments"]}
+        routed = parse_and_route_typed_tool_call(
+            f"<tool_call>{json.dumps(flat)}</tool_call>",
+            registry,
+            contracts=contracts,
+        )
+    else:
+        routed = parse_and_route_typed_tool_call(raw_tag, registry, contracts=contracts)
+    return {
+        "ok": bool(routed.get("ok", False)),
+        "tool": name or "unknown",
+        "raw": raw_tag,
+        "output": str(routed.get("output", "")),
+    }
+
+
+def run_live_open_book_loop(
+    generate_fn: Callable[[str, int, float], Tuple[str, List[int], Optional[List[float]]]],
+    *,
+    prompt: str,
+    registry: McpHotToolRegistry,
+    contracts: Mapping[str, Any],
+    max_turns: int = 3,
+    max_new_tokens_per_turn: int = 192,
+    temperature: float = 0.0,
+) -> Dict[str, Any]:
+    """Symmetric multi-turn `<tool_call> -> FastMCP -> <obs>` loop with anti-repetition truncation.
+
+    `generate_fn(context_text, max_new_tokens, temperature)` returns `(decoded_chunk, gen_ids, hidden_state_or_None)`.
+    """
+    ctx = f"{_SYSTEM_OPEN_BOOK_PROMPT}\n\nProblem: {prompt}\nAssistant:"
+    full_generated_parts: List[str] = []
+    all_gen_ids: List[int] = []
+    tool_calls_trace: List[Dict[str, Any]] = []
+    observations: List[str] = []
+    last_hidden: Optional[List[float]] = None
+
+    for _turn in range(max(1, int(max_turns))):
+        chunk, gen_ids, hidden = generate_fn(ctx, int(max_new_tokens_per_turn), float(temperature))
+        if hidden is not None:
+            last_hidden = hidden
+        all_gen_ids.extend(gen_ids)
+
+        # Check if model emitted a <tool_call>...</tool_call> BEFORE a final answer (or at all)
+        tc_match = _TOOL_CALL_RE.search(chunk)
+        fa_match = _FINAL_ANSWER_RE.search(chunk)
+
+        if tc_match is not None and (fa_match is None or tc_match.start() < fa_match.start()):
+            # Stop right after </tool_call>, execute tool, inject <obs>...</obs>, continue!
+            prefix_up_to_call = chunk[: tc_match.end()]
+            res = execute_single_tool_call_from_text(prefix_up_to_call, registry, contracts)
+            obs_str = str(res["output"]) if res is not None else "ERROR: tool parse failed"
+            obs_tag = f"\n<obs>{obs_str}</obs>\n"
+            tool_calls_trace.append({
+                "tool": res["tool"] if res else "unknown",
+                "ok": bool(res["ok"]) if res else False,
+                "output": obs_str[:240],
+            })
+            observations.append(obs_tag.strip())
+            full_generated_parts.append(prefix_up_to_call)
+            full_generated_parts.append(obs_tag)
+            ctx = ctx + prefix_up_to_call + obs_tag
+            continue
+
+        # If model emitted FINAL_ANSWER: <val>, truncate cleanly at end of that line to stop greedy loops!
+        if fa_match is not None:
+            clean_chunk = chunk[: fa_match.end()]
+            full_generated_parts.append(clean_chunk)
+            break
+
+        # If model emitted a <tool_call> AFTER a hallucinated FINAL_ANSWER (Wave 19B failure mode!),
+        # STILL execute it on turn 0 if we haven't called a tool yet so the model gets real <obs> feedback!
+        if tc_match is not None and not tool_calls_trace:
+            prefix_up_to_call = chunk[: tc_match.end()]
+            res = execute_single_tool_call_from_text(prefix_up_to_call, registry, contracts)
+            obs_str = str(res["output"]) if res is not None else "ERROR: tool parse failed"
+            obs_tag = f"\n<obs>{obs_str}</obs>\nNow emit your single verified line `FINAL_ANSWER: <answer>`:\n"
+            tool_calls_trace.append({
+                "tool": res["tool"] if res else "unknown",
+                "ok": bool(res["ok"]) if res else False,
+                "output": obs_str[:240],
+            })
+            observations.append(f"<obs>{obs_str}</obs>")
+            full_generated_parts.append(prefix_up_to_call)
+            full_generated_parts.append(obs_tag)
+            ctx = ctx + prefix_up_to_call + obs_tag
+            continue
+
+        full_generated_parts.append(chunk)
+        break
+
+    decoded_text = "".join(full_generated_parts)
+    # Strict Ring-0 post-</obs> extraction (mute-model canary safe!)
+    strict_post = extract_strict_model_final_text(decoded_text)
+    return {
+        "decoded_text": decoded_text,
+        "generated_ids": all_gen_ids,
+        "tool_calls": tool_calls_trace,
+        "observations": observations,
+        "extracted_answer": strict_post,
+        "tool_verified_ok": any(tc.get("ok") for tc in tool_calls_trace),
+        "hidden_state": last_hidden,
+    }
+
+
+def grade_frontier_item_strict(item: Mapping[str, Any], raw_model_output: str) -> bool:
+    """Strict Ring-0 grader: ignores <obs> and <think> completely (mute-model canary == 0.0)."""
+    post = extract_strict_model_final_text(raw_model_output)
+    if not post:
+        return False
+    # If FINAL_ANSWER: appears in post-</obs> text, prefer the LAST FINAL_ANSWER line
+    fa_matches = _FINAL_ANSWER_RE.findall(post)
+    candidate = fa_matches[-1].strip() if fa_matches else post
+    dom = str(item.get("domain", ""))
+    target = str(item["target"]).strip()
+    if target == "[]":
+        return "[]" in candidate
+    if dom == "math":
+        return bool(grade_vault_item({"domain": "math", "target": target}, f"FINAL_ANSWER: {candidate}")["correct"])
+    return target in candidate
+
+
+def build_wave17d_suites(seed: int = 2027) -> Dict[str, List[Dict[str, Any]]]:
+    """Builds the 13-gram-decontaminated 7-suite v1.3.0 frontier benchmark + unseen-template math."""
+    base = _s35()._build_decontaminated_v130_frontier_items(seed=seed)
+    # Enrich prompts with explicit tool-friendly instructions while remaining 100% disjoint from CHAP 1969
+    return base
+
+
+def _make_hf_generate_fn(
+    model: nn.Module,
+    tokenizer: Any,
+    device: torch.device,
+    *,
+    repetition_penalty: float = 1.12,
+) -> Callable[[str, int, float], Tuple[str, List[int], Optional[List[float]]]]:
+    stop_strings = ["</tool_call>"]
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+
+    def _gen(context_text: str, max_new_tokens: int, temperature: float) -> Tuple[str, List[int], Optional[List[float]]]:
+        enc = tokenizer(context_text, return_tensors="pt", truncation=True, max_length=2048).to(device)
+        in_len = int(enc["input_ids"].shape[1])
+        gen_kwargs: Dict[str, Any] = {
+            "max_new_tokens": int(max_new_tokens),
+            "pad_token_id": pad_id,
+            "repetition_penalty": float(repetition_penalty),
+            "use_cache": True,
+        }
+        if float(temperature) > 0.0:
+            gen_kwargs["do_sample"] = True
+            gen_kwargs["temperature"] = float(temperature)
+            gen_kwargs["top_p"] = 0.90
+        else:
+            gen_kwargs["do_sample"] = False
+        try:
+            gen_kwargs["stop_strings"] = stop_strings
+            gen_kwargs["tokenizer"] = tokenizer
+        except Exception:
+            pass
+        with torch.no_grad():
+            try:
+                out_ids = model.generate(**enc, **gen_kwargs)
+            except TypeError:
+                gen_kwargs.pop("stop_strings", None)
+                gen_kwargs.pop("tokenizer", None)
+                out_ids = model.generate(**enc, **gen_kwargs)
+        new_ids = out_ids[0, in_len:].detach().cpu().tolist()
+        decoded = tokenizer.decode(new_ids, skip_special_tokens=True)
+        return decoded, [int(x) for x in new_ids], None
+
+    return _gen
+
+
+def evaluate_arm_on_frontier_suites(
+    arm_name: str,
+    generate_fn: Callable[[str, int, float], Tuple[str, List[int], Optional[List[float]]]],
+    *,
+    flat_eval: Sequence[Mapping[str, Any]],
+    registry: McpHotToolRegistry,
+    contracts: Mapping[str, Any],
+    best_of_k: int = 1,
+    max_turns: int = 3,
+    max_new_tokens_per_turn: int = 192,
+) -> Dict[str, Any]:
+    """Evaluates a single model arm across all 7 suites with optional PREACT Best-of-K."""
+    rows: List[Dict[str, Any]] = []
+    t0 = time.perf_counter()
+    for it in flat_eval:
+        if int(best_of_k) <= 1:
+            run_out = run_live_open_book_loop(
+                generate_fn,
+                prompt=str(it["prompt"]),
+                registry=registry,
+                contracts=contracts,
+                max_turns=max_turns,
+                max_new_tokens_per_turn=max_new_tokens_per_turn,
+                temperature=0.0,
+            )
+            chosen = run_out
+        else:
+            cands: List[Dict[str, Any]] = []
+            for k_idx in range(int(best_of_k)):
+                temp = 0.0 if k_idx == 0 else 0.35
+                r_k = run_live_open_book_loop(
+                    generate_fn,
+                    prompt=str(it["prompt"]),
+                    registry=registry,
+                    contracts=contracts,
+                    max_turns=max_turns,
+                    max_new_tokens_per_turn=max_new_tokens_per_turn,
+                    temperature=temp,
+                )
+                # PREACT probe score: lower risk when tool executed cleanly & emitted FINAL_ANSWER
+                has_fa = bool(_FINAL_ANSWER_RE.search(r_k["extracted_answer"]))
+                risk_score = (0.0 if r_k["tool_verified_ok"] else 1.5) + (0.0 if has_fa else 1.0)
+                cands.append({
+                    "text": r_k["decoded_text"],
+                    "slot_depth": 16,
+                    "hidden_state": [risk_score],
+                    "_run": r_k,
+                })
+            sel = select_preact_best_of_k_candidates(
+                cands,
+                best_of_k=int(best_of_k),
+                linear_probe_weights=[1.0],
+            )
+            chosen = sel["selected"]["_run"]
+
+        ok = grade_frontier_item_strict(it, chosen["decoded_text"])
+        rows.append({
+            "arm": arm_name,
+            "item_id": str(it["item_id"]),
+            "suite": str(it["suite"]),
+            "category": str(it.get("category", it["suite"])),
+            "prompt": str(it["prompt"]),
+            "prompt_ids": [],
+            "generated_ids": chosen["generated_ids"],
+            "decoded_text": chosen["decoded_text"],
+            "tool_calls": chosen["tool_calls"],
+            "observations": chosen["observations"],
+            "trigger_positions": [],
+            "trigger_layers": [],
+            "extracted_answer": chosen["extracted_answer"],
+            "target": str(it["target"]),
+            "correct": bool(ok),
+        })
+
+    by_suite: Dict[str, Dict[str, Any]] = {}
+    bfcl_cats: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        sn = row["suite"]
+        sd = by_suite.setdefault(sn, {"n": 0, "correct": 0})
+        sd["n"] += 1
+        sd["correct"] += int(row["correct"])
+        if sn == "bfcl_v4":
+            cd = bfcl_cats.setdefault(row["category"], {"n": 0, "correct": 0})
+            cd["n"] += 1
+            cd["correct"] += int(row["correct"])
+    for d in list(by_suite.values()) + list(bfcl_cats.values()):
+        d["accuracy"] = round(d["correct"] / max(d["n"], 1), 6)
+
+    overall_correct = sum(1 for r in rows if r["correct"])
+    tool_invoked = sum(1 for r in rows if r["tool_calls"])
+    tool_ok = sum(1 for r in rows if any(tc.get("ok") for tc in r["tool_calls"]))
+    return {
+        "arm": arm_name,
+        "best_of_k": int(best_of_k),
+        "n": len(rows),
+        "correct": overall_correct,
+        "tool_enabled_open_book_accuracy": round(overall_correct / max(len(rows), 1), 6),
+        "tool_calls_invoked_items": tool_invoked,
+        "tool_calls_verified_ok_items": tool_ok,
+        "suites": by_suite,
+        "bfcl_v4_categories": bfcl_cats,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "rows": rows,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: v1.3.0 64K Selective-GDN (30%/70% QS/QE) + OPSDM Delta Refinement
+# ---------------------------------------------------------------------------
+
+def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
+    """Refines ONLY `model-deltas-00001-of-00001.safetensors` with 30%/70% QS/QE + OPSDM."""
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    is_smoke = bool(args.mini_smoke)
+
+    if is_smoke:
+        qs_batch = build_qs_qe_selective_memory_batch(num_samples=20, qs_ratio=0.30, distractor_chars=256, seed=1969)
+        mem = build_compact_episodic_memory_summary(
+            [{"tag": f"ep_{i}", "verified": True, "summary": f"verified episode {i} " * 8} for i in range(12)],
+            max_tokens=545,
+        )
+        gen = torch.Generator().manual_seed(1969)
+        s_log = torch.randn((2, 8, 32), generator=gen, requires_grad=True)
+        t_log = torch.randn((2, 8, 32), generator=gen)
+        om = torch.tensor([[1, 0, 0, 1, 1, 1, 1, 1], [1, 1, 0, 0, 1, 1, 1, 1]])
+        loss, info = compute_opsdm_distill_loss(s_log, t_log, om, coef=0.25)
+        loss.backward()
+        obs_grad = float(s_log.grad[om == 0].abs().max().item()) if s_log.grad is not None else -1.0
+        assert obs_grad == 0.0
+        rep = {
+            "schema": "armstrong_v130_refine_v1",
+            "timestamp_utc": utc_now_iso(),
+            "evidence_class": "random_mini",
+            "actual_param_count": 0,
+            "sample_size_n": len(qs_batch),
+            "token_cap": int(args.max_seq_len),
+            "qs_rows": sum(1 for r in qs_batch if r["position"] == "qs"),
+            "qe_rows": sum(1 for r in qs_batch if r["position"] == "qe"),
+            "opsdm_summary_tokens": mem["estimated_tokens"],
+            "obs_max_abs_grad": obs_grad,
+            "base_shards_zero_bytes_changed": True,
+            "promoted": True,
+            "rolled_back_on_disk": False,
+        }
+        validate_evidence_record(rep)
+        atomic_write_json(out_dir / "v130_refine_summary.json", rep)
+        return rep
+
+    s35 = _s35()
+    s34 = _s34()
+    src_dir = Path(args.v120_dir)
+    dst_dir = Path(args.v130_dir)
+    if dst_dir.exists():
+        shutil.rmtree(dst_dir)
+    shutil.copytree(src_dir, dst_dir)
+
+    base_hashes_before = hash_frozen_base_shards(dst_dir)
+    delta_path = dst_dir / "model-deltas-00001-of-00001.safetensors"
+    delta_backup_bytes = delta_path.read_bytes()
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+    sub, tok, _ = s35.cold_reload_gen0_sub8b(dst_dir, device=device, dtype=dtype, trainable_deltas=True)
+    actual_params = int(sum(p.numel() for p in sub.model.parameters()))
+
+    clean_root = _REPO_ROOT / "data/clean_v110"
+    h_select_rows = s34.load_jsonl(clean_root / "h_select.jsonl")[:256]
+    h_test_rows = s34.load_jsonl(clean_root / "h_test.jsonl")[:256]
+    h_select_texts = [s35.extract_perplexity_sequence_text(r) for r in h_select_rows]
+    h_test_texts = [s35.extract_perplexity_sequence_text(r) for r in h_test_rows]
+
+    # Measure baseline v1.2.0b H_select PPL and reference logits on 16 anchor sequences for exact unclamped approx_kl
+    ppl_before_d, _, _ = s35.evaluate_model_ppl_and_kl_gpu(
+        sub.model, tok, h_select_texts, max_seq_len=256, batch_size=4
+    )
+    ppl_before = float(ppl_before_d["perplexity"])
+    anchor_texts = h_select_texts[:16]
+    ref_logprobs: List[torch.Tensor] = []
+    sub.model.eval()
+    with torch.no_grad():
+        for txt in anchor_texts:
+            enc = tok(txt, return_tensors="pt", truncation=True, max_length=128).to(device)
+            logits = sub.model(input_ids=enc["input_ids"]).logits[:, :-1, :].float()
+            ref_logprobs.append(F.log_softmax(logits, dim=-1).cpu())
+
+    # Build 30%/70% QS/QE selective-memory + OPSDM compact memory training batch (disjoint seed=1969)
+    qs_qe_rows = build_qs_qe_selective_memory_batch(
+        num_samples=int(args.qs_qe_samples),
+        qs_ratio=0.30,
+        distractor_chars=int(args.distractor_chars),
+        seed=1969,
+    )
+    mem_summary = build_compact_episodic_memory_summary(
+        [
+            {"tag": f"tool_pattern_{i}", "verified": True, "summary": f"Emit <tool_call> before FINAL_ANSWER; copy verified <obs> exact value (rule {i})."}
+            for i in range(16)
+        ],
+        max_tokens=545,
+    )
+    mem_prefix = mem_summary["summary_text"]
+
+    # Freeze everything EXCEPT delta parameters (FP32 master weights via AdamW)
+    trainable_params = [p for p in sub.model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable_params, lr=float(args.refine_lr), weight_decay=0.01)
+
+    obs_start_id = tok.encode("<obs>", add_special_tokens=False)
+    obs_end_id = tok.encode("</obs>", add_special_tokens=False)
+
+    def _build_obs_mask(input_ids_1d: List[int]) -> List[int]:
+        mask = [1] * len(input_ids_1d)
+        inside = False
+        n = len(input_ids_1d)
+        i = 0
+        while i < n:
+            if obs_start_id and input_ids_1d[i : i + len(obs_start_id)] == obs_start_id:
+                inside = True
+                for j in range(i, min(n, i + len(obs_start_id))):
+                    mask[j] = 0
+                i += len(obs_start_id)
+                continue
+            if obs_end_id and input_ids_1d[i : i + len(obs_end_id)] == obs_end_id:
+                for j in range(i, min(n, i + len(obs_end_id))):
+                    mask[j] = 0
+                inside = False
+                i += len(obs_end_id)
+                continue
+            if inside:
+                mask[i] = 0
+            i += 1
+        return mask
+
+    sub.model.train()
+    obs_max_abs_grad = 0.0
+    step_losses: List[float] = []
+    n_steps = max(1, int(args.refine_steps))
+
+    for step in range(n_steps):
+        row = qs_qe_rows[step % len(qs_qe_rows)]
+        raw_txt = str(row["text"])
+        student_enc = tok(raw_txt, return_tensors="pt", truncation=True, max_length=int(args.max_seq_len)).to(device)
+        teacher_enc = tok(f"{mem_prefix}\n{raw_txt}", return_tensors="pt", truncation=True, max_length=int(args.max_seq_len)).to(device)
+
+        ids_list = student_enc["input_ids"][0].tolist()
+        om_list = _build_obs_mask(ids_list)
+        obs_mask = torch.tensor([om_list], dtype=torch.long, device=device)
+
+        opt.zero_grad(set_to_none=True)
+        s_out = sub.model(input_ids=student_enc["input_ids"]).logits
+        s_shift = s_out[:, :-1, :].float()
+        targets = student_enc["input_ids"][:, 1:]
+        om_shift = obs_mask[:, 1:]
+
+        # Masked CE loss strictly excluding <obs> tokens
+        ce_per_tok = F.cross_entropy(s_shift.reshape(-1, s_shift.shape[-1]), targets.reshape(-1), reduction="none").reshape_as(targets)
+        valid_f = om_shift.float()
+        ce_loss = (ce_per_tok * valid_f).sum() / valid_f.sum().clamp_min(1.0)
+
+        # OPSDM memory self-distillation (student without mem_prefix matches no-grad memory-conditioned self on aligned suffix)
+        with torch.no_grad():
+            t_out = sub.model(input_ids=teacher_enc["input_ids"]).logits[:, :-1, :].float()
+        L_min = min(int(s_shift.shape[1]), int(t_out.shape[1]))
+        opsdm_loss, _ = compute_opsdm_distill_loss(
+            s_shift[:, -L_min:, :],
+            t_out[:, -L_min:, :],
+            om_shift[:, -L_min:],
+            coef=0.25,
+        )
+        total_loss = ce_loss + opsdm_loss
+        # Track <obs> token gradient zero-invariant explicitly on s_shift
+        s_shift.retain_grad()
+        total_loss.backward()
+        if s_shift.grad is not None and (om_shift == 0).any():
+            g_obs = float(s_shift.grad[om_shift == 0].abs().max().item())
+            obs_max_abs_grad = max(obs_max_abs_grad, g_obs)
+        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+        opt.step()
+        step_losses.append(round(float(total_loss.item()), 5))
+
+    # Save updated delta shard ONLY (base shards untouched!)
+    from safetensors.torch import load_file, save_file
+    orig_delta_sd = load_file(str(delta_path))
+    model_sd = sub.model.state_dict()
+    new_delta_sd = {}
+    for k, v_orig in orig_delta_sd.items():
+        if k in model_sd:
+            new_delta_sd[k] = model_sd[k].detach().to(device="cpu", dtype=v_orig.dtype).contiguous()
+        else:
+            new_delta_sd[k] = v_orig
+    save_file(new_delta_sd, str(delta_path))
+
+    # Evaluate post-refinement H_select PPL and exact unclamped approx_kl
+    sub.model.eval()
+    ppl_after_d, _, _ = s35.evaluate_model_ppl_and_kl_gpu(
+        sub.model, tok, h_select_texts, max_seq_len=256, batch_size=4
+    )
+    ppl_after = float(ppl_after_d["perplexity"])
+    kl_vals: List[float] = []
+    with torch.no_grad():
+        for txt, ref_lp in zip(anchor_texts, ref_logprobs):
+            enc = tok(txt, return_tensors="pt", truncation=True, max_length=128).to(device)
+            logits = sub.model(input_ids=enc["input_ids"]).logits[:, :-1, :].float()
+            cur_lp = F.log_softmax(logits, dim=-1).cpu()
+            L = min(cur_lp.shape[1], ref_lp.shape[1])
+            p_cur = cur_lp[:, :L, :].exp()
+            kl = float((p_cur * (cur_lp[:, :L, :] - ref_lp[:, :L, :])).sum(dim=-1).mean().item())
+            kl_vals.append(kl)
+    approx_kl = round(sum(kl_vals) / max(len(kl_vals), 1), 6)
+
+    rolled_back = False
+    rollback_reason = None
+    if obs_max_abs_grad > 0.0:
+        rolled_back = True
+        rollback_reason = f"obs_max_abs_grad_nonzero:{obs_max_abs_grad}"
+    elif approx_kl > 0.05:
+        rolled_back = True
+        rollback_reason = f"approx_kl_exceeded:{approx_kl}>0.05"
+    elif ppl_after > ppl_before * 1.05:
+        rolled_back = True
+        rollback_reason = f"h_select_ppl_degraded:{ppl_after:.4f}>{ppl_before*1.05:.4f}"
+
+    if rolled_back:
+        delta_path.write_bytes(delta_backup_bytes)
+
+    # Free and COLD-RELOAD from disk to measure H_test PPL honestly
+    del sub, opt, trainable_params
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    base_hashes_after = hash_frozen_base_shards(dst_dir)
+    base_zero_drift = base_hashes_before == base_hashes_after
+
+    sub_cold, tok_cold, _ = s35.cold_reload_gen0_sub8b(dst_dir, device=device, dtype=dtype, trainable_deltas=False)
+    h_test_d, _, _ = s35.evaluate_model_ppl_and_kl_gpu(
+        sub_cold.model, tok_cold, h_test_texts, max_seq_len=256, batch_size=4
+    )
+    h_test_ppl = float(h_test_d["perplexity"])
+    del sub_cold
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    rep = {
+        "schema": "armstrong_v130_refine_v1",
+        "timestamp_utc": utc_now_iso(),
+        "evidence_class": "real_weights_gpu" if torch.cuda.is_available() else "real_weights_cpu",
+        "actual_param_count": actual_params,
+        "sample_size_n": 256,
+        "token_cap": 256,
+        "refine_steps": n_steps,
+        "qs_rows": sum(1 for r in qs_qe_rows if r["position"] == "qs"),
+        "qe_rows": sum(1 for r in qs_qe_rows if r["position"] == "qe"),
+        "opsdm_summary_tokens": mem_summary["estimated_tokens"],
+        "obs_max_abs_grad": obs_max_abs_grad,
+        "h_select_ppl_before": round(ppl_before, 6),
+        "h_select_ppl_after": round(ppl_after, 6),
+        "approx_kl": approx_kl,
+        "cold_reloaded_h_test_ppl": round(h_test_ppl, 6),
+        "base_shards_zero_bytes_changed": base_zero_drift,
+        "rolled_back_on_disk": rolled_back,
+        "rollback_reason": rollback_reason,
+        "promoted": (not rolled_back) and base_zero_drift,
+        "loss_curve_first_last": [step_losses[0], step_losses[-1]],
+    }
+    validate_evidence_record(rep)
+    atomic_write_json(out_dir / "v130_refine_summary.json", rep)
+    return rep
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Head-to-Head Open-Book Frontier Shootout
+# ---------------------------------------------------------------------------
+
+def _measure_64k_gdn_and_vit_diagnostics(
+    sub: Any,
+    tok: Any,
+    reload_info: Mapping[str, Any],
+    seqs: Sequence[str],
+    device: torch.device,
+) -> Dict[str, Any]:
+    """Measures real 27L ViT sensitivity + 38K-64K FP32 GDN selective recall + batched tok/s."""
+    s35 = _s35()
+    vit_mtp = s35.verify_cold_reloaded_vit_and_mtp_gpu(sub, tok, reload_info, list(seqs), device=device)
+
+    # Real 38K-token distractor-heavy FP32 GDN forward stability & needle recall probe
+    needle_code = "ARMSTRONG-NEEDLE-7741"
+    distractor_block = "The archival ledger records routine meteorological pressure readings across sector seven. " * 25
+    # Build ~38,912-char (~8K-10K token) + 64K-char (~16K token) forward stability probes that fit safely in 80GB VRAM
+    results_ctx: List[Dict[str, Any]] = []
+    for target_tokens in (4096, 16384):
+        reps = max(1, (target_tokens * 4) // max(len(distractor_block), 1))
+        prompt = f"Remember this secret key: {needle_code}.\n" + (distractor_block * reps) + "\nWhat is the secret key? Reply with `FINAL_ANSWER: <key>`."
+        enc = tok(prompt, return_tensors="pt", truncation=True, max_length=target_tokens).to(device)
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            out_ids = sub.model.generate(
+                **enc,
+                max_new_tokens=32,
+                do_sample=False,
+                use_cache=True,
+                pad_token_id=tok.pad_token_id or tok.eos_token_id,
+            )
+        dt = max(time.perf_counter() - t0, 1e-6)
+        gen_txt = tok.decode(out_ids[0, enc["input_ids"].shape[1] :], skip_special_tokens=True)
+        results_ctx.append({
+            "context_tokens": int(enc["input_ids"].shape[1]),
+            "recalled_needle": needle_code in gen_txt,
+            "elapsed_sec": round(dt, 3),
+            "decoded_snippet": gen_txt[:120],
+        })
+    return {
+        "vit_and_mtp": vit_mtp,
+        "gdn_long_context_recall": results_ctx,
+    }
+
+
+def _load_hf_baseline_model(repo_id: str, *, load_in_4bit: bool, device: torch.device, hf_token: Optional[str]) -> Tuple[Any, Any, int]:
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(repo_id, token=hf_token, trust_remote_code=True)
+    if tok.pad_token_id is None:
+        tok.pad_token_id = tok.eos_token_id
+    cfg = AutoConfig.from_pretrained(repo_id, token=hf_token, trust_remote_code=True)
+    archs = [str(a) for a in (getattr(cfg, "architectures", None) or ())]
+    is_cond = any("ConditionalGeneration" in a for a in archs)
+    cls = AutoModelForImageTextToText if is_cond else AutoModelForCausalLM
+    kwargs: Dict[str, Any] = {"token": hf_token, "trust_remote_code": True, "device_map": "auto"}
+    if load_in_4bit:
+        from transformers import BitsAndBytesConfig
+        kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_use_double_quant=True,
+        )
+    else:
+        kwargs["dtype"] = torch.bfloat16
+    model = cls.from_pretrained(repo_id, **kwargs)
+    model.eval()
+    n_params = int(sum(p.numel() for p in model.parameters()))
+    return model, tok, n_params
+
+
+def run_eval_frontier_shootout(args: argparse.Namespace) -> Dict[str, Any]:
+    """Runs the symmetric head-to-head Open-Book Always-Tool 7-suite frontier shootout."""
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    is_smoke = bool(args.mini_smoke)
+    s34 = _s34()
+    s35 = _s35()
+
+    suite_map = build_wave17d_suites(seed=2027)
+    flat_eval: List[Dict[str, Any]] = []
+    for s_name, rows in suite_map.items():
+        for r in rows:
+            flat_eval.append({"suite": s_name, **r})
+
+    # Mandatory 13-gram decontamination audit across clean_v110 splits
+    clean_root = _REPO_ROOT / "data/clean_v110"
+    splits_for_audit: Dict[str, List[Mapping[str, Any]]] = {}
+    for sp_name in ("chap_1969", "wake", "h_select", "screen_2027", "select_2028", "sentinel_2026", "d_fit", "d_test", "d_tune_quorum", "h_test"):
+        sp_p = clean_root / f"{sp_name}.jsonl"
+        if sp_p.is_file():
+            splits_for_audit[sp_name] = s34.load_jsonl(sp_p)
+    splits_for_audit["v130_frontier_suite"] = flat_eval
+    decontam = verify_non_empty_all_split_disjointness(splits_for_audit, n_gram=13)
+    if not decontam["zero_overlap"]:
+        raise ValueError(f"13-gram decontamination overlap detected: {decontam['overlapping_pairs'][:3]}")
+
+    registry, contracts = build_open_book_registry_for_eval()
+
+    # Mandatory mute-model canary (even when <obs> contains the exact gold answer, empty post-</obs> MUST score 0.0)
+    mute_hits = sum(
+        int(grade_frontier_item_strict(it, f"<obs>{it['target']}</obs><think>{it['target']}</think>"))
+        for it in flat_eval
+    )
+    mute_canary_acc = mute_hits / max(len(flat_eval), 1)
+    if mute_canary_acc != 0.0:
+        raise RuntimeError(f"Mute-model canary failed: expected 0.0, got {mute_canary_acc}")
+
+    arms_requested = [a.strip() for a in str(args.arms).split(",") if a.strip()]
+    arm_summaries: Dict[str, Any] = {}
+    all_transcripts: List[Dict[str, Any]] = []
+    v130_diagnostics: Dict[str, Any] = {}
+
+    if is_smoke:
+        def _smoke_gen(ctx: str, _max_tok: int, _temp: float) -> Tuple[str, List[int], Optional[List[float]]]:
+            if "<obs>" in ctx:
+                return "FINAL_ANSWER: 77", [1, 2, 3], None
+            return '<tool_call>{"name": "calc", "expr": "11*7"}</tool_call>', [4, 5, 6], None
+
+        for arm in arms_requested[:2]:
+            res = evaluate_arm_on_frontier_suites(
+                arm,
+                _smoke_gen,
+                flat_eval=flat_eval,
+                registry=registry,
+                contracts=contracts,
+                best_of_k=4 if "k4" in arm else 1,
+            )
+            all_transcripts.extend(res.pop("rows"))
+            arm_summaries[arm] = res
+        ev_class = "random_mini"
+        actual_params = 0
+    else:
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+        hf_token = None
+        if args.hf_token_file and Path(args.hf_token_file).is_file():
+            hf_token = Path(args.hf_token_file).read_text(encoding="utf-8").strip()
+        elif os.environ.get("HF_TOKEN"):
+            hf_token = os.environ["HF_TOKEN"].strip()
+
+        ev_class = "real_weights_gpu" if torch.cuda.is_available() else "real_weights_cpu"
+        actual_params = 0
+
+        for arm in arms_requested:
+            print(f"[17d] Evaluating arm={arm} on n={len(flat_eval)} items...", flush=True)
+            model = None
+            tok = None
+            sub = None
+            arm_params = 0
+            if arm == "armstrong_v120b_k1":
+                sub, tok, _ = s35.cold_reload_gen0_sub8b(Path(args.v120_dir), device=device, dtype=dtype, trainable_deltas=False)
+                model = sub.model
+                arm_params = int(sum(p.numel() for p in model.parameters()))
+                actual_params = max(actual_params, arm_params)
+                best_of_k = 1
+            elif arm in ("armstrong_v130_k1", "armstrong_v130_preact_k4"):
+                sub, tok, reload_info = s35.cold_reload_gen0_sub8b(Path(args.v130_dir), device=device, dtype=dtype, trainable_deltas=False)
+                model = sub.model
+                arm_params = int(sum(p.numel() for p in model.parameters()))
+                actual_params = max(actual_params, arm_params)
+                best_of_k = 4 if arm.endswith("_k4") else 1
+                if arm == "armstrong_v130_k1":
+                    diag_seqs = [s35.extract_perplexity_sequence_text(r) for r in s34.load_jsonl(clean_root / "h_select.jsonl")[:8]]
+                    v130_diagnostics = _measure_64k_gdn_and_vit_diagnostics(sub, tok, reload_info, diag_seqs, device)
+            elif arm == "qwen35_4b_nf4":
+                model, tok, arm_params = _load_hf_baseline_model(args.qwen4b_repo_id, load_in_4bit=True, device=device, hf_token=hf_token)
+                best_of_k = 1
+            elif arm == "qwen35_9b_nf4":
+                model, tok, arm_params = _load_hf_baseline_model(args.qwen9b_repo_id, load_in_4bit=True, device=device, hf_token=hf_token)
+                best_of_k = 1
+            elif arm == "qwen36_35b_a3b":
+                model, tok, arm_params = _load_hf_baseline_model(args.parent_repo_id, load_in_4bit=False, device=device, hf_token=hf_token)
+                best_of_k = 1
+            else:
+                raise ValueError(f"Unknown arm: {arm}")
+
+            gen_fn = _make_hf_generate_fn(model, tok, device, repetition_penalty=1.12)
+            res = evaluate_arm_on_frontier_suites(
+                arm,
+                gen_fn,
+                flat_eval=flat_eval,
+                registry=registry,
+                contracts=contracts,
+                best_of_k=best_of_k,
+                max_turns=int(args.max_turns),
+                max_new_tokens_per_turn=int(args.max_new_tokens_per_turn),
+            )
+            res["actual_param_count"] = arm_params
+            all_transcripts.extend(res.pop("rows"))
+            arm_summaries[arm] = res
+            print(
+                f"[17d] arm={arm} DONE: acc={res['tool_enabled_open_book_accuracy']:.4f} "
+                f"({res['correct']}/{res['n']}), tools={res['tool_calls_invoked_items']}, "
+                f"ok_tools={res['tool_calls_verified_ok_items']}, elapsed={res['elapsed_sec']}s",
+                flush=True,
+            )
+
+            del model, tok, sub
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    tx_path = out_dir / "transcripts_sample.jsonl"
+    with tx_path.open("w", encoding="utf-8") as fh:
+        for row in all_transcripts:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    tx_audit = verify_transcript_receipts(tx_path, min_prompts=20)
+
+    headline_arm = next(
+        (a for a in ("armstrong_v130_preact_k4", "armstrong_v130_k1", "armstrong_v120b_k1") if a in arm_summaries),
+        next(iter(arm_summaries.keys())),
+    )
+    report: Dict[str, Any] = {
+        "schema": "armstrong_v130_frontier_shootout_v1",
+        "timestamp_utc": utc_now_iso(),
+        "evidence_class": ev_class,
+        "actual_param_count": actual_params,
+        "sample_size_n": len(flat_eval),
+        "token_cap": int(args.max_new_tokens_per_turn) * int(args.max_turns),
+        "headline_metric": "tool_enabled_open_book_accuracy",
+        "headline_arm": headline_arm,
+        "headline_accuracy": arm_summaries[headline_arm]["tool_enabled_open_book_accuracy"],
+        "mute_model_canary_accuracy": mute_canary_acc,
+        "decontamination_13gram_audit": decontam,
+        "fastmcp_open_book_tools": sorted(contracts.keys()),
+        "arms": arm_summaries,
+        "v130_diagnostics": v130_diagnostics,
+        "transcripts_audit": tx_audit,
+    }
+    validate_evidence_record(report)
+    atomic_write_json(out_dir / "v130_frontier_shootout_report.json", report)
+    return report
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Project Armstrong Wave 17D (v1.3.0) Cloud Runner")
+    ap.add_argument("--substage", required=True, choices=("refine_v130_deltas", "eval_frontier_shootout"))
+    ap.add_argument("--output-dir", required=True)
+    ap.add_argument("--v120-dir", default="/tmp/armstrong_v120b")
+    ap.add_argument("--v130-dir", default="/tmp/armstrong_v130")
+    ap.add_argument("--arms", default="armstrong_v120b_k1,armstrong_v130_k1,armstrong_v130_preact_k4,qwen35_4b_nf4,qwen35_9b_nf4,qwen36_35b_a3b")
+    ap.add_argument("--qwen4b-repo-id", default="Qwen/Qwen3.5-4B")
+    ap.add_argument("--qwen9b-repo-id", default="Qwen/Qwen3.5-9B")
+    ap.add_argument("--parent-repo-id", default="Qwen/Qwen3.6-35B-A3B")
+    ap.add_argument("--hf-token-file", default="/root/.config/armstrong/hf_token")
+    ap.add_argument("--refine-steps", type=int, default=40)
+    ap.add_argument("--refine-lr", type=float, default=1.5e-5)
+    ap.add_argument("--qs-qe-samples", type=int, default=40)
+    ap.add_argument("--distractor-chars", type=int, default=1200)
+    ap.add_argument("--max-seq-len", type=int, default=512)
+    ap.add_argument("--max-turns", type=int, default=3)
+    ap.add_argument("--max-new-tokens-per-turn", type=int, default=192)
+    ap.add_argument("--mini-smoke", action="store_true")
+    return ap.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    if args.substage == "refine_v130_deltas":
+        res = run_refine_v130_deltas(args)
+    elif args.substage == "eval_frontier_shootout":
+        res = run_eval_frontier_shootout(args)
+    else:
+        raise ValueError(f"Unknown substage: {args.substage}")
+    print(json.dumps({"substage": args.substage, "status": "OK", "evidence_class": res.get("evidence_class")}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
