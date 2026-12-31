@@ -1094,7 +1094,7 @@ def _load_hf_baseline_model(repo_id: str, *, load_in_4bit: bool, device: torch.d
     archs = [str(a) for a in (getattr(cfg, "architectures", None) or ())]
     is_cond = any("ConditionalGeneration" in a for a in archs)
     cls = AutoModelForImageTextToText if is_cond else AutoModelForCausalLM
-    kwargs: Dict[str, Any] = {"token": hf_token, "trust_remote_code": True, "device_map": "auto"}
+    kwargs: Dict[str, Any] = {"token": hf_token, "trust_remote_code": True, "device_map": "auto", "use_kernels": False}
     if load_in_4bit:
         from transformers import BitsAndBytesConfig
         kwargs["quantization_config"] = BitsAndBytesConfig(
