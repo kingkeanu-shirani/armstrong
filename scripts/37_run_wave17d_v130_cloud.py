@@ -1005,7 +1005,27 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def _patch_transformers_moe_cuda_strategy() -> None:
+    """Defensive shim for PyTorch 2.9+ builds where CudaDeviceProperties omits `memory_clock_rate`."""
+    try:
+        import transformers.integrations.moe as _moe_mod
+        orig = _moe_mod._DEVICE_STRATEGIES.get("cuda")
+        if orig is not None:
+            def _safe_cuda_strategy(device: torch.device):
+                try:
+                    return orig(device)
+                except AttributeError:
+                    props = torch.cuda.get_device_properties(device)
+                    clk = getattr(props, "memory_clock_rate", 1_593_000)
+                    bus = getattr(props, "memory_bus_width", 5120)
+                    return (2 * clk * 1e3 * bus / 8, False)
+            _moe_mod._DEVICE_STRATEGIES["cuda"] = _safe_cuda_strategy
+    except Exception:
+        pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _patch_transformers_moe_cuda_strategy()
     args = parse_args(argv)
     if args.substage == "refine_v130_deltas":
         res = run_refine_v130_deltas(args)
