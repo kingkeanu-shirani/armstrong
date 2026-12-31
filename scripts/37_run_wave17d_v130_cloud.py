@@ -576,7 +576,7 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
         ],
         max_tokens=545,
     )
-    mem_prefix = mem_summary["summary_text"]
+    mem_prefix = mem_summary["memory_text"]
 
     # Freeze everything EXCEPT delta parameters (FP32 master weights via AdamW)
     trainable_params = [p for p in sub.model.parameters() if p.requires_grad]
