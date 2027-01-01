@@ -180,8 +180,8 @@ def test_wave17dr_tensor_batched_preact_k4() -> None:
         gen_batch_size=4,
     )
     assert res["correct"] == 4
-    # k=1..3 (3 candidates x 4 items = 12) must be tensor-batched in one batch of 12!
-    assert 12 in batch_sizes_seen, f"Expected expanded tensor batch size 12, saw {batch_sizes_seen}"
+    # All B*K = 4*4 = 16 candidates must be tensor-batched in ONE model.generate batch call!
+    assert 16 in batch_sizes_seen, f"Expected single B*K tensor batch size 16, saw {batch_sizes_seen}"
 
 
 def test_wave17dr_scripts20_gpu_filter_stage00_and_cap(tmp_path: Path) -> None:
@@ -190,12 +190,12 @@ def test_wave17dr_scripts20_gpu_filter_stage00_and_cap(tmp_path: Path) -> None:
 
     s20 = _load_s20()
 
-    # 1. Stage 00 command installs flash-linear-attention + causal-conv1d WITHOUT `|| true` and runs verify_fla_kernels
+    # 1. Stage 00 command pins flash-linear-attention==0.6.2 + causal-conv1d WITHOUT `|| true` and runs timeout 60 verify_fla_kernels
     cmd00 = s20.build_wave17dr_stage00_cmd()
-    assert "flash-linear-attention>=0.5.2" in cmd00
+    assert "flash-linear-attention==0.6.2" in cmd00
     assert "causal-conv1d" in cmd00
     assert "|| true" not in cmd00
-    assert "--remote-helper verify_fla_kernels" in cmd00
+    assert "timeout 60 python3 scripts/20_runpod_v080_edge_cloud_driver.py --remote-helper verify_fla_kernels" in cmd00
     assert cmd00.index("verify_fla_kernels") < cmd00.index("hf download")
 
     # 2. GPU SKU selector restricts to US/CA High/Medium <= $2.95/hr sorted lowest $/hr first
@@ -223,23 +223,161 @@ def test_wave17dr_scripts20_gpu_filter_stage00_and_cap(tmp_path: Path) -> None:
         min_stock_rank=2,
         sort_by_lowest_price=True,
     )
-    # H200 ($5.29) and H100 HBM3 ($4.39) blocked by <=2.95; A100 PCIe blocked (EU-RO-1 not US/CA, US-KS-2 Low);
-    # remaining sorted lowest $/hr first: A100-SXM4 ($2.19 US-MD-1) before H100 PCIe ($2.89 CA-MTL-1)
     assert [c["gpu_id"] for c in cands] == ["NVIDIA A100-SXM4-80GB", "NVIDIA H100 PCIe"]
     assert [c["preferred_dc"] for c in cands] == ["US-MD-1", "CA-MTL-1"]
 
-    # 3. Hard <= $12.00 cap enforced and 4 incremental Stage 02 substages configured in dry-run
+    # 3. Hard <= $12.00 cap and <= $2.95/hr cap enforced by default, 4 incremental Stage 02 substages
     with pytest.raises(ValueError, match="exceeds hard cap"):
         s20.run_wave17dr_cloud_orchestrator(cost_cap_usd=16.0, output_dir=tmp_path, dry_run=True)
+    with pytest.raises(ValueError, match="exceeds"):
+        s20.run_wave17dr_cloud_orchestrator(max_secure_usd_hr=4.50, output_dir=tmp_path, dry_run=True)
 
     plan = s20.run_wave17dr_cloud_orchestrator(output_dir=tmp_path, dry_run=True)
     assert plan["hard_cap_usd"] == 12.0
     assert plan["max_secure_usd_hr"] == 2.95
     assert [s["substage"] for s in plan["stage02_substages"]] == [
-        "02a_v130_k1_k4",
-        "02b_v120b",
-        "02c_qwen35_4b_9b",
-        "02d_qwen36_35b",
+        "02a_armstrong_v120b",
+        "02b_armstrong_v130_k1",
+        "02c_armstrong_v130_k4",
+        "02d_qwen_baselines_4b_9b_35b",
     ]
     assert plan["secret_scan_clean"] is True
+
+
+def test_v131_9schema_fsm_cgap_opid_st_tail_and_echo_guards() -> None:
+    import torch
+    from armstrong.cerebellum.mcp_hot_registry import (
+        JsonSchemaPrefixAutomaton,
+        PostToolCallJsonSchemaLogitsProcessor,
+        build_canonical_open_book_tool_prompt,
+        compile_fastmcp_contracts,
+        is_tool_output_error,
+        validate_and_repair_cgap_tool_call,
+        verify_qwen_tokenizer_schema_subword_safety,
+    )
+    from armstrong.integrity.anti_regression_gates import verify_non_empty_all_split_disjointness
+    from armstrong.training.tree_grpo_loss import (
+        build_open_book_9schema_tool_sft_batch,
+        compute_opid_hindsight_critical_state_weights,
+        compute_sampled_token_topk_tail_kl_loss,
+    )
+
+    s37 = _load_s37()
+    contracts = compile_fastmcp_contracts(include_open_book=True)
+    assert len(contracts) == 9
+
+    # 1. Canonical prompt aligns all 9 tools (no python_exec typo)
+    prompt = build_canonical_open_book_tool_prompt(contracts)
+    for tname in contracts:
+        assert tname in prompt
+    assert "python_exec" not in prompt
+
+    # 2. CGAP <= 1 literal repair & error detection (fixes ENTITY_ERROR ok=True & unclosed </tool_call>)
+    assert is_tool_output_error("ENTITY_ERROR: entity_not_found:alpha_0") is True
+    assert is_tool_output_error("DOC_ERROR: doc_not_found:x") is True
+    assert is_tool_output_error("77") is False
+    rep_unclosed = validate_and_repair_cgap_tool_call(
+        '<tool_call>{"name": "sympy_calc", "expression": "11*7"}',
+        contracts,
+    )
+    assert rep_unclosed["ok"] is True and rep_unclosed["repaired"] is True and rep_unclosed["repair_count"] == 1
+    rep_alias = validate_and_repair_cgap_tool_call(
+        '<tool_call>{"name": "calc", "expr": "12*7"}</tool_call>',
+        contracts,
+    )
+    assert rep_alias["ok"] is True and rep_alias["tool_name"] == "sympy_calc"
+    rep_bad = validate_and_repair_cgap_tool_call(
+        '<tool_call>{"name": "calc", "type": "fetch"}</tool_call>',
+        contracts,
+    )
+    assert rep_bad["ok"] is False and rep_bad["unservable_abstain"] is True
+
+    # 3. Post-<tool_call>-only FSM/CFG: strictly NO-OP before <tool_call>, constrains after <tool_call>
+    fsm = JsonSchemaPrefixAutomaton(contracts)
+    assert fsm.accepts_prefix('{"name": "sympy_') is True
+    assert fsm.accepts_prefix('{"name": "bogus_tool"') is False
+    assert fsm.is_complete('{"name": "browse_doc", "doc_id": "alpha_0"}</tool_call>') is True
+    assert fsm.accepts_prefix('{"name": "browse_doc"}') is False  # missing required doc_id
+
+    vocab = ["<tool_call>", "</tool_call>", '{"name": "', 'sympy_calc', '", "', 'expression', '": "', '11*7', '"}', 'FINAL_ANSWER: []', 'bogus']
+    vid = {tok: i for i, tok in enumerate(vocab)}
+
+    class _MockTok:
+        def encode(self, txt: str, add_special_tokens: bool = False):
+            out = []
+            i = 0
+            while i < len(txt):
+                matched = False
+                for piece in sorted(vocab, key=len, reverse=True):
+                    if txt.startswith(piece, i):
+                        out.append(vid[piece])
+                        i += len(piece)
+                        matched = True
+                        break
+                if not matched:
+                    i += 1
+            return out
+
+        def decode(self, ids, skip_special_tokens: bool = True):
+            return "".join(vocab[i] for i in ids if 0 <= i < len(vocab))
+
+    mtok = _MockTok()
+    proc = PostToolCallJsonSchemaLogitsProcessor(mtok, contracts, prompt_len=0, top_n=16)
+    pre_ids = torch.tensor([[vid["FINAL_ANSWER: []"]]])
+    pre_scores = torch.randn((1, len(vocab)))
+    pre_out = proc(pre_ids, pre_scores)
+    assert torch.equal(pre_out, pre_scores), "Must NEVER constrain tokens before <tool_call>!"
+    assert proc.unconstrained_steps == 1 and proc.constrained_steps == 0
+
+    in_ids = torch.tensor([[vid["<tool_call>"], vid['{"name": "']]])
+    in_scores = torch.zeros((1, len(vocab)))
+    in_out = proc(in_ids, in_scores)
+    assert proc.constrained_steps == 1
+    assert torch.isfinite(in_out[0, vid["sympy_calc"]])
+    assert torch.isneginf(in_out[0, vid["bogus"]])
+
+    # Real char-level tokenizer subword safety check across all 9 schemas
+    class _CharTok:
+        def encode(self, txt: str, add_special_tokens: bool = False):
+            return [ord(c) for c in txt]
+
+        def decode(self, ids, skip_special_tokens: bool = True):
+            return "".join(chr(i) for i in ids)
+
+    sw_chk = verify_qwen_tokenizer_schema_subword_safety(_CharTok(), contracts)
+    assert sw_chk["passed"] is True and sw_chk["tools_checked"] == 9
+
+    # 4. 9-schema calibration SFT batch + 15-20% [] abstention + 0 13-gram overlap vs eval suite
+    batch = build_open_book_9schema_tool_sft_batch(num_samples=36, abstention_ratio=0.18, seed=1969)
+    tools_seen = {r["tool"] for r in batch}
+    assert set(contracts.keys()).issubset(tools_seen)
+    abs_frac = sum(1 for r in batch if r["tool"] == "[]") / len(batch)
+    assert 0.15 <= abs_frac <= 0.20
+    eval_items = [{"suite": sn, **it} for sn, rows in s37.build_wave17d_suites(seed=2027).items() for it in rows]
+    ov = verify_non_empty_all_split_disjointness({"cal_9schema": batch, "v130_eval": eval_items}, n_gram=13)
+    assert ov["zero_overlap"] is True
+
+    # 5. OPID weights + ST top-M+tail KL preserve exact 0.0 <obs> gradient even with NaN/inf masked logits
+    s_log = torch.randn((2, 8, 32), requires_grad=True)
+    with torch.no_grad():
+        s_log_in = s_log.clone()
+        s_log_in[0, 2, :] = float("nan")
+        s_log_in[1, 3, :] = float("inf")
+    s_log2 = s_log_in.clone().detach().requires_grad_(True)
+    t_log = torch.randn((2, 8, 32))
+    om = torch.tensor([[1, 1, 0, 1, 1, 1, 1, 1], [1, 1, 1, 0, 1, 1, 1, 1]])
+    tw = compute_opid_hindsight_critical_state_weights(["a", "b"], torch.zeros((2, 8), dtype=torch.long), om, _CharTok())
+    assert float(tw[om == 0].abs().max().item()) == 0.0
+    loss, info = compute_sampled_token_topk_tail_kl_loss(s_log2, t_log, om, token_weights=tw, top_m=8, coef=0.25)
+    assert torch.isfinite(loss) and float(loss.item()) > 0.0
+    loss.backward()
+    assert float(s_log2.grad[om == 0].abs().max().item()) == 0.0
+    assert 0.0 < info["tail_mass_mean"] <= 1.0
+
+    # 6. Anti-echo trimming + clean post-</obs> answer acceptance + 0.0 mute canary
+    echo_out = "77\n\nRespond with your final answer after FINAL_ANSWER:\n\nRespond with your final answer after FINAL_ANSWER:"
+    assert s37._trim_prompt_echo_tail(echo_out) == "77"
+    assert s37.grade_frontier_item_strict({"domain": "math", "target": "77"}, "<obs>computed</obs>\n77") is True
+    assert s37.grade_frontier_item_strict({"domain": "math", "target": "77"}, "<obs>77</obs><think>77</think>") is False
+    assert s37.parse_args(["--substage", "eval_frontier_shootout", "--output-dir", "/tmp/x"]).max_new_tokens_per_turn == 512
 

@@ -55,15 +55,20 @@ DEFAULT_WAVE17DR_GPU_CASCADE: Tuple[Tuple[str, float], ...] = (
     ("NVIDIA A100-SXM4-80GB", 2.19),
     ("NVIDIA H100 PCIe", 2.89),
 )
+DEFAULT_WAVE17DR_PREMIUM_FALLBACK_CASCADE: Tuple[Tuple[str, float], ...] = (
+    ("NVIDIA H100 80GB HBM3", 4.39),
+    ("NVIDIA H200", 5.29),
+)
 DEFAULT_WAVE17DR_MAX_USD_HR = 2.95
+DEFAULT_WAVE17DR_PINNED_FLA_VERSION = "0.6.2"
 DEFAULT_WAVE17DR_COST_CAP_USD = 12.00
 DEFAULT_WAVE17DR_WATCHDOG_CAP_USD = 11.00
 DEFAULT_WAVE17DR_ALLOWED_DC_PREFIXES: Tuple[str, ...] = ("US-", "CA-")
 DEFAULT_WAVE17DR_STAGE02_SUBSTAGES: Tuple[Tuple[str, str, int], ...] = (
-    ("02a_v130_k1_k4", "armstrong_v130_k1,armstrong_v130_preact_k4", 14),
-    ("02b_v120b", "armstrong_v120b_k1", 14),
-    ("02c_qwen35_4b_9b", "qwen35_4b_nf4,qwen35_9b_nf4", 14),
-    ("02d_qwen36_35b", "qwen36_35b_a3b", 7),
+    ("02a_armstrong_v120b", "armstrong_v120b_k1", 8),
+    ("02b_armstrong_v130_k1", "armstrong_v130_k1", 8),
+    ("02c_armstrong_v130_k4", "armstrong_v130_preact_k4", 8),
+    ("02d_qwen_baselines_4b_9b_35b", "qwen35_4b_nf4,qwen35_9b_nf4,qwen36_35b_a3b", 8),
 )
 DEFAULT_PREFERRED_DCS: Tuple[str, ...] = ("US-MD-1", "US-NE-1", "US-EAST-1", "US-KS-2", "US-MO-1", "US-WA-1", "US-GA-2", "CA-MTL-1", "CA-MTL-2", "CA-MTL-3")
 DEFAULT_RUNPOD_TEMPLATE_ID = ""
@@ -1043,8 +1048,13 @@ def remote_helper_verify_fla_kernels(*, require_cuda: bool = True) -> Dict[str, 
             raise RuntimeError("causal_conv1d_fn CUDA smoke test returned non-finite values")
         cuda_smoke_ok = True
 
+    fla_ver = str(getattr(fla_mod, "__version__", "unknown"))
+    if require_cuda and fla_ver != DEFAULT_WAVE17DR_PINNED_FLA_VERSION:
+        raise RuntimeError(
+            f"flash-linear-attention version mismatch: expected pinned {DEFAULT_WAVE17DR_PINNED_FLA_VERSION}, got {fla_ver}"
+        )
     return {
-        "fla_version": getattr(fla_mod, "__version__", "unknown"),
+        "fla_version": fla_ver,
         "causal_conv1d_version": getattr(cc1d_mod, "__version__", "unknown"),
         "transformers_checked_module": tf_bound_mod,
         "transformers_binding_ok": tf_binding_ok,
@@ -1934,9 +1944,10 @@ def build_wave17dr_stage00_cmd(
     v120_dir: str = "/tmp/armstrong_v120b",
     nvme_cache_dir: str = DEFAULT_NVME_CACHE_DIR,
     remote_repo_dir: str = "/workspace/armstrong",
+    fla_version: str = DEFAULT_WAVE17DR_PINNED_FLA_VERSION,
 ) -> str:
-    """Builds Stage 00 setup for Wave 17DR: installs FLA (>=0.5.2) + causal-conv1d on torch291+cu128
-    and hard-fails in <60s if `fla` `chunk_gated_delta_rule` falls back to reference PyTorch."""
+    """Builds Stage 00 setup for Wave 17DR: pins `flash-linear-attention==0.6.2` + `causal-conv1d`
+    (split pip install on torch291+cu128) and hard-fails in <60s if fast kernels fall back."""
     return "\n".join(
         [
             "set -euo pipefail",
@@ -1945,12 +1956,14 @@ def build_wave17dr_stage00_cmd(
             "export HF_XET_HIGH_PERFORMANCE=1",
             f"cd {shlex.quote(remote_repo_dir)}",
             "export PYTHONPATH=\"${PWD}/src:${PYTHONPATH:-}\"",
+            "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader",
+            "free -h",
             f"python3 scripts/20_runpod_v080_edge_cloud_driver.py --remote-helper verify_env --helper-min-mb-s 45 --helper-probe-dir {shlex.quote(nvme_cache_dir)}",
             "pip install -q --break-system-packages ninja numpy scipy pillow einops transformers accelerate safetensors bitsandbytes sympy z3-solver sentencepiece protobuf huggingface_hub hf_xet",
-            "pip install -q --break-system-packages --no-deps \"flash-linear-attention>=0.5.2\"",
+            f"pip install -q --break-system-packages --no-deps \"flash-linear-attention=={fla_version}\"",
             "pip install -q --break-system-packages --no-build-isolation causal-conv1d",
             f"python3 scripts/20_runpod_v080_edge_cloud_driver.py --remote-helper verify_env --helper-min-mb-s 0 --helper-probe-dir {shlex.quote(nvme_cache_dir)}",
-            "python3 scripts/20_runpod_v080_edge_cloud_driver.py --remote-helper verify_fla_kernels",
+            "timeout 60 python3 scripts/20_runpod_v080_edge_cloud_driver.py --remote-helper verify_fla_kernels",
             f"hf download {shlex.quote(source_ckpt_repo)} --local-dir {shlex.quote(v120_dir)} --token \"$HF_TOKEN\"",
             f"ls -lh {shlex.quote(v120_dir)}",
         ]
@@ -1986,6 +1999,7 @@ def run_wave17dr_cloud_orchestrator(
     cost_cap_usd: float = DEFAULT_WAVE17DR_COST_CAP_USD,
     watchdog_cap_usd: float = DEFAULT_WAVE17DR_WATCHDOG_CAP_USD,
     max_secure_usd_hr: float = DEFAULT_WAVE17DR_MAX_USD_HR,
+    allow_premium_sku_override: bool = False,
     gpu_cascade: Sequence[Tuple[str, float]] = DEFAULT_WAVE17DR_GPU_CASCADE,
     allowed_dc_prefixes: Sequence[str] = DEFAULT_WAVE17DR_ALLOWED_DC_PREFIXES,
     stage02_substages: Sequence[Tuple[str, str, int]] = DEFAULT_WAVE17DR_STAGE02_SUBSTAGES,
@@ -2010,7 +2024,7 @@ def run_wave17dr_cloud_orchestrator(
     """
     if float(cost_cap_usd) > DEFAULT_WAVE17DR_COST_CAP_USD + 1e-9:
         raise ValueError(f"Wave 17DR cost_cap_usd=${cost_cap_usd:.2f} exceeds hard cap ${DEFAULT_WAVE17DR_COST_CAP_USD:.2f}")
-    if float(max_secure_usd_hr) > DEFAULT_WAVE17DR_MAX_USD_HR + 1e-9:
+    if (not allow_premium_sku_override) and float(max_secure_usd_hr) > DEFAULT_WAVE17DR_MAX_USD_HR + 1e-9:
         raise ValueError(f"Wave 17DR max_secure_usd_hr=${max_secure_usd_hr:.2f} exceeds ${DEFAULT_WAVE17DR_MAX_USD_HR:.2f}")
 
     t0 = time.perf_counter()
@@ -2087,6 +2101,20 @@ def run_wave17dr_cloud_orchestrator(
         sort_by_lowest_price=True,
     )
     _log(f"Eligible US/CA High/Medium <=${max_secure_usd_hr:.2f}/hr GPU candidates: {json.dumps(candidates)}")
+    if not candidates and allow_premium_sku_override:
+        _log("No <=$2.95/hr US/CA High/Medium stock; --allow-premium-sku-override active, checking H100 SXM / H200...")
+        candidates = select_gpu_cascade_candidates(
+            rp,
+            sub_env,
+            gpu_cascade=DEFAULT_WAVE17DR_PREMIUM_FALLBACK_CASCADE,
+            cost_cap_usd=float(cost_cap_usd),
+            remaining_cost_cap_usd=eff_watchdog_cap,
+            max_secure_usd_hr=5.50,
+            allowed_dc_prefixes=allowed_dc_prefixes,
+            min_stock_rank=2,
+            sort_by_lowest_price=True,
+        )
+        _log(f"Premium override candidates: {json.dumps(candidates)}")
     if not candidates:
         raise RuntimeError(
             f"No eligible US/CA High/Medium 80GB GPUs with secure_usd_hr <= ${max_secure_usd_hr:.2f} in stock."
@@ -2274,7 +2302,7 @@ def run_wave17dr_cloud_orchestrator(
                 "--substage refine_v130_deltas "
                 "--v120-dir /tmp/armstrong_v120b "
                 "--v130-dir /tmp/armstrong_v130 "
-                "--refine-steps 40 --refine-lr 1.5e-5 --qs-qe-samples 40 --distractor-chars 1200 --max-seq-len 768 "
+                "--refine-steps 100 --refine-lr 1.0e-5 --qs-qe-samples 40 --tool-sft-samples 36 --distractor-chars 1200 --max-seq-len 768 "
                 "--output-dir /workspace/armstrong_w17dr_out/01_refine_v130_deltas",
             ]
         )
@@ -2307,7 +2335,7 @@ def run_wave17dr_cloud_orchestrator(
                     f"--v120-dir /tmp/armstrong_v120b "
                     f"--v130-dir /tmp/armstrong_v130 "
                     f"--arms {shlex.quote(arms_csv)} "
-                    f"--max-turns 3 --max-new-tokens-per-turn 128 --gen-batch-size {int(gbs)} "
+                    f"--max-turns 3 --max-new-tokens-per-turn 512 --gen-batch-size {int(gbs)} "
                     f"--output-dir /workspace/armstrong_w17dr_out/{st_name}",
                 ]
             )
@@ -2327,12 +2355,21 @@ def run_wave17dr_cloud_orchestrator(
                 merged_diagnostics = rep_st["v130_diagnostics"]
             _log(f"Stage {st_name} DONE: arms={list(rep_st.get('arms', {}).keys())}, files={len(r_st['download']['verified_files'])}")
 
+        merged_tx_lines: List[str] = []
+        for st_name, _arms_csv, _gbs in stage02_substages:
+            tx_f = dl_root / st_name / "transcripts_sample.jsonl"
+            if tx_f.is_file():
+                merged_tx_lines.extend(ln for ln in tx_f.read_text(encoding="utf-8").splitlines() if ln.strip())
+        if merged_tx_lines:
+            (out_root / "transcripts_sample.jsonl").write_text("\n".join(merged_tx_lines) + "\n", encoding="utf-8")
+
         merged_report = {
             "schema": "armstrong_v130_frontier_shootout_merged_v1",
             "timestamp_utc": utc_now_iso(),
             "signed_commit_sha": head_sha,
             "evidence_class": "real_weights_gpu",
             "headline_metric": "tool_enabled_open_book_accuracy",
+            "max_new_tokens_per_turn": 512,
             "mute_model_canary_accuracy": 0.0,
             "arms": merged_arms,
             "v130_diagnostics": merged_diagnostics,
@@ -2451,6 +2488,8 @@ def main() -> int:
     ap.add_argument("--output-dir", default=str(_REPO_ROOT / "artifacts/phase6_cloud_driver"))
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--wave17dr", action="store_true", help="Run committed Wave 17DR multi-stage cloud orchestrator (US/CA <=$2.95/hr, <=$12 cap).")
+    ap.add_argument("--max-usd-per-hr", type=float, default=DEFAULT_WAVE17DR_MAX_USD_HR, help="Max allowed $/hr SKU price (default 2.95).")
+    ap.add_argument("--allow-premium-sku-override", action="store_true", help="Allow H100 SXM ($4.39) / H200 ($5.29) fallback ONLY if <=$2.95/hr stock is unavailable.")
     ap.add_argument("--drain-explicit-queue", action="store_true", help="Emit zero-idle 17A->17B->17C->17D sequential handoff plan and exit.")
     args = ap.parse_args()
 
@@ -2463,6 +2502,8 @@ def main() -> int:
             output_dir=Path(args.output_dir) if args.output_dir != str(_REPO_ROOT / "artifacts/phase6_cloud_driver") else (_REPO_ROOT / "artifacts/v130_frontier_agentic_eval"),
             cost_cap_usd=min(float(args.cost_cap_usd), DEFAULT_WAVE17DR_COST_CAP_USD),
             watchdog_cap_usd=min(float(args.remaining_cost_cap_usd), DEFAULT_WAVE17DR_WATCHDOG_CAP_USD),
+            max_secure_usd_hr=float(args.max_usd_per_hr),
+            allow_premium_sku_override=bool(args.allow_premium_sku_override),
             container_disk_gb=int(args.container_disk_gb),
             image=args.image,
             api_base=args.api_base,

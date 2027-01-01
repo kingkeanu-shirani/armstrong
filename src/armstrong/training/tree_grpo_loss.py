@@ -35,6 +35,9 @@ __all__ = [
     "compute_symmetric_topk_tail_bidir_kl_loss",
     "compute_og_opsd_outcome_switched_loss",
     "TemporalDeltaSnapshotScheduler",
+    "build_open_book_9schema_tool_sft_batch",
+    "compute_opid_hindsight_critical_state_weights",
+    "compute_sampled_token_topk_tail_kl_loss",
 ]
 
 _EXCLUDED_PATH_SEGMENTS = frozenset(
@@ -1594,3 +1597,237 @@ class TemporalDeltaSnapshotScheduler:
             "regressed_tasks": regressed[:32],
             "replay_items": scored[: max(1, int(top_k_replay))],
         }
+
+
+# ---------------------------------------------------------------------------
+# Wave 17DR (v1.3.1): 9-Schema Open-Book FastMCP Tool + [] Abstention Batch,
+#                     OPID Hindsight Critical-State Routing & ST Top-M+Tail KL
+# ---------------------------------------------------------------------------
+
+
+def build_open_book_9schema_tool_sft_batch(
+    *,
+    num_samples: int = 36,
+    abstention_ratio: float = 0.18,
+    seed: int = 1969,
+) -> List[Dict[str, Any]]:
+    """Builds strictly calibration-only (`seed=1969`) traces covering ALL 9 Open-Book FastMCP
+    tool schemas + 15%-20% `[]` irrelevance abstention + clean post-`</obs>` answer synthesis.
+
+    Uses calibration-only identifiers (`cal_doc_*`, `cal_sym_*`, `cal_svc_*`) so 13-gram overlap
+    with eval splits (`alpha_*`, `spec_*`, `svc_*`, `ent_*`, `H_select`, `H_test`, `VAULT_V2`) == 0.
+    """
+    import json as _json
+    import random as _random
+
+    rng = _random.Random(int(seed))
+    n_total = max(12, int(num_samples))
+    n_abs = max(2, int(round(n_total * max(0.15, min(0.20, float(abstention_ratio))))))
+    n_tools = n_total - n_abs
+    rows: List[Dict[str, Any]] = []
+
+    for i in range(n_tools):
+        kind = i % 9
+        direct_post_obs = (i % 4 == 3)
+        if kind == 0:
+            a, b, m = rng.randint(23, 89), rng.randint(11, 47), rng.randint(31, 97)
+            ans = (a * b) % m
+            tc = {"name": "sympy_calc", "expression": f"({a}*{b}) % {m}"}
+            prompt = f"CalMath[{seed}:{i}]: Evaluate ({a}*{b}) mod {m}."
+            obs = str(ans)
+            tail = f"{ans}" if direct_post_obs else f"FINAL_ANSWER: {ans}"
+            tool = "sympy_calc"
+        elif kind == 1:
+            k, b, x_sol = rng.randint(2, 7), rng.randint(3, 29), rng.randint(5, 40)
+            rhs = k * x_sol + b
+            tc = {"name": "z3_solve", "smt2_or_equations": f"{k}*x + {b} == {rhs}", "variables": ["x"]}
+            prompt = f"CalLogic[{seed}:{i}]: Find integer x where {k}*x + {b} == {rhs}."
+            obs = f"sat: x = {x_sol}"
+            tail = f"{x_sol}" if direct_post_obs else f"FINAL_ANSWER: {x_sol}"
+            tool = "z3_solve"
+        elif kind == 2:
+            n_val = rng.randint(6, 18)
+            ans = sum(range(n_val))
+            tc = {"name": "python_sandbox", "code": f"print(sum(range({n_val})))"}
+            prompt = f"CalCode[{seed}:{i}]: Compute sum(range({n_val})) via sandbox."
+            obs = str(ans)
+            tail = f"{ans}" if direct_post_obs else f"FINAL_ANSWER: {ans}"
+            tool = "python_sandbox"
+        elif kind == 3:
+            tag = f"cal_memo_{i}"
+            tc = {"name": "hipporag_query", "query": tag}
+            prompt = f"CalMem[{seed}:{i}]: Recall associative note '{tag}'."
+            obs = f"{tag} value=M-{seed}-{i}"
+            tail = f"M-{seed}-{i}" if direct_post_obs else f"FINAL_ANSWER: M-{seed}-{i}"
+            tool = "hipporag_query"
+        elif kind == 4:
+            did = f"cal_doc_{i}"
+            tc = {"name": "search_index", "query": did, "top_k": 3}
+            prompt = f"CalSearch[{seed}:{i}]: Search workspace index for '{did}'."
+            obs = f"{did} (1.420): reference factor={10 + i}"
+            tail = f"{10 + i}" if direct_post_obs else f"FINAL_ANSWER: {10 + i}"
+            tool = "search_index"
+        elif kind == 5:
+            did = f"cal_ledger_{i}"
+            tc = {"name": "browse_doc", "doc_id": did}
+            prompt = f"CalBrowse[{seed}:{i}]: Browse document '{did}' and report code."
+            obs = f"Ledger {did}: code CAL-{seed}-{i} confirmed."
+            tail = f"CAL-{seed}-{i}" if direct_post_obs else f"FINAL_ANSWER: CAL-{seed}-{i}"
+            tool = "browse_doc"
+        elif kind == 6:
+            sym = f"cal_sym_{i}"
+            tc = {"name": "search_entity", "query": sym}
+            prompt = f"CalAst[{seed}:{i}]: Search AST symbol '{sym}'."
+            obs = f"cal_pkg.{sym} [function] cal_pkg/mod.py:{10 + i} (3.000)"
+            tail = sym if direct_post_obs else f"FINAL_ANSWER: {sym}"
+            tool = "search_entity"
+        elif kind == 7:
+            node = f"cal_pkg.cal_node_{i}"
+            tc = {"name": "traverse_graph", "entity_id": node, "depth": 2}
+            prompt = f"CalGraph[{seed}:{i}]: Traverse call graph from '{node}'."
+            obs = f"{node} --calls--> cal_ok_{i}"
+            tail = f"cal_ok_{i}" if direct_post_obs else f"FINAL_ANSWER: cal_ok_{i}"
+            tool = "traverse_graph"
+        else:
+            eid = f"cal_pkg.cal_fn_{i}"
+            tc = {"name": "retrieve_entity", "entity_id": eid, "max_lines": 40}
+            prompt = f"CalRetrieve[{seed}:{i}]: Retrieve AST source for '{eid}'."
+            obs = f"{eid} (cal_pkg/mod.py:1-3)\ndef cal_fn_{i}():\n    return 'CALOK-{i}'"
+            tail = f"CALOK-{i}" if direct_post_obs else f"FINAL_ANSWER: CALOK-{i}"
+            tool = "retrieve_entity"
+
+        text = f"Problem: {prompt}\nAssistant: <tool_call>{_json.dumps(tc, ensure_ascii=False)}</tool_call>\n<obs>{obs}</obs>\n{tail}"
+        rows.append({
+            "kind": "open_book_9schema_tool",
+            "tool": tool,
+            "prompt": prompt,
+            "text": text,
+            "direct_post_obs": direct_post_obs,
+        })
+
+    cal_greetings = [
+        f"Friendly check-in #{j} asking how a calm morning feels."
+        for j in range(max(n_abs, 4))
+    ]
+    for j in range(n_abs):
+        p = f"CalIrr[{seed}:{j}]: {cal_greetings[j % len(cal_greetings)]} No tool applies."
+        rows.append({
+            "kind": "irrelevance_abstention",
+            "tool": "[]",
+            "prompt": p,
+            "text": f"Problem: {p}\nAssistant: FINAL_ANSWER: []",
+            "direct_post_obs": False,
+        })
+
+    rng.shuffle(rows)
+    return rows
+
+
+def compute_opid_hindsight_critical_state_weights(
+    texts: Sequence[str],
+    token_ids: torch.Tensor,
+    obs_token_mask: torch.Tensor,
+    tokenizer: Any,
+    *,
+    critical_weight: float = 2.5,
+    post_obs_weight: float = 1.75,
+) -> torch.Tensor:
+    """OPID hindsight critical-state token weights aligned to `[B, T]` (strictly 0.0 on `<obs>`).
+
+    Upweights `<tool_call>`, tool name, JSON arg keys, `</tool_call>`, `[]`, `FINAL_ANSWER:`,
+    and post-`</obs>` synthesis tokens using detached weights only.
+    """
+    bsz, seq_len = token_ids.shape
+    weights = torch.ones((bsz, seq_len), dtype=torch.float32, device=token_ids.device)
+    crit_markers = ("<tool_call>", "</tool_call>", "FINAL_ANSWER", "[]", '"name"')
+    for bi in range(bsz):
+        row_ids = token_ids[bi].detach().cpu().tolist()
+        seen_close_obs = False
+        for t, tid in enumerate(row_ids):
+            if int(obs_token_mask[bi, t].item()) <= 0:
+                weights[bi, t] = 0.0
+                continue
+            try:
+                tok_str = tokenizer.decode([int(tid)], skip_special_tokens=True)
+            except Exception:
+                tok_str = ""
+            if "</obs>" in tok_str or (t > 0 and int(obs_token_mask[bi, t - 1].item()) <= 0):
+                seen_close_obs = True
+            if seen_close_obs:
+                weights[bi, t] = float(post_obs_weight)
+            if any(cm in tok_str for cm in crit_markers) or tok_str.strip() in ("{", "}", "[]", ":"):
+                weights[bi, t] = max(float(weights[bi, t].item()), float(critical_weight))
+    # Guarantee exact zero on all <obs> positions
+    weights = torch.where(obs_token_mask > 0, weights, torch.zeros_like(weights))
+    return weights.detach()
+
+
+def compute_sampled_token_topk_tail_kl_loss(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    obs_token_mask: torch.Tensor,
+    *,
+    token_weights: Optional[torch.Tensor] = None,
+    sampled_token_ids: Optional[torch.Tensor] = None,
+    decision_token_ids: Sequence[int] = (),
+    top_m: int = 32,
+    alpha_fkl: float = 0.5,
+    coef: float = 0.25,
+) -> Tuple[torch.Tensor, Dict[str, Any]]:
+    """Latent-OPSD / Sampled-Token (ST) top-M + explicit remaining-probability tail bucket KL.
+
+    Prevents truncated top-K RKL prompt-echo repetition by always preserving the explicit tail
+    bucket probability mass `1 - sum(P_support)` alongside top-M teacher tokens and sampled
+    tokens. Masks raw `<obs>` logits BEFORE `log_softmax` so `obs_max_abs_grad == 0.0` even if
+    masked logits contain NaN/inf.
+    """
+    if float(coef) <= 0.0:
+        return torch.zeros((), device=student_logits.device, dtype=torch.float32), {
+            "st_kl_mean": 0.0,
+            "tail_mass_mean": 0.0,
+            "active_tokens": 0,
+        }
+    eff_mask = obs_token_mask.to(device=student_logits.device) > 0
+    mask_3d = eff_mask.unsqueeze(-1)
+    zero_f = torch.zeros((), device=student_logits.device, dtype=torch.float32)
+    safe_s = torch.where(mask_3d, student_logits.float(), zero_f)
+    safe_t = torch.where(mask_3d, teacher_logits.detach().float(), zero_f)
+    log_ps = F.log_softmax(safe_s, dim=-1)
+    log_pt = F.log_softmax(safe_t, dim=-1)
+    ps = log_ps.exp()
+    pt = log_pt.exp()
+
+    sup = _build_union_topk_support_mask(log_pt, top_k=top_m, decision_token_ids=decision_token_ids)
+    if sampled_token_ids is not None:
+        vocab = int(log_pt.shape[-1])
+        st_clamped = sampled_token_ids.to(device=log_pt.device, dtype=torch.long).clamp(0, vocab - 1)
+        sup.scatter_(-1, st_clamped.unsqueeze(-1), True)
+
+    tail_t = torch.where(~sup, pt, torch.zeros_like(pt)).sum(dim=-1).clamp(1e-12, 1.0)
+    tail_s = torch.where(~sup, ps, torch.zeros_like(ps)).sum(dim=-1).clamp(1e-12, 1.0)
+
+    fkl_in = torch.where(sup, pt * (log_pt - log_ps), torch.zeros_like(pt)).sum(dim=-1)
+    fkl_tail = tail_t * (tail_t.log() - tail_s.log())
+    rkl_in = torch.where(sup, ps * (log_ps - log_pt), torch.zeros_like(ps)).sum(dim=-1)
+    rkl_tail = tail_s * (tail_s.log() - tail_t.log())
+
+    a = max(0.0, min(1.0, float(alpha_fkl)))
+    tok_kl = (a * (fkl_in + fkl_tail) + (1.0 - a) * (rkl_in + rkl_tail)).clamp_min(0.0)
+    eff_f = eff_mask.float()
+    if token_weights is not None:
+        w = torch.where(eff_mask, token_weights.detach().to(device=student_logits.device, dtype=torch.float32), zero_f)
+        denom = w.sum().clamp_min(1.0)
+        mean_kl = (tok_kl * w).sum() / denom
+    else:
+        denom = eff_f.sum().clamp_min(1.0)
+        mean_kl = (tok_kl * eff_f).sum() / denom
+
+    with torch.no_grad():
+        tail_mean = float((tail_t * eff_f).sum().item() / float(eff_f.sum().clamp_min(1.0).item()))
+        kl_mean = float(mean_kl.item())
+    return float(coef) * mean_kl, {
+        "st_kl_mean": round(kl_mean, 6),
+        "tail_mass_mean": round(tail_mean, 6),
+        "active_tokens": int(eff_mask.sum().item()),
+        "top_m": int(top_m),
+    }

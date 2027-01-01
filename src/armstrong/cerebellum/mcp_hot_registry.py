@@ -1936,6 +1936,582 @@ def gate_tool_call_with_probe(
     }
 
 
+_TOOL_ERROR_PREFIXES: Tuple[str, ...] = (
+    "ERROR:",
+    "ENTITY_ERROR:",
+    "DOC_ERROR:",
+    "GRAPH_ERROR:",
+    "Z3_ERROR:",
+    "SANDBOX_ERROR:",
+    "SANDBOX_TIMEOUT:",
+    "AST_ERROR:",
+    "No indexed documents matched",
+    "No AST entities matched",
+)
+
+
+def is_tool_output_error(output: str) -> bool:
+    """Returns True when a FastMCP tool returned a structured error or empty lookup miss."""
+    s = str(output or "").strip()
+    if not s:
+        return True
+    return any(s.startswith(pref) for pref in _TOOL_ERROR_PREFIXES)
+
+
+def build_canonical_open_book_tool_prompt(contracts: Mapping[str, CompiledToolContract]) -> str:
+    """Builds the canonical 9-tool Open-Book schema prompt (joint 2x2 envelope alignment)."""
+    lines = [
+        "You are an Open-Book tool-using assistant. You have verified FastMCP tools:",
+    ]
+    for name in sorted(contracts.keys()):
+        c = contracts[name]
+        req = ", ".join(f'"{k}": <{t}>' for k, t in c.required_args)
+        opt = ", ".join(f'"{k}": <{t}?>' for k, t in c.optional_args)
+        schema_parts = f'"name": "{name}"' + (f", {req}" if req else "") + (f", {opt}" if opt else "")
+        lines.append(f"- {name}: {c.description} Schema: {{{schema_parts}}}")
+    lines.extend([
+        'To invoke a tool, emit `<tool_call>{"name": "<tool>", ...}</tool_call>` and wait for `<obs>...</obs>`.',
+        "If NO tool is applicable or the request cannot be served by these tools, emit `FINAL_ANSWER: []`.",
+        "Once you have the verified answer from `<obs>`, emit a single line `FINAL_ANSWER: <answer>` and stop.",
+    ])
+    return "\n".join(lines)
+
+
+_TOOL_NAME_ALIASES: Dict[str, str] = {
+    "calc": "sympy_calc",
+    "calculator": "sympy_calc",
+    "python_exec": "python_sandbox",
+    "python": "python_sandbox",
+    "codeact": "python_sandbox",
+    "ppr_query": "hipporag_query",
+}
+_ARG_KEY_ALIASES: Dict[str, Dict[str, str]] = {
+    "sympy_calc": {"expr": "expression", "equation": "expression", "formula": "expression"},
+    "z3_solve": {"equations": "smt2_or_equations", "constraints": "smt2_or_equations", "smt2": "smt2_or_equations"},
+    "python_sandbox": {"script": "code", "source": "code"},
+    "hipporag_query": {"q": "query", "text": "query"},
+    "search_index": {"q": "query"},
+    "browse_doc": {"id": "doc_id", "document_id": "doc_id"},
+    "search_entity": {"q": "query", "entity": "query"},
+    "traverse_graph": {"id": "entity_id", "node": "entity_id"},
+    "retrieve_entity": {"id": "entity_id", "node": "entity_id"},
+}
+
+
+def validate_and_repair_cgap_tool_call(
+    raw_text: str,
+    contracts: Mapping[str, CompiledToolContract],
+    *,
+    max_repairs: int = 1,
+) -> Dict[str, Any]:
+    """CGAP parameter-dependency & unservable-request (`U_t -> []`) check with <= 1 literal span repair.
+
+    Symmetrically applied across all arms:
+      1. Allows at most `max_repairs` (1) deterministic envelope repair: closing a single
+         truncated `<tool_call>{...}` missing `</tool_call>` when the JSON object is complete,
+         or mapping legacy aliases (`calc`/`expr`, `python_exec`) to canonical contract keys.
+      2. Flags unservable requests (`unservable_abstain=True`) when the tool is unknown,
+         required args are missing/empty/wrong-typed, or parameter dependencies fail.
+    """
+    import json as _json
+
+    txt = str(raw_text or "")
+    repairs = 0
+    m = re.search(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", txt, re.DOTALL)
+    if m is None:
+        m_open = re.search(r"<tool_call>\s*(\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})", txt, re.DOTALL)
+        if m_open is not None and repairs < max(0, int(max_repairs)):
+            raw_json = m_open.group(1)
+            try:
+                _parsed_chk = _json.loads(raw_json)
+            except Exception:
+                _parsed_chk = None
+            if isinstance(_parsed_chk, dict):
+                repairs += 1
+                m_body = raw_json
+            else:
+                return {
+                    "ok": False,
+                    "repaired": False,
+                    "repair_count": 0,
+                    "unservable_abstain": True,
+                    "reason": "unclosed_or_invalid_tool_call_json",
+                    "tool_name": "",
+                    "args": {},
+                    "canonical_tag": "",
+                    "trigger_span_rollback": True,
+                }
+        else:
+            return {
+                "ok": False,
+                "repaired": False,
+                "repair_count": 0,
+                "unservable_abstain": False,
+                "reason": "missing_or_unclosed_tool_call_tag",
+                "tool_name": "",
+                "args": {},
+                "canonical_tag": "",
+                "trigger_span_rollback": True,
+            }
+    else:
+        m_body = m.group(1)
+
+    try:
+        payload = _json.loads(m_body)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "repaired": repairs > 0,
+            "repair_count": repairs,
+            "unservable_abstain": True,
+            "reason": f"invalid_json:{exc}",
+            "tool_name": "invalid_json",
+            "args": {},
+            "canonical_tag": "",
+            "trigger_span_rollback": True,
+        }
+    if not isinstance(payload, dict):
+        return {
+            "ok": False,
+            "repaired": repairs > 0,
+            "repair_count": repairs,
+            "unservable_abstain": True,
+            "reason": "tool_call_must_be_json_object",
+            "tool_name": "invalid_json",
+            "args": {},
+            "canonical_tag": "",
+            "trigger_span_rollback": True,
+        }
+
+    raw_name = str(payload.get("name", "")).strip()
+    name = _TOOL_NAME_ALIASES.get(raw_name, raw_name)
+    if name != raw_name and repairs < max(0, int(max_repairs)):
+        repairs += 1
+    contract = contracts.get(name)
+    if contract is None:
+        return {
+            "ok": False,
+            "repaired": repairs > 0,
+            "repair_count": repairs,
+            "unservable_abstain": True,
+            "reason": f"unknown_tool:{raw_name or name}",
+            "tool_name": raw_name or "unknown",
+            "args": {},
+            "canonical_tag": "",
+            "trigger_span_rollback": True,
+        }
+
+    raw_args = payload.get("arguments")
+    args_in = dict(raw_args) if isinstance(raw_args, dict) else {k: v for k, v in payload.items() if k != "name"}
+    key_map = _ARG_KEY_ALIASES.get(name, {})
+    norm_args: Dict[str, Any] = {}
+    aliased_any = False
+    for k, v in args_in.items():
+        nk = key_map.get(k, k)
+        if nk != k:
+            aliased_any = True
+        if nk not in norm_args:
+            norm_args[nk] = v
+    if aliased_any and repairs < max(0, int(max_repairs)):
+        repairs += 1
+    elif aliased_any and raw_name == name:
+        # Exceeded <=1 literal repair cap
+        return {
+            "ok": False,
+            "repaired": True,
+            "repair_count": repairs,
+            "unservable_abstain": True,
+            "reason": "repair_budget_exceeded",
+            "tool_name": name,
+            "args": norm_args,
+            "canonical_tag": "",
+            "trigger_span_rollback": True,
+        }
+
+    # Route single-variable equations cleanly into sympy_calc LHS-RHS
+    if name == "sympy_calc" and isinstance(norm_args.get("expression"), str) and "=" in norm_args["expression"] and "solve_for" not in norm_args:
+        parts = norm_args["expression"].split("=")
+        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+            norm_args = {"expression": f"({parts[0].strip()}) - ({parts[1].strip()})", "solve_for": "x"}
+
+    ok, reason = validate_tool_call_contract(contract, norm_args)
+    if not ok:
+        return {
+            "ok": False,
+            "repaired": repairs > 0,
+            "repair_count": repairs,
+            "unservable_abstain": True,
+            "reason": reason,
+            "tool_name": name,
+            "args": norm_args,
+            "canonical_tag": "",
+            "trigger_span_rollback": True,
+        }
+    canonical = f"<tool_call>{_json.dumps({'name': name, **norm_args}, ensure_ascii=False)}</tool_call>"
+    return {
+        "ok": True,
+        "repaired": repairs > 0,
+        "repair_count": repairs,
+        "unservable_abstain": False,
+        "reason": "ok",
+        "tool_name": name,
+        "args": norm_args,
+        "canonical_tag": canonical,
+        "trigger_span_rollback": False,
+    }
+
+
+class JsonSchemaPrefixAutomaton:
+    """Fast character-level incremental prefix acceptor for the 9 FastMCP JSON tool schemas.
+
+    Accepts ANY valid prefix of:
+      `{"name": "<tool>", "<arg1>": <typed_val>, ...}</tool_call>`
+    so multi-character subword tokens (e.g. `": "`, `{"name": "`, `"}</tool_call>`) are never
+    falsely rejected.
+    """
+
+    def __init__(self, contracts: Mapping[str, CompiledToolContract]) -> None:
+        self.contracts: Dict[str, CompiledToolContract] = dict(contracts)
+        self.tool_names: Tuple[str, ...] = tuple(sorted(self.contracts.keys()))
+
+    def _validate_prefix(self, text: str) -> Tuple[bool, bool]:
+        """Returns `(is_valid_prefix, is_complete_closed)`."""
+        s = text
+        n = len(s)
+        i = 0
+
+        def _skip_ws() -> None:
+            nonlocal i
+            while i < n and s[i] in " \t\n\r":
+                i += 1
+
+        _skip_ws()
+        if i == n:
+            return True, False
+        if s[i] != "{":
+            return False, False
+        i += 1
+        _skip_ws()
+        if i == n:
+            return True, False
+
+        def _read_str() -> Tuple[bool, bool, str]:
+            """Returns `(ok, complete, value)`."""
+            nonlocal i
+            if i >= n:
+                return True, False, ""
+            if s[i] != '"':
+                return False, False, ""
+            i += 1
+            chars: List[str] = []
+            while i < n:
+                ch = s[i]
+                if ch == "\\":
+                    if i + 1 >= n:
+                        return True, False, "".join(chars)
+                    chars.append(s[i : i + 2])
+                    i += 2
+                    continue
+                if ch == '"':
+                    i += 1
+                    return True, True, "".join(chars)
+                if ord(ch) < 0x20:
+                    return False, False, ""
+                chars.append(ch)
+                i += 1
+            return True, False, "".join(chars)
+
+        def _read_int_val() -> Tuple[bool, bool]:
+            nonlocal i
+            start = i
+            while i < n and s[i].isdigit():
+                i += 1
+            if i == start:
+                return False, False
+            return True, (i < n)
+
+        def _read_list_str_val() -> Tuple[bool, bool]:
+            nonlocal i
+            if i >= n:
+                return True, False
+            if s[i] != "[":
+                return False, False
+            i += 1
+            _skip_ws()
+            if i == n:
+                return True, False
+            if s[i] == "]":
+                i += 1
+                return True, True
+            while True:
+                ok_s, comp_s, val_s = _read_str()
+                if not ok_s:
+                    return False, False
+                if not comp_s:
+                    return True, False
+                if not val_s.strip():
+                    return False, False
+                _skip_ws()
+                if i == n:
+                    return True, False
+                if s[i] == ",":
+                    i += 1
+                    _skip_ws()
+                    if i == n:
+                        return True, False
+                    continue
+                if s[i] == "]":
+                    i += 1
+                    return True, True
+                return False, False
+
+        # First key MUST be "name" so tool enum/arg schema is known immediately
+        ok_k, comp_k, first_key = _read_str()
+        if not ok_k:
+            return False, False
+        if not comp_k:
+            return "name".startswith(first_key), False
+        if first_key != "name":
+            return False, False
+        _skip_ws()
+        if i == n:
+            return True, False
+        if s[i] != ":":
+            return False, False
+        i += 1
+        _skip_ws()
+        if i == n:
+            return True, False
+        ok_t, comp_t, tool_name = _read_str()
+        if not ok_t:
+            return False, False
+        if not comp_t:
+            return any(tn.startswith(tool_name) for tn in self.tool_names), False
+        contract = self.contracts.get(tool_name)
+        if contract is None:
+            return False, False
+
+        arg_types: Dict[str, str] = {k: t for k, t in (*contract.required_args, *contract.optional_args)}
+        req_keys: Set[str] = {k for k, _ in contract.required_args}
+        seen_keys: Set[str] = set()
+
+        while True:
+            _skip_ws()
+            if i == n:
+                return True, False
+            if s[i] == "}":
+                if not req_keys.issubset(seen_keys):
+                    return False, False
+                i += 1
+                tail = s[i:]
+                close_tag = "</tool_call>"
+                if not tail:
+                    return True, False
+                stripped_tail = tail.lstrip(" \t\n\r")
+                if not stripped_tail:
+                    return True, False
+                if stripped_tail == close_tag:
+                    return True, True
+                return close_tag.startswith(stripped_tail), False
+            if s[i] != ",":
+                return False, False
+            i += 1
+            _skip_ws()
+            if i == n:
+                return True, False
+            ok_ak, comp_ak, akey = _read_str()
+            if not ok_ak:
+                return False, False
+            remaining_keys = [k for k in arg_types if k not in seen_keys]
+            if not comp_ak:
+                return any(rk.startswith(akey) for rk in remaining_keys), False
+            if akey not in arg_types or akey in seen_keys:
+                return False, False
+            seen_keys.add(akey)
+            _skip_ws()
+            if i == n:
+                return True, False
+            if s[i] != ":":
+                return False, False
+            i += 1
+            _skip_ws()
+            if i == n:
+                return True, False
+            t_tag = arg_types[akey]
+            if t_tag == "str":
+                ok_v, comp_v, sval = _read_str()
+                if not ok_v:
+                    return False, False
+                if not comp_v:
+                    return len(sval) <= contract.max_arg_chars, False
+                if not sval.strip() or len(sval) > contract.max_arg_chars:
+                    return False, False
+            elif t_tag == "int":
+                ok_v, comp_v = _read_int_val()
+                if not ok_v:
+                    return False, False
+                if not comp_v:
+                    return True, False
+            elif t_tag == "list_str":
+                ok_v, comp_v = _read_list_str_val()
+                if not ok_v:
+                    return False, False
+                if not comp_v:
+                    return True, False
+            else:
+                return False, False
+
+    def accepts_prefix(self, text: str) -> bool:
+        ok, _ = self._validate_prefix(text)
+        return ok
+
+    def is_complete(self, text: str) -> bool:
+        ok, done = self._validate_prefix(text)
+        return ok and done
+
+
+class PostToolCallJsonSchemaLogitsProcessor:
+    """Post-`<tool_call>`-only FSM/CFG JSON schema argument masker (arXiv:2608.13959 compliant).
+
+    NEVER modifies logits before `<tool_call>` is voluntarily emitted, keeping `[]` irrelevance
+    abstention 100% unharmed. Once `<tool_call>` is open, masks disallowed next-token candidates
+    using character-level prefix acceptance across top-K logits plus structural fallback tokens.
+    """
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        contracts: Mapping[str, CompiledToolContract],
+        *,
+        prompt_len: int = 0,
+        top_n: int = 128,
+        greedy_slot_stride: int = 0,
+    ) -> None:
+        self.tokenizer = tokenizer
+        self.automaton = JsonSchemaPrefixAutomaton(contracts)
+        self.prompt_len = int(prompt_len)
+        self.top_n = max(16, int(top_n))
+        self.greedy_slot_stride = max(0, int(greedy_slot_stride))
+        self._fallback_ids: List[int] = self._build_structural_fallback_ids(tokenizer, contracts)
+        self.constrained_steps = 0
+        self.unconstrained_steps = 0
+
+    @staticmethod
+    def _build_structural_fallback_ids(tokenizer: Any, contracts: Mapping[str, CompiledToolContract]) -> List[int]:
+        pieces = ['{"name": "', '", "', '": ', '": "', '"}', '}', '{', ',', ':', '"', ' ', '[', ']', '</tool_call>', '0', '1', '2', '3', '5', '10', 'name']
+        for name, c in contracts.items():
+            pieces.append(name)
+            for k, _ in (*c.required_args, *c.optional_args):
+                pieces.append(k)
+        ids: Set[int] = set()
+        for pc in pieces:
+            try:
+                enc = tokenizer.encode(pc, add_special_tokens=False)
+                for tid in enc:
+                    ids.add(int(tid))
+            except Exception:
+                continue
+        return sorted(ids)
+
+    def __call__(self, input_ids: Any, scores: Any) -> Any:
+        import torch
+
+        bsz = int(scores.shape[0])
+        out = scores
+        for row_i in range(bsz):
+            gen_slice = input_ids[row_i, self.prompt_len :].detach().cpu().tolist()
+            if gen_slice:
+                try:
+                    gen_txt = self.tokenizer.decode(gen_slice, skip_special_tokens=True)
+                except Exception:
+                    gen_txt = ""
+            else:
+                gen_txt = ""
+            open_idx = gen_txt.rfind("<tool_call>")
+            close_idx = gen_txt.rfind("</tool_call>")
+            if open_idx >= 0 and close_idx < open_idx:
+                self.constrained_steps += 1
+                prefix = gen_txt[open_idx + len("<tool_call>") :]
+                if not self.automaton.is_complete("<tool_call>"[len("<tool_call>"):] + prefix):
+                    row_scores = scores[row_i]
+                    vocab = int(row_scores.shape[0])
+                    k_eff = min(self.top_n, vocab)
+                    _, top_idx = torch.topk(row_scores, k=k_eff)
+                    cand_ids = [int(t) for t in top_idx.detach().cpu().tolist()]
+                    seen_c = set(cand_ids)
+                    for fid in self._fallback_ids:
+                        if 0 <= fid < vocab and fid not in seen_c:
+                            cand_ids.append(fid)
+                            seen_c.add(fid)
+                    allowed: List[int] = []
+                    for tid in cand_ids:
+                        try:
+                            tok_txt = self.tokenizer.decode([tid], skip_special_tokens=True)
+                        except Exception:
+                            continue
+                        if not tok_txt:
+                            continue
+                        if self.automaton.accepts_prefix(prefix + tok_txt):
+                            allowed.append(tid)
+                    if allowed:
+                        if out is scores:
+                            out = scores.clone()
+                        masked = torch.full_like(row_scores, float("-inf"))
+                        idx_t = torch.tensor(allowed, dtype=torch.long, device=row_scores.device)
+                        masked.index_copy_(0, idx_t, row_scores.index_select(0, idx_t))
+                        out[row_i] = masked
+            else:
+                self.unconstrained_steps += 1
+
+            # Optional PREACT slot-0 deterministic greedy decoding inside a single B*K batch call
+            if self.greedy_slot_stride > 0 and (row_i % self.greedy_slot_stride) == 0:
+                if out is scores:
+                    out = scores.clone()
+                best_tok = int(out[row_i].argmax().item())
+                if math.isfinite(float(out[row_i, best_tok].item())):
+                    best_val = out[row_i, best_tok].clone()
+                    out[row_i].fill_(float("-inf"))
+                    out[row_i, best_tok] = best_val
+        return out
+
+
+def verify_qwen_tokenizer_schema_subword_safety(
+    tokenizer: Any,
+    contracts: Mapping[str, CompiledToolContract],
+) -> Dict[str, Any]:
+    """Verifies every canonical FastMCP schema call admits an unmasked subword token path."""
+    import json as _json
+
+    fsm = JsonSchemaPrefixAutomaton(contracts)
+    examples: Dict[str, Dict[str, Any]] = {}
+    sample_vals = {"str": "alpha_cal", "int": 5, "list_str": ["x"]}
+    for name, c in sorted(contracts.items()):
+        payload: Dict[str, Any] = {"name": name}
+        for k, t_tag in c.required_args:
+            payload[k] = sample_vals[t_tag]
+        examples[name] = payload
+
+    failures: List[Dict[str, Any]] = []
+    for name, payload in examples.items():
+        json_str = _json.dumps(payload, ensure_ascii=False) + "</tool_call>"
+        ids = tokenizer.encode(json_str, add_special_tokens=False)
+        prefix = ""
+        for step_i, tid in enumerate(ids):
+            piece = tokenizer.decode([tid], skip_special_tokens=True)
+            prefix += piece
+            if not fsm.accepts_prefix(prefix):
+                failures.append({"tool": name, "step": step_i, "piece": piece, "prefix": prefix[-80:]})
+                break
+        else:
+            if not fsm.is_complete(prefix):
+                failures.append({"tool": name, "step": len(ids), "piece": "<EOF>", "prefix": prefix[-80:]})
+    return {
+        "passed": len(failures) == 0,
+        "tools_checked": len(examples),
+        "failures": failures,
+    }
+
+
 def parse_and_route_typed_tool_call(
     raw_text: str,
     registry: McpHotToolRegistry,
@@ -1948,36 +2524,21 @@ def parse_and_route_typed_tool_call(
     enable_probe_gate: bool = False,
 ) -> Dict[str, Any]:
     """Parses a strict `<tool_call>{...}</tool_call>` block, checks Typed-IR contract, and dispatches."""
-    import json as _json
-
     active_contracts = contracts or compile_fastmcp_contracts()
-    m = re.search(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", raw_text or "", re.DOTALL)
-    if not m:
-        return {"ok": False, "error": "missing_or_unclosed_tool_call_tag", "trigger_span_rollback": True, "output": ""}
-    try:
-        payload = _json.loads(m.group(1))
-    except _json.JSONDecodeError as exc:
-        return {"ok": False, "error": f"invalid_json:{exc}", "trigger_span_rollback": True, "output": ""}
-    if not isinstance(payload, dict):
-        return {"ok": False, "error": "tool_call_must_be_json_object", "trigger_span_rollback": True, "output": ""}
-
-    name = str(payload.get("name", "")).strip()
-    if name == "calc" and "expr" in payload:
-        name = "sympy_calc"
-        args: Dict[str, Any] = {"expression": payload["expr"]}
-    else:
-        raw_args = payload.get("arguments")
-        args = dict(raw_args) if isinstance(raw_args, dict) else {k: v for k, v in payload.items() if k != "name"}
-
-    contract = active_contracts.get(name)
-    if contract is None:
-        return {"ok": False, "error": f"unknown_tool:{name}", "trigger_span_rollback": True, "output": ""}
-
-    # Route single-variable equations like "7*x + 1559 = 9749" cleanly into sympy_calc LHS-RHS
-    if name == "sympy_calc" and isinstance(args.get("expression"), str) and "=" in args["expression"] and "solve_for" not in args:
-        parts = args["expression"].split("=")
-        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
-            args = {"expression": f"({parts[0].strip()}) - ({parts[1].strip()})", "solve_for": "x"}
+    cgap = validate_and_repair_cgap_tool_call(raw_text, active_contracts, max_repairs=1)
+    if not cgap["ok"]:
+        return {
+            "ok": False,
+            "tool_name": cgap["tool_name"],
+            "error": cgap["reason"],
+            "repaired": cgap["repaired"],
+            "unservable_abstain": cgap["unservable_abstain"],
+            "trigger_span_rollback": True,
+            "output": "",
+        }
+    name = cgap["tool_name"]
+    args: Dict[str, Any] = cgap["args"]
+    contract = active_contracts[name]
 
     gate = gate_tool_call_with_probe(
         contract,
@@ -1989,10 +2550,49 @@ def parse_and_route_typed_tool_call(
         enable_probe_gate=enable_probe_gate,
     )
     if not gate["allowed"]:
-        return {"ok": False, "error": gate["reason"], "probe_score": gate["probe_score"], "trigger_span_rollback": True, "output": ""}
+        return {
+            "ok": False,
+            "tool_name": name,
+            "error": gate["reason"],
+            "probe_score": gate["probe_score"],
+            "repaired": cgap["repaired"],
+            "unservable_abstain": False,
+            "trigger_span_rollback": True,
+            "output": "",
+        }
 
     try:
         out = registry.call(name, **args)
     except Exception as exc:
-        return {"ok": False, "error": f"tool_exec_error:{exc}", "probe_score": gate["probe_score"], "trigger_span_rollback": True, "output": ""}
-    return {"ok": True, "tool_name": name, "error": "", "probe_score": gate["probe_score"], "trigger_span_rollback": False, "output": str(out)}
+        return {
+            "ok": False,
+            "tool_name": name,
+            "error": f"tool_exec_error:{exc}",
+            "probe_score": gate["probe_score"],
+            "repaired": cgap["repaired"],
+            "unservable_abstain": False,
+            "trigger_span_rollback": True,
+            "output": "",
+        }
+    out_str = str(out)
+    if is_tool_output_error(out_str):
+        return {
+            "ok": False,
+            "tool_name": name,
+            "error": out_str[:160],
+            "probe_score": gate["probe_score"],
+            "repaired": cgap["repaired"],
+            "unservable_abstain": False,
+            "trigger_span_rollback": True,
+            "output": out_str,
+        }
+    return {
+        "ok": True,
+        "tool_name": name,
+        "error": "",
+        "probe_score": gate["probe_score"],
+        "repaired": cgap["repaired"],
+        "unservable_abstain": False,
+        "trigger_span_rollback": False,
+        "output": out_str,
+    }
