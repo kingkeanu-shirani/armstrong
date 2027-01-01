@@ -192,6 +192,7 @@ def test_wave17dr_scripts20_gpu_filter_stage00_and_cap(tmp_path: Path) -> None:
 
     # 1. Stage 00 command pins flash-linear-attention==0.6.2 + causal-conv1d WITHOUT `|| true` and runs timeout 60 verify_fla_kernels
     cmd00 = s20.build_wave17dr_stage00_cmd()
+    assert "fla-core==0.6.2" in cmd00
     assert "flash-linear-attention==0.6.2" in cmd00
     assert "causal-conv1d" in cmd00
     assert "|| true" not in cmd00

@@ -1962,7 +1962,7 @@ def build_wave17dr_stage00_cmd(
             "free -h",
             f"python3 scripts/20_runpod_v080_edge_cloud_driver.py --remote-helper verify_env --helper-min-mb-s 45 --helper-probe-dir {shlex.quote(nvme_cache_dir)}",
             "pip install -q --break-system-packages ninja numpy scipy pillow einops transformers accelerate safetensors bitsandbytes sympy z3-solver sentencepiece protobuf huggingface_hub hf_xet",
-            f"pip install -q --break-system-packages --no-deps \"flash-linear-attention=={fla_version}\"",
+            f"pip install -q --break-system-packages --no-deps \"fla-core=={fla_version}\" \"flash-linear-attention=={fla_version}\"",
             "pip install -q --break-system-packages --no-build-isolation causal-conv1d",
             f"python3 scripts/20_runpod_v080_edge_cloud_driver.py --remote-helper verify_env --helper-min-mb-s 0 --helper-probe-dir {shlex.quote(nvme_cache_dir)}",
             "timeout 60 python3 scripts/20_runpod_v080_edge_cloud_driver.py --remote-helper verify_fla_kernels",
