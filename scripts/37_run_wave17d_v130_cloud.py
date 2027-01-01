@@ -59,6 +59,7 @@ from armstrong.cerebellum.mcp_hot_registry import (
     validate_and_repair_cgap_tool_call,
     verify_qwen_tokenizer_schema_subword_safety,
 )
+from armstrong.cortex.shlora_recovery import extract_shlora_delta_state_dict
 from armstrong.cortex.sub8b_merger import verify_exported_checkpoint_physical_budget
 from armstrong.cortex.substrate import (
     Fp32RecurrentDynamicCache,
@@ -82,6 +83,7 @@ from armstrong.training.tree_grpo_loss import (
     compute_opid_hindsight_critical_state_weights,
     compute_opsdm_distill_loss,
     compute_sampled_token_topk_tail_kl_loss,
+    configure_qwen35_moe_checkpointing,
 )
 
 _S35_MOD: Any = None
@@ -483,8 +485,14 @@ def _make_hf_batch_generate_fn(
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     orig_padding_side = getattr(tokenizer, "padding_side", "right")
     eff_contracts = dict(contracts) if contracts is not None else compile_fastmcp_contracts(include_open_book=True)
+    stop_strings = ["</tool_call>"]
 
-    def _run_chunk(sub_ctxs: List[str], max_new_tokens: int, temperature: float, slot_stride: int) -> List[Tuple[str, List[int]]]:
+    def _run_chunk(
+        sub_ctxs: List[str],
+        max_new_tokens: int,
+        temperature: float,
+        row_greedy: Optional[List[bool]],
+    ) -> List[Tuple[str, List[int]]]:
         tokenizer.padding_side = "left"
         try:
             enc = tokenizer(
@@ -503,13 +511,14 @@ def _make_hf_batch_generate_fn(
             "repetition_penalty": float(repetition_penalty),
             "use_cache": True,
         }
-        if enable_schema_mask or slot_stride > 0:
+        has_greedy = bool(row_greedy and any(row_greedy))
+        if enable_schema_mask or has_greedy:
             gen_kwargs["logits_processor"] = [
                 PostToolCallJsonSchemaLogitsProcessor(
                     tokenizer,
                     eff_contracts,
                     prompt_len=in_len,
-                    greedy_slot_stride=slot_stride,
+                    greedy_row_mask=row_greedy if has_greedy else None,
                 )
             ]
         if float(temperature) > 0.0:
@@ -519,18 +528,28 @@ def _make_hf_batch_generate_fn(
         else:
             gen_kwargs["do_sample"] = False
         try:
+            gen_kwargs["stop_strings"] = stop_strings
+            gen_kwargs["tokenizer"] = tokenizer
+        except Exception:
+            pass
+        try:
             with torch.no_grad():
-                out_ids = model.generate(**enc, **gen_kwargs)
+                try:
+                    out_ids = model.generate(**enc, **gen_kwargs)
+                except TypeError:
+                    gen_kwargs.pop("stop_strings", None)
+                    gen_kwargs.pop("tokenizer", None)
+                    out_ids = model.generate(**enc, **gen_kwargs)
         except RuntimeError as exc:
             if "out of memory" in str(exc).lower() and len(sub_ctxs) > 1:
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 mid = len(sub_ctxs) // 2
-                # Keep slot_stride aligned only when split preserves modulo
-                s_stride = slot_stride if (slot_stride == 0 or mid % slot_stride == 0) else 0
+                left_g = row_greedy[:mid] if row_greedy is not None else None
+                right_g = row_greedy[mid:] if row_greedy is not None else None
                 return (
-                    _run_chunk(sub_ctxs[:mid], max_new_tokens, temperature, s_stride)
-                    + _run_chunk(sub_ctxs[mid:], max_new_tokens, temperature, s_stride)
+                    _run_chunk(sub_ctxs[:mid], max_new_tokens, temperature, left_g)
+                    + _run_chunk(sub_ctxs[mid:], max_new_tokens, temperature, right_g)
                 )
             raise
         results: List[Tuple[str, List[int]]] = []
@@ -540,16 +559,24 @@ def _make_hf_batch_generate_fn(
             results.append((decoded, [int(x) for x in new_ids]))
         return results
 
-    def _batch_gen(contexts: List[str], max_new_tokens: int, temperature: float) -> List[Tuple[str, List[int]]]:
+    def _batch_gen(
+        contexts: List[str],
+        max_new_tokens: int,
+        temperature: float,
+        row_greedy_mask: Optional[List[bool]] = None,
+    ) -> List[Tuple[str, List[int]]]:
         if not contexts:
             return []
-        return _run_chunk(contexts, max_new_tokens, temperature, greedy_slot_stride)
+        eff_greedy = row_greedy_mask
+        if eff_greedy is None and greedy_slot_stride > 0:
+            eff_greedy = [(idx % greedy_slot_stride) == 0 for idx in range(len(contexts))]
+        return _run_chunk(contexts, max_new_tokens, temperature, eff_greedy)
 
     return _batch_gen
 
 
 def _run_batched_open_book_loops(
-    batch_generate_fn: Callable[[List[str], int, float], List[Tuple[str, List[int]]]],
+    batch_generate_fn: Callable[..., List[Tuple[str, List[int]]]],
     *,
     prompts: Sequence[str],
     registry: McpHotToolRegistry,
@@ -558,6 +585,7 @@ def _run_batched_open_book_loops(
     max_new_tokens_per_turn: int = 512,
     temperature: float = 0.0,
     gen_batch_size: int = 8,
+    greedy_row_flags: Optional[Sequence[bool]] = None,
 ) -> List[Dict[str, Any]]:
     """Executes multi-turn `<tool_call> -> FastMCP -> <obs>` loops in batches across all prompts."""
     states: List[Dict[str, Any]] = [
@@ -569,9 +597,10 @@ def _run_batched_open_book_loops(
             "observations": [],
             "cgap_repairs": 0,
             "span_rollbacks": 0,
+            "is_greedy": bool(greedy_row_flags[idx]) if (greedy_row_flags is not None and idx < len(greedy_row_flags)) else False,
             "done": False,
         }
-        for p in prompts
+        for idx, p in enumerate(prompts)
     ]
 
     for _turn in range(max(1, int(max_turns))):
@@ -581,7 +610,11 @@ def _run_batched_open_book_loops(
         for b0 in range(0, len(active_indices), max(1, int(gen_batch_size))):
             sub_idx = active_indices[b0 : b0 + int(gen_batch_size)]
             sub_ctxs = [states[i]["ctx"] for i in sub_idx]
-            outs = batch_generate_fn(sub_ctxs, int(max_new_tokens_per_turn), float(temperature))
+            sub_greedy = [bool(states[i]["is_greedy"]) for i in sub_idx]
+            try:
+                outs = batch_generate_fn(sub_ctxs, int(max_new_tokens_per_turn), float(temperature), sub_greedy)
+            except TypeError:
+                outs = batch_generate_fn(sub_ctxs, int(max_new_tokens_per_turn), float(temperature))
             for i, (chunk, gen_ids) in zip(sub_idx, outs):
                 st = states[i]
                 st["gen_ids"].extend(gen_ids)
@@ -687,8 +720,9 @@ def evaluate_arm_on_frontier_suites(
                 gen_batch_size=gen_batch_size,
             )
         else:
-            # Single tensor-batched B * K call (slot 0 greedy via LogitsProcessor when wired, slots 1..K-1 sampled!)
+            # Single tensor-batched B * K call (slot 0 tracked per row across compaction & OOM splits!)
             expanded_prompts = [p for p in prompts for _ in range(k_val)]
+            greedy_flags = [(slot_i == 0) for _p in prompts for slot_i in range(k_val)]
             all_runs = _run_batched_open_book_loops(
                 batch_generate_fn,
                 prompts=expanded_prompts,
@@ -698,6 +732,7 @@ def evaluate_arm_on_frontier_suites(
                 max_new_tokens_per_turn=max_new_tokens_per_turn,
                 temperature=0.35,
                 gen_batch_size=max(int(gen_batch_size), int(gen_batch_size) * k_val),
+                greedy_row_flags=greedy_flags,
             )
             chosen_list = []
             for item_i in range(len(flat_eval)):
@@ -892,7 +927,15 @@ def decide_stage01_promotion(
     h_select_ppl_after: float,
     max_kl: float = 0.05,
 ) -> Tuple[bool, Optional[str]]:
-    """Strict Stage-01 promotion gate using ONLY H_select (never H_test): requires ppl_after <= ppl_before."""
+    """Strict Stage-01 promotion gate using ONLY H_select (never H_test): fails closed on NaN/inf."""
+    for label, val in (
+        ("obs_max_abs_grad", obs_max_abs_grad),
+        ("approx_kl", approx_kl),
+        ("h_select_ppl_before", h_select_ppl_before),
+        ("h_select_ppl_after", h_select_ppl_after),
+    ):
+        if not math.isfinite(float(val)):
+            return False, f"non_finite_metric:{label}={val}"
     if float(obs_max_abs_grad) > 0.0:
         return False, f"obs_max_abs_grad_nonzero:{obs_max_abs_grad}"
     if float(approx_kl) > float(max_kl):
@@ -900,6 +943,29 @@ def decide_stage01_promotion(
     if float(h_select_ppl_after) > float(h_select_ppl_before):
         return False, f"h_select_ppl_degraded:{h_select_ppl_after:.6f}>{h_select_ppl_before:.6f}"
     return True, None
+
+
+def build_opsdm_teacher_student_ids(
+    raw_txt: str,
+    mem_prefix: str,
+    tokenizer: Any,
+    *,
+    max_student_tokens: int = 768,
+    max_prefix_tokens: int = 384,
+) -> Tuple[torch.Tensor, torch.Tensor, int]:
+    """Encodes student and prefix separately so teacher NEVER right-truncates `raw_txt` suffix.
+
+    Guarantees exact suffix identity: `teacher_ids[:, -student_len:] == student_ids`.
+    """
+    s_raw = tokenizer.encode(raw_txt, add_special_tokens=False)
+    s_list = [int(x) for x in s_raw[: max(1, int(max_student_tokens))]]
+    p_raw = tokenizer.encode(f"{mem_prefix}\n", add_special_tokens=False) if mem_prefix else []
+    p_list = [int(x) for x in p_raw[: max(0, int(max_prefix_tokens))]]
+    t_list = p_list + s_list
+    student_ids = torch.tensor([s_list], dtype=torch.long)
+    teacher_ids = torch.tensor([t_list], dtype=torch.long)
+    assert torch.equal(teacher_ids[:, -student_ids.shape[1] :], student_ids), "OPSDM suffix alignment broken!"
+    return student_ids, teacher_ids, len(p_list)
 
 
 def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
@@ -963,7 +1029,12 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
-    sub, tok, _ = s35.cold_reload_gen0_sub8b(dst_dir, device=device, dtype=dtype, trainable_deltas=True)
+    sub, tok, reload_info = s35.cold_reload_gen0_sub8b(dst_dir, device=device, dtype=dtype, trainable_deltas=True)
+    delta_params: Dict[str, nn.Parameter] = dict(reload_info.get("delta_params") or {})
+    if not delta_params:
+        raise RuntimeError("Stage 01 cold_reload_gen0_sub8b returned empty delta_params; refusing silent no-op save.")
+    if torch.cuda.is_available():
+        configure_qwen35_moe_checkpointing(sub.model)
 
     # Strictly use H_select ONLY for Stage-01 evaluation & promotion decisions (NEVER read H_test!)
     clean_root = _REPO_ROOT / "data/clean_v110"
@@ -1008,7 +1079,7 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
     mem_prefix = f"{_SYSTEM_OPEN_BOOK_PROMPT}\n{mem_summary['memory_text']}"
 
     # Freeze everything EXCEPT delta parameters (FP32 master weights via AdamW)
-    trainable_params = [p for p in sub.model.parameters() if p.requires_grad]
+    trainable_params = list(delta_params.values())
     opt = torch.optim.AdamW(trainable_params, lr=float(args.refine_lr), weight_decay=0.01)
     n_steps = max(1, int(args.refine_steps))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_steps, eta_min=float(args.refine_lr) * 0.1)
@@ -1023,26 +1094,25 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
     best_step = 0
     seen_tools: set[str] = set()
     mixed_rows: List[Dict[str, Any]] = []
+    q_i = 0
+    t_i = 0
     for k_i in range(max(len(qs_qe_rows), len(tool9_rows)) * 2):
         if k_i % 3 == 0:
-            mixed_rows.append(qs_qe_rows[(k_i // 3) % len(qs_qe_rows)])
+            mixed_rows.append(qs_qe_rows[q_i % len(qs_qe_rows)])
+            q_i += 1
         else:
-            tr = tool9_rows[(k_i - k_i // 3) % len(tool9_rows)]
+            tr = tool9_rows[t_i % len(tool9_rows)]
+            t_i += 1
             mixed_rows.append(tr)
             seen_tools.add(str(tr.get("tool", "")))
 
-    from safetensors.torch import load_file, save_file
-    orig_delta_sd = load_file(str(delta_path))
+    from safetensors.torch import save_file
 
     def _serialize_deltas_to_bytes() -> bytes:
-        model_sd = sub.model.state_dict()
-        new_sd = {}
-        for k, v_orig in orig_delta_sd.items():
-            if k in model_sd:
-                new_sd[k] = model_sd[k].detach().to(device="cpu", dtype=v_orig.dtype).contiguous()
-            else:
-                new_sd[k] = v_orig
-        save_file(new_sd, str(delta_path))
+        # BUG-1 FIX: serialize directly from live `delta_params` via canonical extract helper
+        # (never look up canonical safetensors keys inside `sub.model.state_dict()`!)
+        sd_bf16 = extract_shlora_delta_state_dict(delta_params)
+        save_file(sd_bf16, str(delta_path))
         return delta_path.read_bytes()
 
     def _eval_anchor_kl() -> float:
@@ -1050,7 +1120,7 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
         with torch.no_grad():
             for txt, ref_lp in zip(anchor_texts, ref_logprobs):
                 enc = tok(txt, return_tensors="pt", truncation=True, max_length=128).to(device)
-                logits = sub.model(input_ids=enc["input_ids"]).logits[:, :-1, :].float()
+                logits = sub.model(input_ids=enc["input_ids"], use_cache=False).logits[:, :-1, :].float()
                 cur_lp = F.log_softmax(logits, dim=-1).cpu()
                 L = min(cur_lp.shape[1], ref_lp.shape[1])
                 p_cur = cur_lp[:, :L, :].exp()
@@ -1061,22 +1131,30 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
     for step in range(n_steps):
         row = mixed_rows[step % len(mixed_rows)]
         raw_txt = fit_qs_qe_text_to_max_seq_len(str(row["text"]), tok, int(args.max_seq_len))
-        student_enc = tok(raw_txt, return_tensors="pt", truncation=True, max_length=int(args.max_seq_len)).to(device)
-        teacher_txt = f"{mem_prefix}\n{raw_txt}"
-        teacher_enc = tok(teacher_txt, return_tensors="pt", truncation=True, max_length=int(args.max_seq_len) + 512).to(device)
+        # BUG-2 FIX: encode prefix & student separately so teacher NEVER right-truncates FINAL_ANSWER!
+        s_ids_cpu, t_ids_cpu, _p_len = build_opsdm_teacher_student_ids(
+            raw_txt,
+            mem_prefix,
+            tok,
+            max_student_tokens=int(args.max_seq_len),
+            max_prefix_tokens=384,
+        )
+        student_ids = s_ids_cpu.to(device)
+        teacher_ids = t_ids_cpu.to(device)
 
-        obs_mask = build_brain_v1_obs_mask([raw_txt], student_enc["input_ids"], tokenizer=tok, device=device)
+        obs_mask = build_brain_v1_obs_mask([raw_txt], student_ids, tokenizer=tok, device=device)
 
         opt.zero_grad(set_to_none=True)
-        s_out = sub.model(input_ids=student_enc["input_ids"]).logits
+        # BUG-3 FIX: use_cache=False so KV/GDN caches are never allocated during training forwards!
+        s_out = sub.model(input_ids=student_ids, use_cache=False).logits
         s_shift = s_out[:, :-1, :].float()
-        targets = student_enc["input_ids"][:, 1:]
+        targets = student_ids[:, 1:]
         om_shift = obs_mask[:, 1:]
 
         active_toks = int((om_shift > 0).sum().item())
         if active_toks <= 0:
             raise RuntimeError(
-                f"Stage 01 step {step} has 0 active non-<obs> tokens (seq_len={int(student_enc['input_ids'].shape[1])}); "
+                f"Stage 01 step {step} has 0 active non-<obs> tokens (seq_len={int(student_ids.shape[1])}); "
                 "refusing silent zero-loss AdamW weight-decay step."
             )
         active_tokens_per_step.append(active_toks)
@@ -1090,34 +1168,49 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
             critical_weight=2.5,
             post_obs_weight=1.75,
         )
-        ce_per_tok = F.cross_entropy(s_shift.reshape(-1, s_shift.shape[-1]), targets.reshape(-1), reduction="none").reshape_as(targets)
-        valid_f = (om_shift > 0).float()
         w_eff = torch.where(om_shift > 0, opid_w, torch.zeros_like(opid_w))
-        ce_loss = (ce_per_tok * w_eff).sum() / w_eff.sum().clamp_min(1.0)
+        w_denom = w_eff.sum().clamp_min(1.0)
 
-        # Latent-OPSD / ST top-M + explicit remaining-probability tail bucket KL (prevents prompt-echo collapse)
+        # Sequence-chunked CE + ST top-M+tail KL (BUG-3 VRAM bound + BUG-7 NaN-safe <obs> masking!)
         with torch.no_grad():
-            t_out = sub.model(input_ids=teacher_enc["input_ids"]).logits[:, :-1, :].float()
-        L_min = min(int(s_shift.shape[1]), int(t_out.shape[1]))
-        st_kl_loss, _ = compute_sampled_token_topk_tail_kl_loss(
-            s_shift[:, -L_min:, :],
-            t_out[:, -L_min:, :],
-            om_shift[:, -L_min:],
-            token_weights=w_eff[:, -L_min:],
-            sampled_token_ids=targets[:, -L_min:],
-            top_m=32,
-            alpha_fkl=0.5,
-            coef=0.25,
-        )
-        # Anchor KL against step-0 reference logits every 4 steps on H_select anchor batch? Keep fast: anchor to teacher/OPSDM
-        total_loss = ce_loss + st_kl_loss
+            t_out = sub.model(input_ids=teacher_ids, use_cache=False).logits[:, :-1, :].float()
+        s_len = int(s_shift.shape[1])
+        t_aligned = t_out[:, -s_len:, :]
+        s_shift.retain_grad()
+        chunk_sz = 128
+        total_loss_acc: Optional[torch.Tensor] = None
+        for c0 in range(0, s_len, chunk_sz):
+            c1 = min(s_len, c0 + chunk_sz)
+            om_c = om_shift[:, c0:c1]
+            if not bool((om_c > 0).any().item()):
+                continue
+            w_c = w_eff[:, c0:c1]
+            zero_c = torch.zeros((), device=device, dtype=torch.float32)
+            # BUG-7 FIX: mask raw student logits BEFORE cross_entropy so NaN/inf at <obs> -> exact 0.0 grad!
+            s_c = torch.where((om_c > 0).unsqueeze(-1), s_shift[:, c0:c1, :], zero_c)
+            tgt_c = torch.where(om_c > 0, targets[:, c0:c1], torch.zeros_like(targets[:, c0:c1]))
+            ce_c = F.cross_entropy(s_c.reshape(-1, s_c.shape[-1]), tgt_c.reshape(-1), reduction="none").reshape_as(tgt_c)
+            ce_term = (ce_c * w_c).sum() / w_denom
+            st_c, _ = compute_sampled_token_topk_tail_kl_loss(
+                s_c,
+                t_aligned[:, c0:c1, :],
+                om_c,
+                token_weights=w_c,
+                sampled_token_ids=tgt_c,
+                top_m=32,
+                alpha_fkl=0.5,
+                coef=0.25 * (float(w_c.sum().item()) / float(w_denom.item())),
+            )
+            c_loss = ce_term + st_c
+            total_loss_acc = c_loss if total_loss_acc is None else (total_loss_acc + c_loss)
+
+        total_loss = total_loss_acc if total_loss_acc is not None else torch.zeros((), device=device, dtype=torch.float32)
         loss_val = float(total_loss.item())
         if not math.isfinite(loss_val) or loss_val <= 0.0:
             raise RuntimeError(
                 f"Stage 01 step {step} produced non-positive/non-finite total_loss={loss_val} "
                 f"(active_tokens={active_toks}); refusing AdamW step."
             )
-        s_shift.retain_grad()
         total_loss.backward()
         if s_shift.grad is not None and (om_shift == 0).any():
             g_obs = float(s_shift.grad[om_shift == 0].abs().max().item())
@@ -1126,6 +1219,7 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
         opt.step()
         scheduler.step()
         step_losses.append(round(loss_val, 5))
+        del s_out, t_out, t_aligned, total_loss, total_loss_acc
 
         # Periodic H_select-only best-checkpoint check (never reads H_test!)
         if (step + 1) in (25, 50, 75, n_steps):
@@ -1135,7 +1229,7 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
             )
             cur_ppl = float(cur_ppl_d["perplexity"])
             cur_kl = _eval_anchor_kl()
-            if obs_max_abs_grad == 0.0 and cur_kl <= 0.05 and cur_ppl <= best_h_select_ppl:
+            if obs_max_abs_grad == 0.0 and math.isfinite(cur_kl) and cur_kl <= 0.05 and math.isfinite(cur_ppl) and cur_ppl <= best_h_select_ppl:
                 best_h_select_ppl = cur_ppl
                 best_approx_kl = cur_kl
                 best_delta_bytes = _serialize_deltas_to_bytes()
@@ -1156,6 +1250,8 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
         ppl_after = float(ppl_after_d["perplexity"])
         approx_kl = _eval_anchor_kl()
 
+    deltas_actually_changed = delta_path.read_bytes() != delta_backup_bytes
+
     should_promote, rollback_reason = decide_stage01_promotion(
         obs_max_abs_grad=obs_max_abs_grad,
         approx_kl=approx_kl,
@@ -1167,8 +1263,8 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
     if rolled_back:
         delta_path.write_bytes(delta_backup_bytes)
 
-    # Free and COLD-RELOAD from disk to verify H_select PPL & header-derived param count (NEVER reads H_test!)
-    del sub, opt, trainable_params
+    # Free ALL training tensors before cold-reload (BUG-3 cleanup)
+    del sub, opt, scheduler, trainable_params, delta_params, ref_logprobs, s_shift, targets, om_shift
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -1203,6 +1299,7 @@ def run_refine_v130_deltas(args: argparse.Namespace) -> Dict[str, Any]:
         "tool9_sft_rows": len(tool9_rows),
         "tool9_unique_tools": sorted(seen_tools),
         "best_checkpoint_step": best_step,
+        "deltas_actually_changed": deltas_actually_changed,
         "opsdm_summary_tokens": mem_summary["estimated_tokens"],
         "min_active_tokens_per_step": min(active_tokens_per_step),
         "mean_active_tokens_per_step": round(sum(active_tokens_per_step) / max(len(active_tokens_per_step), 1), 2),
@@ -1256,7 +1353,7 @@ def _measure_64k_gdn_and_vit_diagnostics(
                     do_sample=False,
                     repetition_penalty=1.12,
                     use_cache=True,
-                    pad_token_id=tok.pad_token_id or tok.eos_token_id,
+                    pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
                 )
             dt = max(time.perf_counter() - t0, 1e-6)
             gen_txt = _trim_prompt_echo_tail(
@@ -1446,6 +1543,8 @@ def run_eval_frontier_shootout(args: argparse.Namespace) -> Dict[str, Any]:
                 greedy_slot_stride=best_of_k if best_of_k > 1 else 0,
             )
             subword_audit = verify_qwen_tokenizer_schema_subword_safety(tok, contracts)
+            if not subword_audit.get("passed", False):
+                raise RuntimeError(f"Tokenizer subword schema safety check failed on {arm}: {subword_audit.get('failures', [])[:3]}")
             prefix_cache_info = build_system_prefix_cache(model, tok, device, _SYSTEM_OPEN_BOOK_PROMPT)
             prefix_cache_info.pop("snapshot", None)
             res = evaluate_arm_on_frontier_suites(

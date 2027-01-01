@@ -381,3 +381,49 @@ def test_v131_9schema_fsm_cgap_opid_st_tail_and_echo_guards() -> None:
     assert s37.grade_frontier_item_strict({"domain": "math", "target": "77"}, "<obs>77</obs><think>77</think>") is False
     assert s37.parse_args(["--substage", "eval_frontier_shootout", "--output-dir", "/tmp/x"]).max_new_tokens_per_turn == 512
 
+    # 7. Reviewer regression proofs (BUG-1, BUG-2, BUG-4, BUG-6, BUG-8, CGAP repair cap, all 5 error prefixes)
+    for err_p in (
+        "ENTITY_ERROR: entity_not_found:alpha_0",
+        "DOC_ERROR: doc_not_found:x",
+        "GRAPH_ERROR: entity_not_found:g",
+        "Z3_ERROR: empty",
+        "SANDBOX_ERROR: fail",
+    ):
+        assert is_tool_output_error(err_p) is True
+
+    # Strict <=1 repair cap: unclosed tag + alias name MUST fail at max_repairs=1!
+    over_rep = validate_and_repair_cgap_tool_call('<tool_call>{"name": "calc", "expr": "11*7"}', contracts, max_repairs=1)
+    assert over_rep["ok"] is False and over_rep["reason"] == "repair_budget_exceeded"
+    # Missing/unclosed tag at max_repairs=0 sets unservable_abstain=True
+    unclosed_0 = validate_and_repair_cgap_tool_call('<tool_call>{"name": "sympy_calc", "expression": "1+1"}', contracts, max_repairs=0)
+    assert unclosed_0["ok"] is False and unclosed_0["unservable_abstain"] is True
+
+    # decide_stage01_promotion MUST fail closed on NaN/inf
+    for kw in (
+        {"obs_max_abs_grad": float("nan"), "approx_kl": 0.01, "h_select_ppl_before": 26.0, "h_select_ppl_after": 25.0},
+        {"obs_max_abs_grad": 0.0, "approx_kl": float("nan"), "h_select_ppl_before": 26.0, "h_select_ppl_after": 25.0},
+        {"obs_max_abs_grad": 0.0, "approx_kl": 0.01, "h_select_ppl_before": 26.0, "h_select_ppl_after": float("nan")},
+    ):
+        ok_nan, r_nan = s37.decide_stage01_promotion(**kw)
+        assert ok_nan is False and r_nan is not None and "non_finite_metric" in r_nan
+
+    # BUG-2: OPSDM separate encoding guarantees exact suffix match even with huge prefix
+    s_ids, t_ids, p_len = s37.build_opsdm_teacher_student_ids("short FINAL_ANSWER: 42", "prefix " * 500, _CharTok(), max_student_tokens=64, max_prefix_tokens=32)
+    assert p_len == 32 and torch.equal(t_ids[:, -s_ids.shape[1] :], s_ids)
+
+    # BUG-4: greedy_row_mask tracks slot 0 safely after compaction
+    proc_g = PostToolCallJsonSchemaLogitsProcessor(mtok, contracts, prompt_len=0, top_n=16, greedy_row_mask=[False, True])
+    g_ids = torch.tensor([[vid["FINAL_ANSWER: []"]], [vid["FINAL_ANSWER: []"]]])
+    g_scores = torch.tensor([[0.1] * len(vocab), [float(i) for i in range(len(vocab))]])
+    g_out = proc_g(g_ids, g_scores)
+    assert torch.isfinite(g_out[0]).all()  # row 0 NOT greedy!
+    assert torch.isfinite(g_out[1, -1]) and torch.isneginf(g_out[1, 0])  # row 1 IS greedy!
+
+    # BUG-1: run_refine_v130_deltas MUST use extract_shlora_delta_state_dict + configure_qwen35_moe_checkpointing + use_cache=False
+    import inspect
+    r_src = inspect.getsource(s37.run_refine_v130_deltas)
+    assert "extract_shlora_delta_state_dict" in r_src
+    assert "configure_qwen35_moe_checkpointing" in r_src
+    assert "use_cache=False" in r_src
+    assert "build_opsdm_teacher_student_ids" in r_src
+

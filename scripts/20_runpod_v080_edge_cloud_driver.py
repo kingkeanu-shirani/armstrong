@@ -1027,7 +1027,9 @@ def remote_helper_verify_fla_kernels(*, require_cuda: bool = True) -> Dict[str, 
                 f"{mod_name}.causal_conv1d_fn is None — transformers fell back to reference PyTorch!"
             )
         tf_bound_mod = mod_name
-        break
+
+    if tf_bound_mod is None:
+        tf_binding_ok = False
 
     cuda_smoke_ok = False
     if require_cuda:
@@ -2019,7 +2021,7 @@ def run_wave17dr_cloud_orchestrator(
       - Hard `<= $12.00` `stopAt` + detached `setsid` in-pod self-delete watchdog + `finally` pod teardown.
       - Stage 00 FLA + causal-conv1d install & `<60s` hard assertion (zero reference PyTorch fallback).
       - Stage 01 fixed QS/QE+OPSDM delta refinement (strict `h_select_ppl_after <= h_select_ppl_before`, no H_test read).
-      - Stage 02 split into 4 incremental substages (`02a_v130_k1_k4`, `02b_v120b`, `02c_qwen35_4b_9b`, `02d_qwen36_35b`)
+      - Stage 02 split into 4 incremental substages (`02a_armstrong_v120b`, `02b_armstrong_v130_k1`, `02c_armstrong_v130_k4`, `02d_qwen_baselines_4b_9b_35b`)
         with tensor-batched `PREACT K=4` and immediate per-substage SHA-256 receipt pulls.
     """
     if float(cost_cap_usd) > DEFAULT_WAVE17DR_COST_CAP_USD + 1e-9:
@@ -2131,8 +2133,11 @@ def run_wave17dr_cloud_orchestrator(
 
     def _force_delete_pod(target_pid: str) -> Tuple[bool, int]:
         for attempt in range(1, 6):
-            res = rp(["pod", "delete", target_pid], env=sub_env, timeout=60)
-            _log(f"pod delete attempt {attempt} for {target_pid}: rc={getattr(res, 'returncode', 1)}")
+            try:
+                res = rp(["pod", "delete", target_pid], env=sub_env, timeout=60)
+                _log(f"pod delete attempt {attempt} for {target_pid}: rc={getattr(res, 'returncode', 1)}")
+            except Exception as exc:
+                _log(f"pod delete attempt {attempt} CLI exception for {target_pid}: {exc}; falling back to GraphQL")
             try:
                 pl = build_graphql_pod_terminate_payload(target_pid, api_base=api_base)
                 req = urllib.request.Request(
