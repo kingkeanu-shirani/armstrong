@@ -1001,9 +1001,35 @@ def remote_helper_verify_fla_kernels(*, require_cuda: bool = True) -> Dict[str, 
     if cc1d_fn is None:
         raise RuntimeError("causal_conv1d.causal_conv1d_fn is None")
 
-    # Verify transformers Qwen3.5/3.6 MoE module does NOT fall back to reference PyTorch
+    # Verify transformers Qwen3.5/3.6 MoE & dense modules bind to fast FLA/causal_conv1d kernels (never PyTorch fallback)
+    def _unwrap_is_new_impl(fn: Any) -> Optional[bool]:
+        stack: List[Any] = [fn]
+        visited: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur is None or id(cur) in visited:
+                continue
+            visited.add(id(cur))
+            code = getattr(cur, "__code__", None)
+            closure = getattr(cur, "__closure__", None)
+            if code is not None and closure is not None:
+                for free_name, cell in zip(code.co_freevars, closure):
+                    try:
+                        val = cell.cell_contents
+                    except ValueError:
+                        continue
+                    if free_name == "is_new_implementation":
+                        return bool(val)
+                    if callable(val):
+                        stack.append(val)
+            for attr in ("__wrapped__", "__func__", "forward"):
+                nxt = getattr(cur, attr, None)
+                if nxt is not None and nxt is not cur:
+                    stack.append(nxt)
+        return None
+
     tf_binding_ok = True
-    tf_bound_mod = None
+    tf_checked_mods: List[str] = []
     for mod_name in (
         "transformers.models.qwen3_5_moe.modeling_qwen3_5_moe",
         "transformers.models.qwen3_5.modeling_qwen3_5",
@@ -1013,22 +1039,38 @@ def remote_helper_verify_fla_kernels(*, require_cuda: bool = True) -> Dict[str, 
         except Exception:
             continue
         bound_gdr = getattr(m, "chunk_gated_delta_rule", None)
+        wrapped_gdr = getattr(m, "torch_chunk_gated_delta_rule", None)
+        if bound_gdr is not None:
+            if "torch_chunk_gated_delta_rule" in getattr(bound_gdr, "__name__", ""):
+                raise RuntimeError(
+                    f"{mod_name}.chunk_gated_delta_rule bound to reference PyTorch fallback ({bound_gdr.__name__})!"
+                )
+        elif wrapped_gdr is not None:
+            # transformers 5.x wraps FLA via @use_kernel_func_from_hub_with_fallback("chunk_gated_delta_rule", "fla")
+            is_new = _unwrap_is_new_impl(wrapped_gdr)
+            if is_new is False:
+                raise RuntimeError(
+                    f"{mod_name}.torch_chunk_gated_delta_rule did NOT resolve FLA backend (is_new_implementation=False)!"
+                )
+        else:
+            raise RuntimeError(
+                f"{mod_name} exposes neither chunk_gated_delta_rule nor torch_chunk_gated_delta_rule!"
+            )
+
         bound_cc1d = getattr(m, "causal_conv1d_fn", None)
-        if bound_gdr is None:
-            raise RuntimeError(
-                f"{mod_name}.chunk_gated_delta_rule is None — transformers fell back to reference PyTorch!"
-            )
-        if "torch_chunk_gated_delta_rule" in getattr(bound_gdr, "__name__", ""):
-            raise RuntimeError(
-                f"{mod_name}.chunk_gated_delta_rule bound to reference PyTorch fallback ({bound_gdr.__name__})!"
-            )
         if bound_cc1d is None:
             raise RuntimeError(
                 f"{mod_name}.causal_conv1d_fn is None — transformers fell back to reference PyTorch!"
             )
-        tf_bound_mod = mod_name
+        is_new_cc = _unwrap_is_new_impl(bound_cc1d)
+        if is_new_cc is False:
+            raise RuntimeError(
+                f"{mod_name}.causal_conv1d_fn did NOT resolve causal_conv1d backend (is_new_implementation=False)!"
+            )
+        tf_checked_mods.append(mod_name)
 
-    if tf_bound_mod is None:
+    tf_bound_mod = ",".join(tf_checked_mods) if tf_checked_mods else None
+    if not tf_checked_mods:
         tf_binding_ok = False
 
     cuda_smoke_ok = False
